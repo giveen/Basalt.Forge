@@ -1,0 +1,54 @@
+use std::{env, fs, path::Path, path::PathBuf};
+
+fn main() {
+    let dir = Path::new("assets/icons");
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let mut files = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "svg"))
+        .collect::<Vec<_>>();
+    files.sort();
+    let mut icons = String::from("match path {\n");
+    for file in files {
+        let name = file.file_stem().unwrap().to_str().unwrap();
+        let svg = fs::read_to_string(&file).unwrap();
+        icons.push_str(&format!("{name:?} => Some({svg:?}),\n"));
+    }
+    icons.push_str("_ => None}\n");
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::write(out_dir.join("icons.rs"), icons).unwrap();
+
+    link_xkbcommon_x11_fallback(&out_dir);
+}
+
+/// GPUI links the xkbcommon-x11 development library. Some Linux systems only
+/// install the runtime `.so.0` file. Make a linker script that names the
+/// runtime file so a plain `cargo build` still links there.
+fn link_xkbcommon_x11_fallback(out_dir: &Path) {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+        return;
+    }
+    let dirs = [
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/usr/lib64",
+        "/usr/lib",
+        "/lib/x86_64-linux-gnu",
+        "/lib/aarch64-linux-gnu",
+    ];
+    for dir in dirs {
+        if Path::new(dir).join("libxkbcommon-x11.so").exists() {
+            return;
+        }
+    }
+    for dir in dirs {
+        let runtime = Path::new(dir).join("libxkbcommon-x11.so.0");
+        if runtime.exists() {
+            let script = out_dir.join("libxkbcommon-x11.so");
+            fs::write(&script, format!("INPUT({})\n", runtime.display())).unwrap();
+            println!("cargo:rustc-link-search=native={}", out_dir.display());
+            return;
+        }
+    }
+}

@@ -1,0 +1,318 @@
+use crate::optimizer::RunRequest;
+use crate::settings::{RunRecord, write_json_atomic};
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Default)]
+pub struct ResultData {
+    pub record: Option<RunRecord>,
+    pub request: Option<RunRequest>,
+    pub outcome: Value,
+    pub summary: Value,
+    pub probe: Value,
+    pub baseline: Value,
+    pub config: Value,
+    pub config_path: Option<PathBuf>,
+    pub report_path: Option<PathBuf>,
+    pub log_path: Option<PathBuf>,
+    pub log_tail: String,
+    pub status: String,
+    pub error: Option<String>,
+}
+
+fn read_json(path: &Path) -> Value {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .unwrap_or(Value::Null)
+}
+
+fn text_tail(path: &Path) -> String {
+    let Ok(bytes) = fs::read(path) else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    let tail = lines[lines.len().saturating_sub(160)..].join("\n");
+    if tail.len() > 24000 {
+        let cut = tail.floor_char_boundary(tail.len() - 24000);
+        tail[cut..].to_string()
+    } else {
+        tail
+    }
+}
+
+pub fn save_result_json(dir: &Path, outcome: &Value) -> anyhow::Result<()> {
+    write_json_atomic(&dir.join("forge-result.json"), outcome)
+}
+
+pub fn load_request(dir: &Path) -> Option<RunRequest> {
+    fs::read(dir.join("forge-request.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<RunRequest>(&bytes).ok())
+}
+
+pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
+    let dir = PathBuf::from(dir);
+    let outcome = read_json(&dir.join("forge-result.json"));
+    let summary = read_json(&dir.join("summary.json"));
+    let probe = read_json(&dir.join("probe.json"));
+    let baseline = read_json(&dir.join("baseline.json"));
+    let request = load_request(&dir);
+
+    let mut config_path = outcome
+        .get("config_path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if config_path.is_none() {
+        let fallback = dir.join("basalt_config.json");
+        if fallback.is_file() {
+            config_path = Some(fallback);
+        }
+    }
+    let config = config_path
+        .as_ref()
+        .map(|p| read_json(p))
+        .unwrap_or(Value::Null);
+    let mut report_path = outcome
+        .get("html_path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if report_path.is_none() {
+        let fallback = dir.join("report.html");
+        if fallback.is_file() {
+            report_path = Some(fallback);
+        }
+    }
+    let log_path = Some(dir.join("forge-output.log"));
+    let log_tail = log_path.as_ref().map(|p| text_tail(p)).unwrap_or_default();
+
+    let status = record
+        .as_ref()
+        .map(|r| r.status.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if !outcome.is_null() || !summary.is_null() {
+                "done".into()
+            } else {
+                "interrupted".into()
+            }
+        });
+    let error = record.as_ref().and_then(|r| {
+        if matches!(r.status.as_str(), "failed" | "cancelled" | "interrupted")
+            && !r.detail.trim().is_empty()
+        {
+            Some(r.detail.clone())
+        } else {
+            None
+        }
+    });
+
+    ResultData {
+        record,
+        request,
+        outcome,
+        summary,
+        probe,
+        baseline,
+        config,
+        config_path,
+        report_path,
+        log_path,
+        log_tail,
+        status,
+        error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::optimizer::{FormOptions, Mode};
+    use serde_json::json;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let base = std::env::temp_dir().join(format!(
+                "basalt-forge-artifacts-{name}-{}-{stamp}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&base).unwrap();
+            Self(fs::canonicalize(&base).unwrap_or(base))
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn request(dir: &Path, root: &Path, model: &Path) -> RunRequest {
+        RunRequest {
+            id: "run-1".into(),
+            root: root.to_string_lossy().into_owned(),
+            model: model.to_string_lossy().into_owned(),
+            mode: Mode::Run,
+            goal: "auto".into(),
+            options: FormOptions::default(),
+            args: vec!["--run".into()],
+            run_dir: dir.to_string_lossy().into_owned(),
+            config_path: dir
+                .join("basalt_config.json")
+                .to_string_lossy()
+                .into_owned(),
+            report_path: dir.join("report.html").to_string_lossy().into_owned(),
+            python_override: String::new(),
+            created: "2026-01-01T00:00:00+00:00".into(),
+        }
+    }
+
+    #[test]
+    fn load_result_reads_artifacts_and_record_status() {
+        let temp = Temp::new("done");
+        let run = temp.path().join("run");
+        fs::create_dir_all(&run).unwrap();
+        let model = temp.path().join("model.basalt");
+        fs::write(&model, b"pack").unwrap();
+        let req = request(&run, temp.path(), &model);
+        write_json_atomic(&run.join("forge-request.json"), &req).unwrap();
+        let config_path = run.join("basalt_config.json");
+        let report_path = run.join("report.html");
+        fs::write(&config_path, br#"{"version":2}"#).unwrap();
+        fs::write(&report_path, b"<html></html>").unwrap();
+        write_json_atomic(
+            &run.join("forge-result.json"),
+            &json!({"config_path": config_path, "html_path": report_path}),
+        )
+        .unwrap();
+        write_json_atomic(&run.join("summary.json"), &json!({"trials": []})).unwrap();
+        write_json_atomic(
+            &run.join("probe.json"),
+            &json!({"pack": {"quant": "NVFP4"}}),
+        )
+        .unwrap();
+        write_json_atomic(
+            &run.join("baseline.json"),
+            &json!({"total_rows_for_model": 3}),
+        )
+        .unwrap();
+        fs::write(run.join("forge-output.log"), b"line one\nline two\n").unwrap();
+        let record = RunRecord {
+            id: "run-1".into(),
+            dir: run.to_string_lossy().into_owned(),
+            status: "done".into(),
+            detail: "Profile and report saved.".into(),
+            ..Default::default()
+        };
+
+        let loaded = load_result(&run, Some(record.clone()));
+        assert_eq!(loaded.status, "done");
+        assert!(loaded.error.is_none());
+        assert_eq!(loaded.request.unwrap().id, "run-1");
+        assert_eq!(loaded.summary["trials"], json!([]));
+        assert_eq!(loaded.probe["pack"]["quant"], "NVFP4");
+        assert_eq!(loaded.baseline["total_rows_for_model"], 3);
+        assert_eq!(loaded.config["version"], 2);
+        assert_eq!(loaded.config_path.as_deref(), Some(config_path.as_path()));
+        assert_eq!(loaded.report_path.as_deref(), Some(report_path.as_path()));
+        assert_eq!(loaded.log_tail, "line one\nline two");
+        assert!(loaded.log_path.as_ref().unwrap().is_file());
+
+        let failed = load_result(
+            &run,
+            Some(RunRecord {
+                status: "failed".into(),
+                detail: "boom".into(),
+                ..record
+            }),
+        );
+        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.error.as_deref(), Some("boom"));
+        assert_eq!(failed.config["version"], 2);
+    }
+
+    #[test]
+    fn load_result_handles_missing_files_fallbacks_and_cancelled_runs() {
+        let temp = Temp::new("cancelled");
+        let run = temp.path().join("run");
+        fs::create_dir_all(&run).unwrap();
+        let model = temp.path().join("model.basalt");
+        fs::write(&model, b"pack").unwrap();
+        let req = request(&run, temp.path(), &model);
+        write_json_atomic(&run.join("forge-request.json"), &req).unwrap();
+        let record = RunRecord {
+            id: "run-1".into(),
+            dir: run.to_string_lossy().into_owned(),
+            status: "cancelled".into(),
+            detail: "Run stopped.".into(),
+            ..Default::default()
+        };
+        let loaded = load_result(&run, Some(record.clone()));
+        assert_eq!(loaded.status, "cancelled");
+        assert_eq!(loaded.error.as_deref(), Some("Run stopped."));
+        assert!(loaded.config_path.is_none());
+        assert!(loaded.report_path.is_none());
+        assert!(loaded.config.is_null());
+        assert!(loaded.request.is_some());
+        assert_eq!(loaded.log_tail, "");
+
+        let no_record = load_result(&run, None);
+        assert_eq!(no_record.status, "interrupted");
+        assert!(no_record.error.is_none());
+
+        fs::write(run.join("basalt_config.json"), b"{}").unwrap();
+        fs::write(run.join("report.html"), b"<html></html>").unwrap();
+        let fallback = load_result(&run, Some(record));
+        assert_eq!(
+            fallback.config_path.as_deref(),
+            Some(run.join("basalt_config.json").as_path())
+        );
+        assert_eq!(
+            fallback.report_path.as_deref(),
+            Some(run.join("report.html").as_path())
+        );
+
+        write_json_atomic(&run.join("forge-result.json"), &json!({"ok": true})).unwrap();
+        let done = load_result(&run, None);
+        assert_eq!(done.status, "done");
+        assert_eq!(done.outcome["ok"], true);
+
+        assert!(load_request(&temp.path().join("missing")).is_none());
+    }
+
+    #[test]
+    fn run_result_artifact_is_replaced_atomically_without_temp_files() {
+        let temp = Temp::new("result-atomic");
+        let run = temp.path().join("run");
+        fs::create_dir_all(&run).unwrap();
+        let first = json!({"ok": false, "error": "first attempt"});
+        let second = json!({"ok": true, "config_path": run.join("basalt_config.json")});
+        save_result_json(&run, &first).unwrap();
+        save_result_json(&run, &second).unwrap();
+        let saved: Value =
+            serde_json::from_slice(&fs::read(run.join("forge-result.json")).unwrap()).unwrap();
+        assert_eq!(saved, second);
+        let entries = fs::read_dir(&run)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, vec!["forge-result.json"]);
+        let loaded = load_result(&run, None);
+        assert_eq!(loaded.outcome["ok"], true);
+        assert_eq!(loaded.status, "done");
+    }
+}

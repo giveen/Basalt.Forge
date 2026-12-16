@@ -1,0 +1,373 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub fn data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("BASALT_FORGE_DATA") {
+        return PathBuf::from(dir);
+    }
+    dirs::data_dir()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        .join("Basalt Forge")
+}
+
+pub fn default_runs_dir() -> PathBuf {
+    data_dir().join("runs")
+}
+
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Could not create {}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&tmp, bytes).with_context(|| format!("Could not write {}", tmp.display()))?;
+    if let Err(first) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(path);
+        fs::rename(&tmp, path)
+            .with_context(|| format!("Could not replace {} ({first})", path.display()))?;
+    }
+    Ok(())
+}
+
+pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)?;
+    write_atomic(path, &bytes)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Settings {
+    pub root: String,
+    pub python: String,
+    pub runs_dir: String,
+    pub model_path: String,
+    pub last_model_dir: String,
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        Self::load_from(&data_dir().join("settings.json"))
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let mut settings = fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).ok())
+            .unwrap_or_default();
+        if settings.runs_dir.trim().is_empty() {
+            let fallback = path
+                .parent()
+                .map(|parent| parent.join("runs"))
+                .unwrap_or_else(default_runs_dir);
+            settings.runs_dir = fallback.to_string_lossy().into_owned();
+        }
+        settings
+    }
+
+    pub fn save(&self) -> Result<()> {
+        self.save_to(&data_dir().join("settings.json"))
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        write_json_atomic(path, self)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RunRecord {
+    pub id: String,
+    pub dir: String,
+    pub created: String,
+    pub updated: String,
+    pub model: String,
+    pub model_name: String,
+    pub mode: String,
+    pub goal: String,
+    pub status: String,
+    pub detail: String,
+    pub config_path: String,
+    pub report_path: String,
+}
+
+pub fn load_recent_file(path: &Path) -> Vec<RunRecord> {
+    let mut records: Vec<RunRecord> = fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    for record in &mut records {
+        if record.status == "running" {
+            record.status = "interrupted".into();
+            record.detail = "The app closed before this run finished.".into();
+            record.updated = chrono::Local::now().to_rfc3339();
+        }
+    }
+    records.sort_by(|a, b| b.updated.cmp(&a.updated));
+    let _ = write_json_atomic(path, &records);
+    records
+}
+
+pub fn load_recent() -> Vec<RunRecord> {
+    load_recent_file(&data_dir().join("recent-runs.json"))
+}
+
+pub fn save_recent_file(path: &Path, records: &[RunRecord]) -> Result<()> {
+    write_json_atomic(path, &records.to_vec())
+}
+
+pub fn save_recent(records: &[RunRecord]) -> Result<()> {
+    save_recent_file(&data_dir().join("recent-runs.json"), records)
+}
+
+pub fn upsert_in(records: &mut Vec<RunRecord>, record: RunRecord) {
+    if let Some(slot) = records.iter_mut().find(|item| item.id == record.id) {
+        *slot = record;
+    } else {
+        records.insert(0, record);
+    }
+    records.sort_by(|a, b| b.updated.cmp(&a.updated));
+}
+
+pub fn upsert_recent(records: &mut Vec<RunRecord>, record: RunRecord) {
+    upsert_in(records, record);
+    let _ = save_recent(records);
+}
+
+pub fn format_size(bytes: u64) -> String {
+    let gib = bytes as f64 / 1_073_741_824.0;
+    if gib >= 1.0 {
+        format!("{gib:.1} GB")
+    } else {
+        let mib = bytes as f64 / 1_048_576.0;
+        if mib >= 1.0 {
+            format!("{mib:.0} MB")
+        } else if bytes >= 1024 {
+            format!("{:.0} KB", bytes as f64 / 1024.0)
+        } else {
+            format!("{bytes} B")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let base = std::env::temp_dir().join(format!(
+                "basalt-forge-settings-{name}-{}-{stamp}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&base).unwrap();
+            Self(fs::canonicalize(&base).unwrap_or(base))
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn record(id: &str, status: &str, updated: &str) -> RunRecord {
+        RunRecord {
+            id: id.into(),
+            status: status.into(),
+            updated: updated.into(),
+            detail: format!("{id} {status}"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn atomic_writes_replace_content_without_temp_files() {
+        let temp = Temp::new("atomic");
+        let path = temp.path().join("nested").join("settings.json");
+        write_atomic(&path, b"first").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        write_atomic(&path, b"second").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        let entries = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0], "settings.json");
+    }
+
+    #[test]
+    fn json_settings_roundtrip() {
+        let temp = Temp::new("json");
+        let path = temp.path().join("settings.json");
+        let settings = Settings {
+            root: "/tmp/install".into(),
+            python: "".into(),
+            runs_dir: "/tmp/runs".into(),
+            model_path: "/tmp/model.basalt".into(),
+            last_model_dir: "/tmp/models".into(),
+        };
+        write_json_atomic(&path, &settings).unwrap();
+        let loaded: Settings = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(loaded.root, settings.root);
+        assert_eq!(loaded.python, settings.python);
+        assert_eq!(loaded.runs_dir, settings.runs_dir);
+        assert_eq!(loaded.model_path, settings.model_path);
+        assert_eq!(loaded.last_model_dir, settings.last_model_dir);
+    }
+
+    #[test]
+    fn recent_runs_are_sorted_and_newest_first() {
+        let mut records = Vec::new();
+        upsert_in(
+            &mut records,
+            record("older", "done", "2026-01-01T00:00:00+00:00"),
+        );
+        upsert_in(
+            &mut records,
+            record("newer", "done", "2026-02-01T00:00:00+00:00"),
+        );
+        let ids = records.iter().map(|r| r.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, vec!["newer", "older"]);
+
+        let mut replacement = record("older", "failed", "2026-03-01T00:00:00+00:00");
+        replacement.detail = "failed detail".into();
+        upsert_in(&mut records, replacement);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].id, "older");
+        assert_eq!(records[0].detail, "failed detail");
+        let ids = records.iter().map(|r| r.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, vec!["older", "newer"]);
+    }
+
+    #[test]
+    fn load_recent_marks_running_records_interrupted_and_saves_them() {
+        let temp = Temp::new("recent");
+        let path = temp.path().join("recent-runs.json");
+        let records = vec![
+            record("running-old", "running", "2026-01-01T00:00:00+00:00"),
+            record("done-new", "done", "2026-02-01T00:00:00+00:00"),
+            record("cancelled", "cancelled", "2026-01-15T00:00:00+00:00"),
+        ];
+        save_recent_file(&path, &records).unwrap();
+        let loaded = load_recent_file(&path);
+        let ids = loaded.iter().map(|r| r.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, vec!["running-old", "done-new", "cancelled"]);
+        assert!(
+            loaded
+                .windows(2)
+                .all(|pair| pair[0].updated >= pair[1].updated)
+        );
+        let interrupted = loaded.iter().find(|r| r.id == "running-old").unwrap();
+        assert_eq!(interrupted.status, "interrupted");
+        assert_eq!(
+            interrupted.detail,
+            "The app closed before this run finished."
+        );
+        assert_eq!(
+            loaded.iter().find(|r| r.id == "cancelled").unwrap().status,
+            "cancelled"
+        );
+        assert_eq!(
+            loaded.iter().find(|r| r.id == "done-new").unwrap().status,
+            "done"
+        );
+        let saved: Vec<RunRecord> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved.iter().find(|r| r.id == "running-old").unwrap().status,
+            "interrupted"
+        );
+
+        let missing = temp.path().join("missing.json");
+        assert!(load_recent_file(&missing).is_empty());
+    }
+
+    #[test]
+    fn settings_roundtrip_and_atomic_replacement_in_a_temp_data_folder() {
+        let temp = Temp::new("data-folder");
+        let data = temp.path().join("data");
+        let path = data.join("settings.json");
+        let mut settings = Settings {
+            root: "/tmp/install".into(),
+            python: String::new(),
+            runs_dir: String::new(),
+            model_path: "/tmp/model.basalt".into(),
+            last_model_dir: "/tmp/models".into(),
+        };
+        settings.save_to(&path).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.root, "/tmp/install");
+        assert_eq!(loaded.model_path, "/tmp/model.basalt");
+        assert_eq!(loaded.last_model_dir, "/tmp/models");
+        assert_eq!(
+            loaded.runs_dir,
+            data.join("runs").to_string_lossy().into_owned()
+        );
+
+        settings.root = "/tmp/install-two".into();
+        settings.python = "/tmp/alt/python".into();
+        settings.runs_dir = "/tmp/runs-two".into();
+        settings.model_path = "/tmp/two.basalt".into();
+        settings.last_model_dir = "/tmp/two".into();
+        settings.save_to(&path).unwrap();
+        let replaced = Settings::load_from(&path);
+        assert_eq!(replaced.root, settings.root);
+        assert_eq!(replaced.python, settings.python);
+        assert_eq!(replaced.runs_dir, settings.runs_dir);
+        assert_eq!(replaced.model_path, settings.model_path);
+        assert_eq!(replaced.last_model_dir, settings.last_model_dir);
+        let entries = fs::read_dir(&data)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, vec!["settings.json"]);
+        assert!(
+            Settings::load_from(&temp.path().join("missing.json"))
+                .root
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn recent_runs_file_replacement_is_atomic_and_has_no_temp_files() {
+        let temp = Temp::new("recent-atomic");
+        let data = temp.path().join("data");
+        let path = data.join("recent-runs.json");
+        save_recent_file(
+            &path,
+            &[record("first", "done", "2026-01-01T00:00:00+00:00")],
+        )
+        .unwrap();
+        save_recent_file(
+            &path,
+            &[
+                record("second", "failed", "2026-03-01T00:00:00+00:00"),
+                record("first", "done", "2026-01-01T00:00:00+00:00"),
+            ],
+        )
+        .unwrap();
+        let saved: Vec<RunRecord> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].id, "second");
+        let loaded = load_recent_file(&path);
+        assert_eq!(loaded[0].id, "second");
+        assert_eq!(loaded[1].id, "first");
+        let entries = fs::read_dir(&data)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, vec!["recent-runs.json"]);
+    }
+}

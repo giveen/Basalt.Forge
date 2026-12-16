@@ -1,0 +1,48 @@
+[package]
+name = "basalt-forge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+gpui = { version = "0.2.2", features = ["runtime_shaders", "font-kit"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+dirs = "6"
+chrono = "0.4"
+regex = "1"
+async-channel = "2"
+unicode-segmentation = "1"
+unicode-linebreak = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+# xattr 0.2.3 uses libc::ENOATTR, which libc no longer defines on Linux. See third_party/xattr-0.2.3/BASALT.md.
+[patch.crates-io]
+xattr = { path = "third_party/xattr-0.2.3" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package.resvg]
+opt-level = 3
+
+[profile.dev.package.tiny-skia]
+opt-level = 3

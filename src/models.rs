@@ -1,0 +1,231 @@
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelPack {
+    pub path: String,
+    pub name: String,
+    pub dir: String,
+    pub size: u64,
+    pub modified: u64,
+}
+
+pub fn discover(root: &Path, extra_dir: &str) -> Vec<ModelPack> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    dirs.push(root.join("models"));
+    if let Some(parent) = root.parent() {
+        dirs.push(parent.join("models"));
+    }
+    if !extra_dir.trim().is_empty() {
+        dirs.push(PathBuf::from(extra_dir));
+    }
+    let part_re = Regex::new(r"(?i)-(\d+)\.basalt$").unwrap();
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut stack = vec![(dir.clone(), 0usize)];
+        while let Some((folder, depth)) = stack.pop() {
+            if depth > 3 {
+                continue;
+            }
+            let Ok(read) = fs::read_dir(&folder) else {
+                continue;
+            };
+            for entry in read.flatten() {
+                let path = entry.path();
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_dir() {
+                    stack.push((path, depth + 1));
+                    continue;
+                }
+                if !file_type.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.to_ascii_lowercase().ends_with(".basalt") {
+                    continue;
+                }
+                if let Some(caps) = part_re.captures(&name)
+                    && caps
+                        .get(1)
+                        .and_then(|m| m.as_str().parse::<u32>().ok())
+                        .is_none_or(|part| part > 1)
+                {
+                    continue;
+                }
+                let canonical = fs::canonicalize(&path).unwrap_or(path.clone());
+                let key = canonical.to_string_lossy().into_owned();
+                if !seen.insert(key) {
+                    continue;
+                }
+                let meta = entry.metadata().ok();
+                let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let modified = meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let dir = canonical
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let name = canonical
+                    .file_name()
+                    .map(|v| v.to_string_lossy().into_owned())
+                    .unwrap_or(name);
+                found.push(ModelPack {
+                    path: canonical.to_string_lossy().into_owned(),
+                    name,
+                    dir,
+                    size,
+                    modified,
+                });
+            }
+        }
+    }
+    found.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    if found.len() > 300 {
+        found.truncate(300);
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let base = std::env::temp_dir().join(format!(
+                "basalt-forge-models-{name}-{}-{stamp}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&base).unwrap();
+            Self(fs::canonicalize(&base).unwrap_or(base))
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, b"pack").unwrap();
+    }
+
+    #[test]
+    fn discovery_honors_dirs_depth_parts_and_extra_folder() {
+        let temp = Temp::new("discover");
+        let parent = temp.path().join("workspace");
+        let root = parent.join("install");
+        let models = root.join("models");
+        let extra = temp.path().join("extra models");
+
+        write(&models.join("root.basalt"));
+        write(&models.join("Pack-00.basalt"));
+        write(&models.join("Pack-01.basalt"));
+        write(&models.join("Pack-02.basalt"));
+        write(&models.join("Pack-10.basalt"));
+        write(&models.join("Pack-99.basalt"));
+        write(&models.join("readme.txt"));
+        write(&models.join("sub/d1.basalt"));
+        write(&models.join("sub/a/d2.basalt"));
+        write(&models.join("sub/a/b/d3.basalt"));
+        write(&models.join("sub/a/b/c/d4.basalt"));
+        write(&parent.join("models/sibling.basalt"));
+        write(&extra.join("extra.basalt"));
+        write(&extra.join("extra-03.basalt"));
+
+        let found = discover(&root, extra.to_str().unwrap());
+        let names = found
+            .iter()
+            .map(|model| model.name.as_str())
+            .collect::<HashSet<_>>();
+        let expected = HashSet::from([
+            "root.basalt",
+            "Pack-00.basalt",
+            "Pack-01.basalt",
+            "d1.basalt",
+            "d2.basalt",
+            "d3.basalt",
+            "sibling.basalt",
+            "extra.basalt",
+        ]);
+        assert_eq!(names, expected);
+        assert_eq!(found.len(), expected.len());
+        for model in &found {
+            assert!(Path::new(&model.path).is_absolute());
+            assert!(Path::new(&model.path).is_file());
+            assert_eq!(model.size, 4);
+            assert!(!model.dir.is_empty());
+        }
+        let root_model = found.iter().find(|m| m.name == "root.basalt").unwrap();
+        assert_eq!(
+            Path::new(&root_model.dir),
+            fs::canonicalize(&models).unwrap()
+        );
+
+        let without_extra = discover(&root, "");
+        assert_eq!(without_extra.len(), 7);
+        assert!(!without_extra.iter().any(|m| m.name == "extra.basalt"));
+
+        let deduped = discover(&root, models.to_str().unwrap());
+        assert_eq!(deduped.len(), 7);
+    }
+
+    #[test]
+    fn discovery_keeps_more_than_part_one_only_when_not_numbered() {
+        let temp = Temp::new("parts");
+        let root = temp.path().join("install");
+        let models = root.join("models");
+        write(&models.join("model-name.basalt"));
+        write(&models.join("model-01.basalt"));
+        write(&models.join("model-02.basalt"));
+        write(&models.join("model-1.basalt"));
+        write(&models.join("model-2.basalt"));
+        write(&models.join("model-002.basalt"));
+        write(&models.join("model-01.BASALT"));
+        let found = discover(&root, "");
+        let names = found
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect::<HashSet<_>>();
+        assert!(names.contains("model-name.basalt"));
+        assert!(names.contains("model-01.basalt"));
+        assert!(names.contains("model-1.basalt"));
+        assert!(names.contains("model-01.BASALT"));
+        assert!(!names.contains("model-02.basalt"));
+        assert!(!names.contains("model-2.basalt"));
+        assert!(!names.contains("model-002.basalt"));
+    }
+}

@@ -1,0 +1,234 @@
+use crate::app::{Forge, window_is_narrow};
+use crate::optimizer::Mode;
+use crate::theme::*;
+use gpui::prelude::*;
+use gpui::*;
+
+pub(super) fn fmt_duration(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    } else {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
+}
+
+pub(super) fn fmt_ctx(tokens: u64) -> String {
+    if tokens >= 1_048_576 {
+        format!("{:.1}M", tokens as f64 / 1_048_576.0)
+    } else if tokens >= 1024 {
+        format!("{:.0}K", tokens as f64 / 1024.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn stat_card(title: &'static str, value: String, hint: &'static str) -> Div {
+    panel()
+        .flex_1()
+        .min_w(px(150.))
+        .gap(px(2.))
+        .p(px(14.))
+        .child(label(title, 12., MUTED))
+        .child(label(value, 22., FG).font_family("BasaltSemibold"))
+        .child(label(hint, 11.5, MUTED))
+}
+
+impl Forge {
+    pub fn run_page(&self, cx: &Context<Self>) -> Div {
+        let width = px(1280.);
+        let Some(run) = &self.s.active_run else {
+            return self.page_scroll(
+                "run-scroll",
+                width,
+                col()
+                    .w_full()
+                    .child(self.page_header("Current run", "No run is active.".into(), None))
+                    .child(panel().child(action(
+                        cx,
+                        "run-back-optimize",
+                        primary_button("Go to Optimize"),
+                        |ui, window, cx| ui.navigate(crate::state::Page::Optimize, window, cx),
+                    ))),
+            );
+        };
+        let elapsed = run.started.elapsed().as_secs();
+        let model_name = run
+            .request
+            .model_path()
+            .file_name()
+            .map(|v| v.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Model".into());
+        let detail = format!(
+            "{model_name} · {} · {} · {}",
+            run.request.goal,
+            run.request.mode.label(),
+            fmt_duration(elapsed)
+        );
+        let header = self.page_header(
+            "Running optimizer",
+            detail,
+            Some(
+                action(
+                    cx,
+                    "run-stop",
+                    danger_button("Stop run"),
+                    |ui, window, cx| ui.ask_stop(window, cx),
+                )
+                .into_any_element(),
+            ),
+        );
+
+        let trial_count = run.live_trials.len();
+        let stats = row()
+            .w_full()
+            .flex_wrap()
+            .gap(px(10.))
+            .child(stat_card("Elapsed", fmt_duration(elapsed), "Wall clock"))
+            .child(stat_card(
+                "Trials",
+                trial_count.to_string(),
+                "Started so far",
+            ))
+            .child(stat_card(
+                "Best decode",
+                if run.best_tg > 0.0 {
+                    format!("{:.1} t/s", run.best_tg)
+                } else {
+                    "—".into()
+                },
+                "From passing trials",
+            ))
+            .child(stat_card(
+                "Best prefill",
+                if run.best_pp > 0.0 {
+                    format!("{:.1} t/s", run.best_pp)
+                } else {
+                    "—".into()
+                },
+                "From passing trials",
+            ))
+            .child(stat_card(
+                "Max context",
+                if run.max_ctx > 0 {
+                    fmt_ctx(run.max_ctx)
+                } else {
+                    "—".into()
+                },
+                "Tokens seen in a passing trial",
+            ));
+
+        let mut trials_panel = panel().child(section_title(
+            "Trials",
+            "Live results reported by basalt-optimize.",
+        ));
+        if run.live_trials.is_empty() {
+            trials_panel = trials_panel.child(
+                row()
+                    .gap(px(10.))
+                    .py(px(6.))
+                    .child(icon("clock").size(px(17.)).text_color(rgb(ACCENT)))
+                    .child(label(
+                        if run.request.mode == Mode::Instant {
+                            "Probing the machine and writing the instant profile…"
+                        } else if run.request.mode == Mode::Plan {
+                            "Probing the machine and building the plan…"
+                        } else {
+                            "Probing the machine and planning the trial set. The first trial can take a while to load and benchmark."
+                        },
+                        13.5,
+                        SOFT,
+                    )),
+            );
+        } else {
+            let mut table = col()
+                .w_full()
+                .id("run-trials")
+                .max_h(px(230.))
+                .overflow_y_scroll()
+                .gap(px(0.));
+            table = table.child(
+                row()
+                    .flex_none()
+                    .w_full()
+                    .h(px(28.))
+                    .px(px(6.))
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .child(label("Trial", 11.5, MUTED).w(px(66.)))
+                    .child(label("Status", 11.5, MUTED).w(px(96.)))
+                    .child(label("Decode", 11.5, MUTED).w(px(110.)))
+                    .child(label("Prefill", 11.5, MUTED).w(px(110.)))
+                    .child(label("Context", 11.5, MUTED).w(px(96.)))
+                    .child(label("Time", 11.5, MUTED).flex_1()),
+            );
+            for trial in &run.live_trials {
+                let color = if trial.status == "OK" { GREEN } else { AMBER };
+                table = table.child(
+                    row()
+                        .flex_none()
+                        .w_full()
+                        .h(px(31.))
+                        .px(px(6.))
+                        .border_b_1()
+                        .border_color(rgba(0xffffff0a))
+                        .child(mono(trial.id.clone(), 12.5, FG).w(px(66.)))
+                        .child(label(trial.status.clone(), 12.5, color).w(px(96.)))
+                        .child(mono(format!("{:.1} t/s", trial.tg), 12.5, FG).w(px(110.)))
+                        .child(mono(format!("{:.1} t/s", trial.pp), 12.5, SOFT).w(px(110.)))
+                        .child(mono(fmt_ctx(trial.ctx), 12.5, SOFT).w(px(96.)))
+                        .child(mono(format!("{}s", trial.elapsed), 12.5, MUTED).flex_1()),
+                );
+            }
+            trials_panel = trials_panel.child(table);
+        }
+
+        let log_lines = run
+            .log
+            .iter()
+            .rev()
+            .take(220)
+            .rev()
+            .map(|line| {
+                mono(
+                    line.text.clone(),
+                    11.5,
+                    if line.err { 0xb9a49c } else { 0xaab3ba },
+                )
+                .w_full()
+                .min_w_0()
+            })
+            .collect::<Vec<_>>();
+        let mut log_panel = panel().child(section_title(
+            "Output",
+            "Live output from basalt-optimize. The full log is saved in the run folder.",
+        ));
+        if log_lines.is_empty() {
+            log_panel = log_panel.child(label("Waiting for output…", 13., MUTED));
+        } else {
+            log_panel = log_panel.child(
+                col()
+                    .id("run-log")
+                    .w_full()
+                    .max_h(px(300.))
+                    .overflow_y_scroll()
+                    .gap(px(1.))
+                    .p(px(10.))
+                    .rounded(px(7.))
+                    .bg(rgb(0x111315))
+                    .children(log_lines),
+            );
+        }
+        let _ = window_is_narrow;
+        self.page_scroll(
+            "run-scroll",
+            width,
+            col()
+                .w_full()
+                .gap(px(14.))
+                .child(header)
+                .child(stats)
+                .child(trials_panel)
+                .child(log_panel),
+        )
+    }
+}
