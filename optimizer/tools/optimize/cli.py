@@ -439,10 +439,10 @@ def main(argv: list[str] | None = None) -> int:
 
     def workload(name):
         spec = USE_CASES[name]
-        # Compare like-for-like short generations. The long structured fixture
-        # remains part of the wider search, including explicit repetition runs.
+        # Use the same conversation and prefill tests on both candidates.
+        # Wider searches keep structured and prose generation as well.
         if quick_pair and name == "single":
-            return replace(spec, fixtures="conv,prose")
+            return replace(spec, fixtures="conv")
         return spec
 
     if not do_run:

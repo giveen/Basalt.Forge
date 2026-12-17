@@ -171,7 +171,7 @@ Choose **Quick** (`--quick`) or **Full** (`--full`) for previews and live runs. 
 
 Quick normally compares two distinct configurations per goal with one repetition each. It starts with a hardware-informed profile and tries another candidate, drawing replacements from the remaining search if a trial fails. It can miss a faster configuration. Select **Exhaustive sweep** with Quick to run the wider one-repetition search. Explicit targets, screening, confirmation, custom levels, factor overrides or multiple iterations also enable the wider search. Full uses three repetitions and confirmation.
 
-For Auto and Single stream, default Quick measures conversation and prose. Select Full, Exhaustive sweep or an explicit repetition count to include long structured generation. An explicit context below 10,240 tokens also omits structured generation to leave room for its prompt. The HTML report lists the fixtures. Compare throughput only across matching workloads.
+For Auto and Single stream, default Quick measures conversation and prefill. Select Full, Exhaustive sweep or an explicit repetition count to include prose and long structured generation. An explicit context below 10,240 tokens also omits structured generation to leave room for its prompt. The HTML report lists the fixtures. Compare throughput only across matching workloads.
 
 ### 5. Advanced options
 

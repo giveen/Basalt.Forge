@@ -185,7 +185,7 @@ class QuickComparisonTests(unittest.TestCase):
         _, plan = self.run_cli(plan=True)
         calls, doc = self.run_cli()
         self.assertEqual(plan["planned_configs"], 2)
-        self.assertEqual(plan["fixtures"], "conv,prose")
+        self.assertEqual(plan["fixtures"], "conv")
         for option in (["--exhaustive"], ["--reps", "2"], ["--full"]):
             _, wider = self.run_cli(*option, plan=True)
             self.assertEqual(wider["fixtures"], "conv,struct,prose")
