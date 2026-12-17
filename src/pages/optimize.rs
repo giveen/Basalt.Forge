@@ -532,7 +532,7 @@ impl Forge {
         let goal_panel = panel()
             .child(section_title(
                 "2   Goal",
-                "Start with Auto, or choose a specific workload.",
+                "Choose what to optimize. Longer context and more simultaneous requests both use extra memory.",
             ))
             .child(goal_grid);
 
@@ -544,13 +544,13 @@ impl Forge {
             ))
             .child(
                 row().w_full().flex_wrap().gap(px(8.)).children(
-                    [Mode::Instant, Mode::Plan, Mode::Run]
+                    [Mode::Run, Mode::Instant, Mode::Plan]
                         .iter()
                         .enumerate()
                         .map(|(i, mode)| mode_chip(cx, i, *mode, form.mode == *mode)),
                 ),
             )
-            .when(form.mode == Mode::Run, |d| {
+            .when(form.mode != Mode::Instant, |d| {
                 d.child(
                     col()
                         .gap(px(6.))
@@ -582,7 +582,7 @@ impl Forge {
                                     if form.full {
                                         "Broader search with three repetitions and a final check by default."
                                     } else {
-                                        "Auto tests conversation and prefill. It can stop early at full context."
+                                        "Usually compares two profiles. Advanced search options can expand the run."
                                     },
                                     12.5,
                                     MUTED,
@@ -616,6 +616,12 @@ impl Forge {
                 .w_full()
                 .gap(px(12.))
                 .pt(px(4.))
+                .child(label(
+                    "Saved profile port · leave blank to choose an available port",
+                    12.,
+                    SOFT,
+                ))
+                .child(self.field("serve-port"))
                 .child(field_pair(
                     "Max context cap",
                     "max-ctx",
@@ -894,7 +900,7 @@ impl Forge {
                     .child(summary_row("Mode", form.mode.label(), FG, false))
                     .child(summary_row(
                         "Depth",
-                        if form.mode == Mode::Run {
+                        if form.mode != Mode::Instant {
                             if form.full { "Full" } else { "Quick" }
                         } else {
                             "—"

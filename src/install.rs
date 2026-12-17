@@ -271,11 +271,18 @@ fn describe_doctor(doc: &Value) -> String {
             let name = gpu["name"].as_str().unwrap_or("GPU");
             let mib = gpu["vram_mib"].as_u64().unwrap_or(0);
             if mib > 0 {
-                parts.push(format!("{name} ({:.0} GB)", mib as f64 / 1024.0));
+                parts.push(format!("{name} ({:.0} GiB)", mib as f64 / 1024.0));
             } else {
                 parts.push(name.to_string());
             }
         }
+    }
+    if let Some(total) = doc["ram"]["total_mib"].as_u64() {
+        let mut ram = format!("{:.0} GiB RAM", total as f64 / 1024.);
+        if let Some(free) = doc["ram"]["available_mib"].as_u64() {
+            ram.push_str(&format!(" ({:.0} GiB available)", free as f64 / 1024.));
+        }
+        parts.push(ram);
     }
     let driver = doc["driver"]["name"].as_str().unwrap_or("");
     let cuda = doc["driver"]["cuda"].as_str().unwrap_or("");
@@ -538,48 +545,57 @@ pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
             Err(_) => run_quick(&engine, &["doctor", "--json"], &root),
         };
         match result {
-            Ok(out) if out.status.success() => {
+            Ok(out) => {
                 let doc: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
-                let ok = doc["ok"] == true;
                 let summary = describe_doctor(&doc);
                 report.doctor_summary = summary.clone();
-                if ok {
-                    let has_gpu = doc["gpus"].as_array().is_some_and(|g| !g.is_empty());
-                    if has_gpu {
-                        report.checks.push(CheckItem {
-                            label: "Machine check".into(),
-                            detail: summary,
-                            status: CheckStatus::Ok,
-                        });
+                let failures: Vec<_> = doc["checks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|check| check["status"] == "fail")
+                    .collect();
+                let port_only = !failures.is_empty() && failures.iter().all(|c| c["id"] == "port");
+                let messages = failures
+                    .iter()
+                    .filter_map(|c| c["message"].as_str().or_else(|| c["id"].as_str()))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let (status, detail) = if port_only {
+                    (
+                        CheckStatus::Warn,
+                        format!("{summary} · {messages} · Forge can select another port."),
+                    )
+                } else if !out.status.success() || doc["ok"] != true || !failures.is_empty() {
+                    let reason = if !messages.is_empty() {
+                        messages
+                    } else if doc.is_object() {
+                        summary
                     } else {
-                        let detail = format!("{summary} · No NVIDIA GPU was found.");
-                        report.warnings.push(detail.clone());
-                        report.checks.push(CheckItem {
-                            label: "Machine check".into(),
-                            detail,
-                            status: CheckStatus::Warn,
-                        });
-                    }
+                        last_lines(&out.stdout, &out.stderr)
+                    };
+                    (
+                        CheckStatus::Failed,
+                        format!("basalt doctor failed: {reason}"),
+                    )
+                } else if doc["gpus"].as_array().is_none_or(Vec::is_empty) {
+                    (
+                        CheckStatus::Warn,
+                        format!("{summary} · No NVIDIA GPU was found."),
+                    )
                 } else {
-                    let detail = format!("basalt doctor did not report ready: {summary}");
-                    report.errors.push(detail.clone());
-                    report.checks.push(CheckItem {
-                        label: "Machine check".into(),
-                        detail,
-                        status: CheckStatus::Failed,
-                    });
+                    (CheckStatus::Ok, summary)
+                };
+                if status == CheckStatus::Warn {
+                    report.warnings.push(detail.clone());
                 }
-            }
-            Ok(out) => {
-                let detail = format!(
-                    "basalt doctor failed: {}",
-                    last_lines(&out.stdout, &out.stderr)
-                );
-                report.errors.push(detail.clone());
+                if status == CheckStatus::Failed {
+                    report.errors.push(detail.clone());
+                }
                 report.checks.push(CheckItem {
                     label: "Machine check".into(),
                     detail,
-                    status: CheckStatus::Failed,
+                    status,
                 });
             }
             Err(e) => {
@@ -794,6 +810,35 @@ exit 2
                 .join("python")
         );
         assert_ne!(resolved, fs::canonicalize(&target).unwrap());
+    }
+
+    #[test]
+    fn busy_port_is_a_warning_but_other_doctor_failures_still_block() {
+        let temp = Temp::new("port");
+        let root = fake_install(&temp, "install");
+        for mixed in [false, true] {
+            let mut doc = serde_json::json!({"ok":false,"ram":{"total_mib":32768,"available_mib":16384},
+                "checks":[{"id":"port","status":"fail","message":"8080 busy"}]});
+            if mixed {
+                doc["checks"].as_array_mut().unwrap().push(
+                    serde_json::json!({"id":"gpu","status":"fail","message":"driver missing"}),
+                );
+            }
+            write_exec(
+                &root.join("bin/basalt"),
+                &format!(
+                    "#!/bin/sh\nif [ \"$1\" = --version ]; then echo v1; exit 0; fi\necho '{doc}'\nexit 1\n"
+                ),
+            );
+            let report = validate_install(&root, "");
+            assert_eq!(report.valid, !mixed);
+            assert!(report.doctor_summary.contains("32 GiB RAM"));
+            if mixed {
+                assert!(report.errors.join(" ").contains("driver missing"));
+            } else {
+                assert!(report.warnings.join(" ").contains("8080 busy"));
+            }
+        }
     }
 
     #[test]

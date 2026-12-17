@@ -175,7 +175,9 @@ Auto can test native context first when a community run scores at least 90% simi
 
 ### Reading the recommendation
 
-**Why this profile** explains the selection and shows three context sizes. **Selected** is the configured capacity. **Resident** estimates how many tokens can fit while keeping routed experts on the GPUs. **Startup** estimates how large a context can start, including cases where experts may move to system RAM. These estimates come from Basalt's plan for the chosen GPU placement and KV format. They do not measure sustained speed at maximum context.
+**Saved context** sets the serving limit in `basalt_config.json`. **Resident estimate** shows how many tokens may fit while keeping routed experts on the GPUs. **Startup estimate** shows how much context may load if some experts move to system RAM. These estimates depend on GPU placement and KV format. They do not measure sustained speed at maximum context.
+
+**Longest tested** compares successful benchmark trials. A single trial can also win Fastest and Balanced. Forge shows that trial once. For a longer serving context, choose the Max context goal and check the saved limit after benchmarking.
 
 Confidence is a heuristic. Clean measurements start at Medium. Three valid repetitions or a successful early stop with corroborating community data can raise it to High. A warning lowers it to Low. Forge flags missing or inconsistent measurements, throughput spread above 15%, large GPU clock changes and possible RAM spill. The HTML report lists individual trial warnings.
 
@@ -190,6 +192,8 @@ Forge validates a staged profile with `basalt config check` before replacing a s
 For Auto and Single stream, default Quick measures conversation and prefill. Select Full, Exhaustive sweep or an explicit repetition count to include prose and long structured generation. An explicit context below 10,240 tokens also omits structured generation to leave room for its prompt. The HTML report lists the fixtures. Compare throughput only across matching workloads.
 
 ### 5. Advanced options
+
+**Saved profile port** applies to Instant and Optimize. Leave it blank to try 8080 and fall back to a free loopback port at save time. Enter a port from 1 to 65535 to require it (`--serve-port N`). If that port is busy, Forge preserves the previous profile. A port can become occupied after saving. In that case append `--port N` to the Basalt start command. Trial and verification servers always use temporary ports.
 
 Open **Advanced options** to set:
 

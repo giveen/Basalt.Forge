@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -171,14 +172,30 @@ def _validate_config(engine_bin: str, cfg_path: Path) -> bool:
     return True
 
 
-def _publish_config(engine_bin, destination, cfg, model_path, probe):
+def _profile_port(requested=0):
+    with socket.socket() as sock:
+        try:
+            sock.bind(("127.0.0.1", requested or 8080))
+        except OSError:
+            if requested:
+                raise
+            sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _publish_config(engine_bin, destination, cfg, model_path, probe, port=0):
     """Keep any previous profile intact until Basalt accepts its replacement."""
     target = Path(destination)
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".json", delete=False) as f:
         staged = Path(f.name)
     try:
-        write_basalt_config(staged, cfg, model_path, probe)
+        try:
+            selected = _profile_port(port)
+        except OSError as exc:
+            print(f"Cannot use serving port {port or 'auto'}: {exc}", file=sys.stderr)
+            return None
+        write_basalt_config(staged, {**cfg, "serve_port": selected}, model_path, probe)
         if not _validate_config(engine_bin, staged):
             return None
         staged.replace(target)
@@ -298,6 +315,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--auto", action="store_true", help="Autonomous one-command tune (single + ceiling probe + save config & report)")
     ap.add_argument("--run", action="store_true", help="Execute live benchmark sweeps")
     ap.add_argument("--plan-only", dest="plan_only", action="store_true", help="Print probe & experiment plan only (no GPU runs)")
+    ap.add_argument("--serve-port", type=int, default=0, help="Saved profile port (0 chooses an available port)")
     ap.add_argument("--instant-config", default="", help="Write a probe-derived basalt_config.json immediately and exit (no sweeps)")
     ap.add_argument("--use-case", choices=["auto", "single", "max-context", "agents", "multi-user", "all"], default="auto")
     ap.add_argument("--quick", action="store_true", help="Compare two prioritized profiles, retry failed candidates. Use --exhaustive for the full quick array.")
@@ -339,9 +357,22 @@ def _build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _quick_plan(anchor, design, probe, uc, baseline, args):
+    """Preview and execution must prioritize the same first two candidates."""
+    choices = _quick_candidates(anchor, design, probe, uc)
+    reference = None
+    if args.use_case == "auto" and not args.max_runs and choices:
+        reference = _auto_reference(choices[0], baseline, probe)
+        if reference:
+            anchor, choices[0] = choices[0], anchor
+    return anchor, choices, reference
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = _build_parser()
     a = ap.parse_args(argv)
+    if not 0 <= a.serve_port <= 65535:
+        ap.error("--serve-port must be between 0 and 65535")
     if a.selftest:
         return _run_selftest()
 
@@ -407,7 +438,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"error: {exc}", file=sys.stderr)
             return 2 if isinstance(exc, ValueError) else 1
-        out_p = _publish_config(engine_bin, a.instant_config, inst_cfg, str(Path(model_path).resolve()), probe)
+        out_p = _publish_config(engine_bin, a.instant_config, inst_cfg, str(Path(model_path).resolve()), probe, a.serve_port)
         valid = out_p is not None
         if a.json:
             print(json.dumps({"config_path": str(out_p) if valid else None, "config": inst_cfg, "valid": valid}, indent=2))
@@ -450,7 +481,7 @@ def main(argv: list[str] | None = None) -> int:
         print("  [5] Save instant config only and exit")
         g = input("Goal [1-5] (Enter = 1): ").strip() or "1"
         if g == "5":
-            out_p = _publish_config(engine_bin, a.config_out or "basalt_config.json", inst_cfg, str(Path(model_path).resolve()), probe)
+            out_p = _publish_config(engine_bin, a.config_out or "basalt_config.json", inst_cfg, str(Path(model_path).resolve()), probe, a.serve_port)
             if not out_p:
                 return 1
             print(f"Saved {out_p}. Start with:\n  {engine_bin} serve --config {out_p}")
@@ -512,12 +543,11 @@ def main(argv: list[str] | None = None) -> int:
             return 2 if isinstance(exc, ValueError) else 1
         planned = len(cfgs)
         if quick_pair:
-            choices = _quick_candidates(anchor, cfgs, probe, uc)
+            anchor, choices, reference = _quick_plan(anchor, cfgs, probe, uc, baseline, a)
             planned = min(a.max_runs if a.max_runs > 0 else 2, 2, 1 + len(choices))
-            oa_name = f"Quick comparison ({oa_name} fallback)"
-            if a.use_case == "auto" and not a.max_runs and choices and _auto_reference(choices[0], baseline, probe):
+            oa_name = "Quick comparison"
+            if reference:
                 oa_name = "Auto · native context first, second profile if below community target"
-                anchor = choices[0]
         plan_doc = {
             "mode": "plan-only",
             "model": probe.pack.model or probe.pack.arch,
@@ -577,6 +607,8 @@ def main(argv: list[str] | None = None) -> int:
 
     def execute_cfg(cfg: dict[str, Any], uc: Any, context: dict[str, Any], *, confirm=False) -> dict[str, Any]:
         nonlocal trial_counter
+        if probe.pack.has_vision and "vision" not in cfg:
+            cfg = {"media_cache": True, **cfg, "vision": "dynamic"}
         ckey = config_key({"config": cfg, "context": context})
         existing = ledger.get(ckey)
         if (not confirm and existing is not None and existing.get("status") == "OK"
@@ -607,6 +639,7 @@ def main(argv: list[str] | None = None) -> int:
         if res is not None:
             print(f"Reusing a matching measurement for {tid}.", file=sys.stderr)
         elif uc.driver == "server":
+            print(f"[{tid}] RUNNING tg=0 pp=0 ctx={cfg.get('max_context') or 0} (0s)", file=sys.stderr, flush=True)
             res = run_server_trial(
                 engine_bin, resolved_model, cfg, probe, uc,
                 parallel=a.parallel or None, reps=reps, timeout_s=a.timeout, min_tgs=a.min_tgs,
@@ -681,11 +714,7 @@ def main(argv: list[str] | None = None) -> int:
         first = anchor
         if quick_pair:
             _, design = select_orthogonal_array(factors, max_levels=max_levels, defaults=anchor)
-            quick_choices = _quick_candidates(anchor, design, probe, uc)
-            if a.use_case == "auto" and not a.max_runs and quick_choices:
-                reference = _auto_reference(quick_choices[0], baseline, probe)
-                if reference:
-                    first, quick_choices[0] = quick_choices[0], anchor
+            first, quick_choices, reference = _quick_plan(anchor, design, probe, uc, baseline, a)
         anchor_res = execute_cfg(first, uc, context)
         uc_trials.append(anchor_res)
         all_trials.append(anchor_res)
@@ -807,7 +836,7 @@ def main(argv: list[str] | None = None) -> int:
     recommendation = None
     if best:
         cfg_path = _publish_config(engine_bin, a.config_out or (out_dir / "basalt_config.json"),
-                                   best["config"], resolved_model, probe)
+                                   best["config"], resolved_model, probe, a.serve_port)
         if cfg_path:
             recommendation = describe_selection(best, probe, baseline, reason)
             recommendation["pick"] = "max_context" if best is mc_pick else "balanced"

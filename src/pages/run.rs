@@ -178,8 +178,30 @@ impl Forge {
                                 .flex_none()
                                 .child(status_badge(trial.status.clone(), color)),
                         )
-                        .child(mono(format!("{:.1} t/s", trial.tg), 12., FG).w(px(110.)))
-                        .child(mono(format!("{:.1} t/s", trial.pp), 12., SOFT).w(px(110.)))
+                        .child(
+                            mono(
+                                if trial.status == "RUNNING" {
+                                    "—".into()
+                                } else {
+                                    format!("{:.1} t/s", trial.tg)
+                                },
+                                12.,
+                                FG,
+                            )
+                            .w(px(110.)),
+                        )
+                        .child(
+                            mono(
+                                if trial.pp > 0. {
+                                    format!("{:.1} t/s", trial.pp)
+                                } else {
+                                    "—".into()
+                                },
+                                12.,
+                                SOFT,
+                            )
+                            .w(px(110.)),
+                        )
                         .child(mono(fmt_ttft(trial.ttft_ms), 12., SOFT).w(px(90.)))
                         .child(mono(fmt_ctx(trial.ctx), 12., SOFT).w(px(96.)))
                         .child(mono(format!("{}s", trial.elapsed), 12., MUTED).flex_1()),
