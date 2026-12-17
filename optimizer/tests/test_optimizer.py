@@ -156,6 +156,108 @@ def trial(
 
 
 class QuickComparisonTests(unittest.TestCase):
+    def test_gpu_share_pin_keeps_both_gpu_weights(self):
+        self.assertEqual(cli._parse_pins(["gpu_share=4,1", "spec=8"]), {"gpu_share": "4,1", "spec": 8})
+
+    def test_cgroup_v2_uses_parent_and_child_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "cgroup"
+            child = root / "parent" / "worker"
+            child.mkdir(parents=True)
+            for directory, limit, used in [(root, "max", "0"),
+                                            (root / "parent", "10000000000", "6000000000"),
+                                            (child, "8000000000", "2000000000")]:
+                (directory / "memory.max").write_text(limit)
+                (directory / "memory.current").write_text(used)
+            membership = Path(tmp) / "membership"
+            membership.write_text("0::/parent/worker\n")
+            self.assertEqual(probe._cgroup_memory_limits(membership, root), (8000000000, 4000000000))
+
+    def test_table_budget_respects_topology_and_pinned_reserve(self):
+        p = make_probe()
+        p.profile.ram_tier = "massive"
+        p.gpu_plan["ple_hosts"] = {"direct": {"total": 60 << 30}, "ram": {"total": 122 << 30}}
+        p.mode_plans["peer"] = {"ple_hosts": {"direct": {"total": 50 << 30}, "ram": {"total": 110 << 30}}}
+        baseline = BaselineSummary(model="", total_rows_for_model=0)
+        uc = USE_CASES["single"]
+        self.assertEqual(cli.recommend_instant_config(p, baseline, uc)["ple_io"], "direct")
+        self.assertFalse(cli.prefer_direct(p, {"gpu_topology": "peer"}))
+        self.assertTrue(cli.prefer_direct(p, {"gpu_topology": "split"}))
+        pins = {"gpu_topology": "peer", "ram_reserve_mib": 12288}
+        factors = cli.build_factor_space(p, baseline, uc, pins=pins)
+        self.assertEqual(next(f.levels for f in factors if f.name == "ple_io"), ["direct"])
+        factors = cli.build_factor_space(p, baseline, uc, pins=dict(pins, ple_io="ram"))
+        self.assertEqual(next(f.levels for f in factors if f.name == "ple_io"), ["ram"])
+
+    def test_ernie_leaves_cache_sizing_to_engine_unless_pinned(self):
+        p = make_probe()
+        p.pack.arch = "ernie55"
+        p.flag_specs["draft-experts"] = {"default": 32}
+        p.pack.has_dspark = p.pack.has_drafter = True
+        baseline = BaselineSummary(model="", total_rows_for_model=0)
+        uc = USE_CASES["single"]
+        factors = cli.build_factor_space(p, baseline, uc)
+        anchor = cli._build_anchor(factors, {}, baseline, {}, p, uc, 4096)
+        self.assertEqual(anchor["draft_experts"], "auto")
+        self.assertNotIn("--draft-experts", config_to_engine_flags(anchor, p))
+        self.assertNotIn("draft-experts", config_to_basalt_config(anchor, "test", p)["models"][0])
+        self.assertIn("--draft-experts", config_to_engine_flags(dict(anchor, draft_experts=32), p))
+
+    def test_quick_spec_control_and_large_table_repetitions(self):
+        p = make_probe()
+        p.pack.has_drafter = True
+        p.pack.total_bytes = 150 << 30
+        p.gpu_plan["spec"] = 7
+        with patch.object(cli, "probe_system", return_value=p), contextlib.redirect_stdout(io.StringIO()) as stdout:
+            cli.main(["test.basalt", "--json", "--plan-only", "--quick", "--use-case", "single",
+                      "--max-ctx", "4096"])
+        plan = json.loads(stdout.getvalue())
+        first, control = plan["candidates"]
+        self.assertEqual(plan["repetitions"], 2)
+        self.assertEqual(first["spec"], 7)
+        self.assertEqual(control, dict(first, spec=0))
+        self.assertNotEqual(cli.FitCache("engine", "model", p).cache_key(first),
+                            cli.FitCache("engine", "model", p).cache_key(control))
+
+    def test_large_pack_reserve_is_measured_and_saved(self):
+        machine = make_probe()
+        machine.pack.total_bytes = 240 * 1024**3
+        factors = cli.build_factor_space(machine, BaselineSummary(model="", total_rows_for_model=0), USE_CASES["single"])
+        reserve = next(f for f in factors if f.name == "ram_reserve_mib")
+        self.assertEqual(reserve.levels, [12000])
+        cfg = {"ram_reserve_mib": reserve.levels[0]}
+        self.assertIn("--ram-reserve-mib", config_to_engine_flags(cfg, machine))
+        self.assertEqual(cli.FitCache.footprint_flags_for(cfg, machine)[-2:], ["--ram-reserve-mib", "12000"])
+        self.assertEqual(config_to_basalt_config(cfg, "/tmp/test.basalt", machine)["engine"]["ram-reserve-mib"], 12000)
+
+    def test_mixed_quant_prefers_ud_filename_and_marks_unknown_mix(self):
+        entries = [(16, 19, 17, 100), (22, 19, 17, 100)]
+        self.assertEqual(probe._detect_quant(None, {}, Path("DeepSeek-UD-IQ1_M.basalt"), entries), "IQ1_M")
+        self.assertEqual(probe._detect_quant(None, {}, Path("unnamed.basalt"), entries), "MIXED")
+
+    def test_explicit_busy_port_fails_before_probe(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            with patch.object(cli, "probe_system") as machine, contextlib.redirect_stdout(io.StringIO()) as output:
+                result = cli.main(["model.basalt", "--run", "--json", "--serve-port", str(port)])
+            self.assertEqual(result, 1)
+            self.assertIn("Cannot use serving port", json.loads(output.getvalue())["error"])
+            machine.assert_not_called()
+
+    def test_quick_stops_after_host_ram_error(self):
+        calls = []
+        def fail(*args, **kwargs):
+            calls.append(args)
+            return {"status": "ERROR", "error": "RAM critical (1022 MiB free)", "tg_tps": 0.0}
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(cli, "probe_system", return_value=make_probe()),
+              patch.object(cli, "run_bench_trial", side_effect=fail),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            cli.main(["test.basalt", "--json", "--run", "--quick", "--no-fit-prune",
+                      "--community-dir", tmp, "--out", tmp, "--no-probe-ceiling"])
+        self.assertEqual(len(calls), 1)
+
     def test_replay_recorded_quick_placements_and_targets(self):
         # Sanitized subset of actual probe, baseline and summary JSON at 62b8f75.
         data = json.loads((Path(__file__).parent / "fixtures/quick_auto_62b8f75.json").read_text())
@@ -257,7 +359,9 @@ class QuickComparisonTests(unittest.TestCase):
 
     def test_vision_is_preserved_in_optimized_candidates(self):
         calls, _ = self.run_cli(vision=True)
+        _, preview = self.run_cli(plan=True, vision=True)
         self.assertTrue(calls)
+        self.assertEqual(preview["candidates"], calls)
         for cfg in calls:
             self.assertEqual(cfg["vision"], "dynamic")
             self.assertTrue(cfg["media_cache"])
@@ -299,6 +403,35 @@ class QuickComparisonTests(unittest.TestCase):
             if not plan:
                 self.assertTrue(Path(doc["config_path"]).is_file())
             return calls, doc
+
+    def test_saved_profile_comparison_matches_preview_and_preserves_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "saved.json"
+            source = json.dumps({"version": 2, "models": [{"model": str(Path("test.basalt").resolve()),
+                                "gpu": "0,1", "gpu-mode": "peer", "gpu-share": "4,1",
+                                "max-context": 1048576, "kv": "int8"}],
+                                "engine": {"ram-reserve-mib": 12288, "vram-reserve-mib": 500}})
+            path.write_text(source)
+            options = ["--compare-config", str(path), "--max-ctx", "4096", "--reps", "3"]
+            _, preview = self.run_cli(*options, plan=True)
+            calls, doc = self.run_cli(*options, "--config-out", str(Path(tmp) / "winner.json"))
+            self.assertEqual(preview["candidates"], calls)
+            self.assertEqual([c["max_context"] for c in calls], [4096, 4096])
+            self.assertEqual([c["ram_reserve_mib"] for c in calls], [12288, 12288])
+            self.assertIn("Saved profile selected", doc["recommendation"]["reason"])
+            self.assertIn("repetitions per profile: 3", doc["recommendation"]["reason"])
+            self.assertEqual(json.loads(Path(doc["config_path"]).read_text())["engine"]["vram-reserve-mib"], 500)
+            self.assertEqual(path.read_text(), source)
+            with self.assertRaisesRegex(ValueError, "selected model"):
+                cli._comparison_candidate(path, "another.basalt", calls[0], make_probe(), {})
+            with self.assertRaises(SystemExit):
+                self.run_cli(*options, "--config-out", str(path))
+            self.assertEqual(path.read_text(), source)
+            invalid = json.loads(source)
+            invalid["engine"]["unknown-setting"] = 3
+            path.write_text(json.dumps(invalid))
+            with self.assertRaisesRegex(ValueError, "cannot reproduce"):
+                cli._comparison_candidate(path, "test.basalt", calls[0], make_probe(), {})
 
     def test_plan_matches_quick_pair_and_failed_anchor_retries(self):
         _, plan = self.run_cli(plan=True)
@@ -350,11 +483,11 @@ class PrefillClampTests(unittest.TestCase):
         # prefill, and the bench prompt template pushed it past the slot.
         self.assertEqual(
             clamped_prefill_depths(USE_CASES["max-context"], 65536),
-            [16384, 63488],
+            [16384, 32768, 63488],
         )
         self.assertEqual(
             clamped_prefill_depths(USE_CASES["max-context"], 262144),
-            [16384, 65536],
+            [16384, 32768, 65536],
         )
         self.assertEqual(clamped_prefill_depths(USE_CASES["single"], 16384), [14336])
 
@@ -365,8 +498,37 @@ class PrefillClampTests(unittest.TestCase):
                     self.assertGreaterEqual(depth, 512)
                     self.assertLessEqual(depth + 2048, ctx)
 
+    def test_streaming_progress_preserves_json_and_tracks_both_depths(self):
+        from tools.optimize.drivers import _live_bench
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()) as output:
+            program = Path(tmp) / "bench.py"
+            program.write_text("""import sys
+print("basalt-bench: loading 54 / 121 GiB (44%)", file=sys.stderr)
+print("  run 1 conv    61.8 tok/s, 756 tokens", file=sys.stderr)
+print("  run 1 pp32768 30845 tokens, 3141 t/s engine, 3123 t/s wall", file=sys.stderr)
+print("  run 1 pp65536 61665 tokens, 3763 t/s engine, 3756 t/s wall", file=sys.stderr)
+print('{"results": []}')
+""")
+            result = _live_bench([sys.executable, str(program)], 10, "t001", 67584)
+        self.assertEqual(json.loads(result.stdout), {"results": []})
+        self.assertIn("Loading model 44%", output.getvalue())
+        self.assertIn("tg=61.80 pp=3763.00", output.getvalue())
+        self.assertIn('depths={"32768":3141.0,"65536":3763.0}', output.getvalue())
+        self.assertIn("3756 t/s wall", result.stderr)
+
+    def test_first_and_repeat_rates_do_not_depend_on_row_order(self):
+        rows = [{"repetition": i, "test": "tg conv", "tokens": n, "decode_ms": 1000}
+                for i, n in [(2, 80), (1, 50), (3, 90)]]
+        with patch("tools.optimize.drivers.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, json.dumps({"results": rows}), "")
+            result = run_bench_trial("bench", "model", {}, make_probe(), USE_CASES["single"], reps=3)
+        self.assertEqual(result["first_tg_tps"], 50)
+        self.assertEqual(result["repeat_tg_tps"], 85)
+        self.assertEqual(result["tg_tps"], 80)
+
     def test_bench_command_uses_clamped_depths(self) -> None:
-        stdout = json.dumps({"results": [
+        stdout = json.dumps({"engine_info": {"spill_bytes": "52409671680", "spill_experts": "4720"},
+                             "results": [
             {"repetition": 1, "test": "pp16384", "engine_tok_s": 1000.0,
              "prompt_tokens": 16000, "wall_s": 16.0},
             {"repetition": 1, "test": "tg conv", "tokens": 100, "decode_ms": 1000.0},
@@ -396,9 +558,11 @@ class PrefillClampTests(unittest.TestCase):
                 timeout_s=10,
             )
             self.assertEqual(result["status"], "OK")
+            self.assertEqual(result["spill_bytes"], 52409671680)
+            self.assertEqual(result["spill_experts"], 4720)
             self.assertTrue(any("63488" in note for note in result["anomalies"]))
             args = run.call_args.args[0]
-            self.assertEqual(args[args.index("-p") + 1], "16384,63488")
+            self.assertEqual(args[args.index("-p") + 1], "16384,32768,63488")
             self.assertIn("--max-context", args)
             self.assertEqual(args[args.index("--max-context") + 1], "65536")
             self.assertEqual(result["fixtures"], "conv,struct")
@@ -523,6 +687,21 @@ class FactorTests(unittest.TestCase):
         self.assertEqual(entry["max-context"], 65536)
         self.assertEqual(entry["kv"], "fp16")
         self.assertEqual(doc["engine"]["vram-reserve-mib"], 300)
+
+    def test_automatic_worker_count_differs_from_explicit_auto(self):
+        p = make_probe()
+        p.flag_specs["pool-affinity"] = {"default": "auto"}
+        p.gpu_plan["memory"].update(verdict="ram", experts={"total": 384})
+        baseline = BaselineSummary(model="", total_rows_for_model=0)
+        uc = USE_CASES["single"]
+        factors = cli.build_factor_space(p, baseline, uc)
+        anchor = cli._build_anchor(factors, {}, baseline, {}, p, uc, 4096)
+        self.assertEqual(anchor["pool_affinity"], "default")
+        self.assertNotIn("--pool-affinity", config_to_engine_flags(anchor, p))
+        self.assertNotIn("pool-affinity", config_to_basalt_config(anchor, "test", p)["engine"])
+        pinned = dict(anchor, pool_affinity="auto")
+        self.assertIn("--pool-affinity", config_to_engine_flags(pinned, p))
+        self.assertEqual(config_to_basalt_config(pinned, "test", p)["engine"]["pool-affinity"], "auto")
 
     def test_peer_flags_and_constrained_kv(self) -> None:
         probe = make_probe()
@@ -657,6 +836,35 @@ class ReportAndSelectionTests(unittest.TestCase):
 
 
 class ProbeAndLedgerTests(unittest.TestCase):
+    def test_drafter_sections(self):
+        with tempfile.NamedTemporaryFile() as f, patch.object(probe, "ModelFile") as model, \
+                patch.object(probe, "_iter_expert_layout", return_value=[]), \
+                patch.object(probe, "_detect_quant", return_value="test"):
+            model.return_value.read.return_value = b'{}'
+            for section in ("dspark/gguf", "dspark", "mtp/experts"):
+                model.return_value.names.return_value = [section]
+                info = probe._probe_pack(Path(f.name))
+                self.assertTrue(info.has_drafter)
+                self.assertEqual(info.has_dspark, section.startswith("dspark"))
+
+    def test_alternate_table_plans_keep_gpu_topology(self):
+        sample = make_probe()
+        def plan(engine, path, args):
+            ram = "--ple-io" in args
+            total = (200 if "peer" in args else 160) if ram else 80
+            return {"memory": {"host": {"ple_mode": "ram" if ram else "direct", "total": total << 30}}}
+
+        with (
+            patch.object(probe, "_probe_hardware", return_value=sample.hardware),
+            patch.object(probe, "_probe_pack", return_value=sample.pack),
+            patch.object(probe, "_run_cmd", return_value=(0, "--ple-io", "")),
+            patch.object(probe, "_run_gpu_plan", side_effect=plan),
+        ):
+            result = probe.probe_system("test.basalt", "engine", "bench", "device", ".")
+        self.assertEqual(result.mode_plans["peer"]["ple_hosts"]["ram"]["total"], 200 << 30)
+        self.assertEqual(result.gpu_plan["ple_hosts"]["ram"]["total"], 160 << 30)
+        self.assertEqual(result.gpu_plan["ple_hosts"]["direct"]["total"], 80 << 30)
+
     def test_pool_checks_reuse_the_primary_plan(self):
         sample = make_probe()
         with (

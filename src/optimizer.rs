@@ -159,6 +159,7 @@ pub struct FormOptions {
     pub full: bool,
     pub max_ctx: String,
     pub serve_port: String,
+    pub compare_config: String,
     pub parallel: String,
     pub min_kv: KvFloor,
     pub target_tps: String,
@@ -191,6 +192,7 @@ impl Default for FormOptions {
             full: false,
             max_ctx: "0".into(),
             serve_port: String::new(),
+            compare_config: String::new(),
             parallel: "0".into(),
             min_kv: KvFloor::Auto,
             target_tps: "0".into(),
@@ -295,6 +297,13 @@ fn parse_pairs(raw: &str, kind: &str) -> Result<Vec<(String, String)>, String> {
 type Pairs = Vec<(String, String)>;
 
 fn validate(opts: &FormOptions) -> Result<(Numbers, Pairs, Pairs), String> {
+    if !opts.compare_config.trim().is_empty()
+        && (opts.full
+            || opts.mode == Mode::Instant
+            || !matches!(opts.goal, Goal::Auto | Goal::Single))
+    {
+        return Err("To compare profiles, select Quick with Auto or Single stream and choose Preview or Run.".into());
+    }
     if !opts.serve_port.trim().is_empty()
         && opts
             .serve_port
@@ -320,6 +329,25 @@ fn validate(opts: &FormOptions) -> Result<(Numbers, Pairs, Pairs), String> {
         max_runs: parse_u64_field("Maximum runs", &opts.max_runs, 0)?,
         timeout: parse_u64_field("Timeout", &opts.timeout, 1)?,
     };
+    if !opts.compare_config.trim().is_empty()
+        && (opts.exhaustive
+            || opts.screen
+            || opts.confirm
+            || opts.min_kv != KvFloor::Auto
+            || numbers.max_runs == 1
+            || numbers.iterate > 1
+            || numbers.levels > 0
+            || !factors.is_empty()
+            || numbers.target_ctx > 0
+            || numbers.target_tps > 0.
+            || numbers.target_pp_tps > 0.
+            || numbers.min_stream_tps > 0.)
+    {
+        return Err(
+            "Comparison needs two trials, automatic KV floor and no sweep or target overrides."
+                .into(),
+        );
+    }
     Ok((numbers, pins, factors))
 }
 
@@ -346,6 +374,9 @@ fn common_args(
 ) {
     if !opts.serve_port.trim().is_empty() {
         push_value(args, "--serve-port", opts.serve_port.trim());
+    }
+    if !opts.compare_config.trim().is_empty() {
+        push_value(args, "--compare-config", opts.compare_config.trim());
     }
     if n.max_ctx > 0 {
         push_value(args, "--max-ctx", n.max_ctx);
@@ -624,7 +655,10 @@ pub struct LiveTrial {
     pub pp: f64,
     pub ctx: u64,
     pub elapsed: u64,
+    pub stage: Option<String>,
+    pub depths: std::collections::BTreeMap<u64, f64>,
     pub ttft_ms: Option<f64>,
+    pub error: Option<String>,
 }
 
 pub fn parse_trial_line(line: &str) -> Option<LiveTrial> {
@@ -641,6 +675,18 @@ pub fn parse_trial_line(line: &str) -> Option<LiveTrial> {
         ctx: caps.get(5)?.as_str().parse().ok()?,
         elapsed: caps.get(6)?.as_str().parse().ok()?,
         ttft_ms: caps.get(7).and_then(|m| m.as_str().parse().ok()),
+        depths: line
+            .split_once(" depths=")
+            .and_then(|(_, raw)| serde_json::from_str(raw.split_whitespace().next()?).ok())
+            .unwrap_or_default(),
+        stage: line
+            .split_once(" stage=")
+            .map(|(_, stage)| stage.trim().to_string()),
+        error: line
+            .split_once(" stage=")
+            .map_or(line, |(prefix, _)| prefix)
+            .split_once(" · ")
+            .map(|(_, reason)| reason.to_string()),
     })
 }
 
@@ -1107,6 +1153,28 @@ mod tests {
     }
 
     #[test]
+    fn quick_comparison_passes_profile_in_preview_and_run() {
+        let temp = Temp::new("compare");
+        let model = write_model(&temp);
+        let paths = run_paths(&temp);
+        let mut opts = FormOptions {
+            compare_config: "saved single.json".into(),
+            ..FormOptions::default()
+        };
+        for mode in [Mode::Plan, Mode::Run] {
+            opts.mode = mode;
+            let args = make_args(temp.path(), &opts, &model, mode, &paths, false).unwrap();
+            assert!(
+                args.windows(2)
+                    .any(|p| p == ["--compare-config", "saved single.json"])
+            );
+            assert!(args.contains(&"--quick".to_string()));
+        }
+        opts.full = true;
+        assert!(validate(&opts).is_err());
+    }
+
+    #[test]
     fn advanced_options_map_in_plan_and_instant_modes() {
         let temp = Temp::new("advanced-modes");
         let model = write_model(&temp);
@@ -1117,6 +1185,7 @@ mod tests {
             full: true,
             max_ctx: "65536".into(),
             serve_port: "8091".into(),
+            compare_config: String::new(),
             parallel: "4".into(),
             min_kv: KvFloor::Fp16,
             target_tps: "90.5".into(),
@@ -1244,6 +1313,7 @@ mod tests {
             full: true,
             max_ctx: "65536".into(),
             serve_port: String::new(),
+            compare_config: String::new(),
             parallel: "4".into(),
             min_kv: KvFloor::Fp8,
             target_tps: "90.5".into(),

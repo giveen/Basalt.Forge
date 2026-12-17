@@ -32,8 +32,10 @@ from .factors import (
     FitCache,
     build_factor_space,
     config_key,
+    config_to_basalt_config,
     config_to_engine_flags,
     config_to_server_flags,
+    prefer_direct,
     recommend_instant_config,
     resolve_model_max_context,
 )
@@ -71,15 +73,22 @@ def _parse_kv_pairs(items: list[str]) -> dict[str, list[Any]]:
 
 def _parse_pins(items: list[str]) -> dict[str, Any]:
     parsed = _parse_kv_pairs(items)
-    return {k: v[0] for k, v in parsed.items() if v}
+    pins = {k: v[0] for k, v in parsed.items() if v}
+    for item in items:
+        name, sep, value = item.partition("=")
+        if sep and name.strip() == "gpu_share":
+            pins["gpu_share"] = value.strip()
+    return pins
 
 
-def _apply_pins(cfg: dict[str, Any], pins: dict[str, Any]) -> dict[str, Any]:
+def _apply_pins(cfg: dict[str, Any], pins: dict[str, Any], probe=None) -> dict[str, Any]:
     out = dict(cfg)
     for k, v in pins.items():
         if k == "kv_pool" and v is True:
             v = "on"
         out[k] = v
+    if probe and "ple_io" in out and "ple_io" not in pins and prefer_direct(probe, out):
+        out["ple_io"] = "direct"
     return out
 
 
@@ -183,7 +192,7 @@ def _profile_port(requested=0):
         return sock.getsockname()[1]
 
 
-def _publish_config(engine_bin, destination, cfg, model_path, probe, port=0):
+def _publish_config(engine_bin, destination, cfg, model_path, probe, port=0, errors=None):
     """Keep any previous profile intact until Basalt accepts its replacement."""
     target = Path(destination)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -193,7 +202,10 @@ def _publish_config(engine_bin, destination, cfg, model_path, probe, port=0):
         try:
             selected = _profile_port(port)
         except OSError as exc:
-            print(f"Cannot use serving port {port or 'auto'}: {exc}", file=sys.stderr)
+            message = f"Cannot use serving port {port or 'auto'}: {exc}"
+            if errors is not None:
+                errors.append(message)
+            print(message, file=sys.stderr)
             return None
         write_basalt_config(staged, {**cfg, "serve_port": selected}, model_path, probe)
         if not _validate_config(engine_bin, staged):
@@ -218,6 +230,9 @@ def _build_anchor(
     for f in factors:
         if f.name in pins:
             anchor[f.name] = pins[f.name]
+        elif (f.name, f.levels[0]) in (("pool_affinity", "default"), ("draft_experts", "auto")):
+            # Omission lets Basalt adapt worker counts and draft slots to the machine.
+            anchor[f.name] = f.levels[0]
         elif f.name in baseline.anchor_config and baseline.anchor_config[f.name] in f.levels:
             anchor[f.name] = baseline.anchor_config[f.name]
         elif f.name in inst_seed and inst_seed[f.name] in f.levels:
@@ -245,6 +260,9 @@ def _build_anchor(
         anchor["max_context"] = max(int(anchor["max_context"]), floor)
     for k, v in pins.items():
         anchor[k] = v
+    ple = next((f for f in factors if f.name == "ple_io"), None)
+    if ple and "direct" in ple.levels and "ple_io" not in pins and prefer_direct(probe, anchor):
+        anchor["ple_io"] = "direct"
     return anchor
 
 
@@ -264,6 +282,7 @@ def _quick_candidates(anchor, configs, probe, uc):
         resident = ctx > 0 and ctx <= limits.get("fits", 0)
         return (
             feasible,
+            cfg.get("ple_io") != "ram" or not prefer_direct(probe, cfg),
             (ctx, resident) if uc.name == "max-context" else (),
             cfg.get("gpu_topology") == anchor.get("gpu_topology"),
             ctx,
@@ -354,14 +373,77 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--device-bin", default="")
     ap.add_argument("--community-dir", default="")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--compare-config", help="Compare a saved single-stream profile against Quick at the same context and RAM reserve")
     return ap
+
+
+def _host_memory_failed(trials):
+    return any(re.search(r"ram (critical|ran out)", str(t.get("error", "")), re.I) for t in trials)
+
+
+def _comparison_candidate(path, model, anchor, probe, pins):
+    """Import only settings Forge can preserve through a config round trip."""
+    try:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Cannot read comparison profile: {exc}") from exc
+    if (not isinstance(doc, dict) or doc.get("version") != 2
+            or not isinstance(doc.get("models"), list) or len(doc["models"]) != 1
+            or not isinstance(doc["models"][0], dict) or not isinstance(doc.get("engine", {}), dict)):
+        raise ValueError("Comparison requires a version 2 profile with one model.")
+    entry = doc["models"][0]
+    if not isinstance(entry.get("model"), str) or Path(entry["model"]).resolve() != Path(model).resolve():
+        raise ValueError("The comparison profile must use the selected model pack.")
+    if entry.get("max-running", 1) != 1 or entry.get("kv-pool"):
+        raise ValueError("Choose a single-stream comparison profile.")
+    engine = doc.get("engine", {})
+    cfg = {k.replace("-", "_"): v for k, v in {**entry, **engine}.items()
+           if k not in ("gpu", "model", "gpu-mode")}
+    cfg["gpu_topology"] = entry.get("gpu-mode", "single")
+    try:
+        emitted = config_to_basalt_config(cfg, entry["model"], probe)
+        if emitted["models"][0] != entry or emitted.get("engine", {}) != engine:
+            raise ValueError("The profile contains settings or GPU placement Forge cannot reproduce.")
+        config_to_engine_flags(cfg, probe)
+    except (TypeError, OverflowError) as exc:
+        raise ValueError("Invalid comparison profile settings.") from exc
+    ctx = int(anchor["max_context"])
+    if ctx > int(entry.get("max-context", ctx)):
+        raise ValueError("Set Max context cap at or below the comparison profile's context.")
+    cfg["max_context"] = ctx
+    reserve = max(int(cfg.get("ram_reserve_mib", 0)), int(anchor.get("ram_reserve_mib", 0)))
+    if reserve:
+        cfg["ram_reserve_mib"] = reserve
+    for key, value in pins.items():
+        if cfg.get(key) != value:
+            raise ValueError(f"Comparison profile conflicts with pin {key}.")
+    first = dict(anchor)
+    if reserve:
+        if "--ram-reserve-mib" not in config_to_engine_flags(cfg, probe):
+            raise ValueError("This engine cannot apply the comparison RAM reserve.")
+        first["ram_reserve_mib"] = reserve
+    return first, {**cfg, "source": "saved"}
 
 
 def _quick_plan(anchor, design, probe, uc, baseline, args):
     """Preview and execution must prioritize the same first two candidates."""
+    if args.compare_config:
+        first, saved = _comparison_candidate(args.compare_config, args.model_flag or args.model_pos,
+                                             anchor, probe, _parse_pins(args.pin))
+        if not args.allow_lossy and (saved.get("relaxed_drafting") or saved.get("route_tail_skip")):
+            raise ValueError("The saved profile uses lossy settings. Enable Allow lossy to compare it.")
+        return first, [saved], None
     choices = _quick_candidates(anchor, design, probe, uc)
+    # At a fixed context compare only the cost of drafting. Preserve larger
+    # context candidates and explicitly pinned windows.
+    if (uc.name == "single" and probe.pack.has_drafter and anchor.get("spec", 0) > 1
+            and "spec" not in _parse_pins(args.pin)
+            and (not choices or choices[0].get("max_context", 0) <= anchor.get("max_context", 0))):
+        control = dict(anchor, spec=0)
+        choices = [control, *(c for c in choices if c != control)]
     reference = None
-    if args.use_case == "auto" and not args.max_runs and choices:
+    if (args.use_case == "auto" and not args.max_runs and choices
+            and choices[0].get("spec") == anchor.get("spec")):
         reference = _auto_reference(choices[0], baseline, probe)
         if reference:
             anchor, choices[0] = choices[0], anchor
@@ -375,6 +457,14 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--serve-port must be between 0 and 65535")
     if a.selftest:
         return _run_selftest()
+    if a.serve_port and (a.instant_config or a.run or a.auto):
+        try:
+            _profile_port(a.serve_port)
+        except OSError as exc:
+            message = f"Cannot use serving port {a.serve_port}: {exc}"
+            print(json.dumps({"error": message, "valid": False}) if a.json else message,
+                  file=sys.stdout if a.json else sys.stderr)
+            return 1
 
     repo_root = Path(a.basalt_root).resolve() if a.basalt_root else Path(__file__).resolve().parents[2]
     ext = ".exe" if sys.platform == "win32" else ""
@@ -400,6 +490,12 @@ def main(argv: list[str] | None = None) -> int:
             ap.error(msg + "\nPass MODEL.basalt or --model FILE.basalt.")
 
     pins = _parse_pins(a.pin)
+    if a.compare_config:
+        a.model_flag = model_path
+        if a.instant_config or a.use_case not in ("auto", "single") or a.max_runs == 1 or a.min_kv != "auto":
+            ap.error("Compare requires Auto or Single stream, automatic KV floor and room for two trials.")
+        if a.config_out and Path(a.config_out).resolve() == Path(a.compare_config).resolve():
+            ap.error("Choose a different output path to preserve the comparison profile.")
     factor_overrides = _parse_kv_pairs(a.factor)
     probe = probe_system(model_path, engine_bin, bench_bin, device_bin, repo_root)
     baseline = match_baseline(probe, community_dir, gpu_mode_filter=str(pins.get("gpu_topology", "")))
@@ -427,7 +523,7 @@ def main(argv: list[str] | None = None) -> int:
                 min_kv=a.min_kv,
                 fit_cache=inst_fit,
             )
-            inst_cfg = _apply_pins(inst_cfg, pins)
+            inst_cfg = _apply_pins(inst_cfg, pins, probe)
             if inst_fit is not None:
                 fv = inst_fit.check(inst_cfg)
                 if not fv.ok:
@@ -438,10 +534,12 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"error: {exc}", file=sys.stderr)
             return 2 if isinstance(exc, ValueError) else 1
-        out_p = _publish_config(engine_bin, a.instant_config, inst_cfg, str(Path(model_path).resolve()), probe, a.serve_port)
+        publish_errors = []
+        out_p = _publish_config(engine_bin, a.instant_config, inst_cfg, str(Path(model_path).resolve()), probe, a.serve_port, publish_errors)
         valid = out_p is not None
         if a.json:
-            print(json.dumps({"config_path": str(out_p) if valid else None, "config": inst_cfg, "valid": valid}, indent=2))
+            print(json.dumps({"config_path": str(out_p) if valid else None, "config": inst_cfg, "valid": valid,
+                              **({"error": publish_errors[0]} if publish_errors else {})}, indent=2))
         elif valid:
             print(probe_system_summary(probe))
             print(f"\nInstant config written to {out_p}")
@@ -464,7 +562,7 @@ def main(argv: list[str] | None = None) -> int:
                 pins=pins,
             )
             inst_cfg = recommend_instant_config(probe, baseline, USE_CASES["single"], fit_cache=inst_fit)
-            inst_cfg = _apply_pins(inst_cfg, pins)
+            inst_cfg = _apply_pins(inst_cfg, pins, probe)
             if inst_fit is not None:
                 fv = inst_fit.check(inst_cfg)
                 if not fv.ok:
@@ -509,8 +607,15 @@ def main(argv: list[str] | None = None) -> int:
     has_targets = any([a.target_tps > 0, a.target_pp_tps > 0, a.target_ctx > 0, a.min_stream_tps > 0])
     quick_pair = a.quick and not any((
         a.full, a.exhaustive, a.screen, a.confirm, a.iterate > 1,
-        a.levels, a.reps, factor_overrides, has_targets,
+        a.levels, a.reps and not a.compare_config, factor_overrides, has_targets,
     ))
+
+    if (quick_pair and not a.reps and uc_names == ["single"] and probe.pack.has_ple
+            and 0 < probe.hardware.ram_available_mib * 1024**2 < probe.pack.total_bytes):
+        reps = 2
+
+    if a.compare_config and not quick_pair:
+        ap.error("Compare requires Quick without advanced sweep options or targets.")
 
     def workload(name):
         spec = USE_CASES[name]
@@ -542,12 +647,21 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2 if isinstance(exc, ValueError) else 1
         planned = len(cfgs)
+        preview_candidates = []
         if quick_pair:
-            anchor, choices, reference = _quick_plan(anchor, cfgs, probe, uc, baseline, a)
+            try:
+                anchor, choices, reference = _quick_plan(anchor, cfgs, probe, uc, baseline, a)
+            except ValueError as exc:
+                ap.error(str(exc))
             planned = min(a.max_runs if a.max_runs > 0 else 2, 2, 1 + len(choices))
-            oa_name = "Quick comparison"
+            oa_name = "Forge vs saved profile · matched context and RAM reserve" if a.compare_config else "Quick comparison"
             if reference:
                 oa_name = "Auto · native context first, second profile if below community target"
+            preview_candidates = [anchor, *choices[:max(0, planned - 1)]]
+            if probe.pack.has_vision:
+                preview_candidates = [{"media_cache": True, **c, "vision": c.get("vision", "dynamic")}
+                                      for c in preview_candidates]
+                anchor = preview_candidates[0]
         plan_doc = {
             "mode": "plan-only",
             "model": probe.pack.model or probe.pack.arch,
@@ -558,8 +672,10 @@ def main(argv: list[str] | None = None) -> int:
             "use_case": uc.name,
             "orthogonal_array": oa_name,
             "planned_configs": planned,
+            "repetitions": reps,
             "fixtures": uc.fixtures,
             "anchor": anchor,
+            "candidates": preview_candidates,
             "factors": [{"name": f.name, "levels": f.levels} for f in factors],
         }
         if a.json:
@@ -581,6 +697,16 @@ def main(argv: list[str] | None = None) -> int:
     else:
         slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", Path(model_path).stem).strip("-")
         out_dir = Path.cwd() / "basalt-optimize-runs" / f"{slug}-{time.strftime('%Y%m%d-%H%M%S')}"
+    if a.compare_config:
+        source = Path(a.compare_config).resolve()
+        outputs = [out_dir / name for name in ("probe.json", "baseline.json", "summary.json",
+                                                "trials.jsonl", "basalt_config.json", "report.html")]
+        if a.html:
+            outputs.append(Path(a.html))
+        if any(source == target.resolve() for target in outputs):
+            ap.error("Choose a new run folder to preserve the comparison profile.")
+        if not _validate_config(engine_bin, source):
+            ap.error("The comparison profile failed Basalt's config check.")
     ledger = TrialLedger(out_dir)
     ledger.save_json("probe.json", probe.to_dict())
     ledger.save_json("baseline.json", baseline.to_dict())
@@ -611,7 +737,7 @@ def main(argv: list[str] | None = None) -> int:
             cfg = {"media_cache": True, **cfg, "vision": "dynamic"}
         ckey = config_key({"config": cfg, "context": context})
         existing = ledger.get(ckey)
-        if (not confirm and existing is not None and existing.get("status") == "OK"
+        if (not a.compare_config and not confirm and existing is not None and existing.get("status") == "OK"
                 and not existing.get("anomalies")):
             return existing
 
@@ -632,10 +758,12 @@ def main(argv: list[str] | None = None) -> int:
                     "error": fv.why or "fit_pruner rejected",
                 }
                 ledger.record_result(rec)
+                print(f"[{tid}] SKIP_PRED tg=0 pp=0 ctx={rec['context']} (0s) · {rec['error']}",
+                      file=sys.stderr if a.json else sys.stdout, flush=True)
                 return rec
 
         ledger.record_pending(tid, ckey, cfg)
-        res = None if confirm else cache.get(ckey, uc)
+        res = None if confirm or a.compare_config else cache.get(ckey, uc)
         if res is not None:
             print(f"Reusing a matching measurement for {tid}.", file=sys.stderr)
         elif uc.driver == "server":
@@ -645,17 +773,19 @@ def main(argv: list[str] | None = None) -> int:
                 parallel=a.parallel or None, reps=reps, timeout_s=a.timeout, min_tgs=a.min_tgs,
             )
         else:
+            print(f"[{tid}] RUNNING tg=0 pp=0 ctx={cfg.get('max_context') or 0} (0s)", file=sys.stderr, flush=True)
             res = run_bench_trial(
                 bench_bin, resolved_model, cfg, probe, uc,
-                reps=reps, timeout_s=a.timeout, min_tgs=a.min_tgs,
+                reps=reps, timeout_s=a.timeout, min_tgs=a.min_tgs, trial_id=tid if a.json else "",
             )
         if not res.get("cached") and not res.get("anomalies"):
             cache.put(ckey, uc, res)
         rec = {"trial_id": tid, "config_key": ckey, "config": cfg, "use_case": uc.name, **res}
         ledger.record_result(rec)
         ttft_txt = f" ttft={rec['ttft_ms']:.1f}ms" if rec.get("ttft_ms") is not None else ""
+        depths = " depths=" + json.dumps(rec["pp_by_depth"], separators=(",", ":")) if a.json and rec.get("pp_by_depth") else ""
         print(
-            f"[{tid}] {rec['status']} tg={rec.get('tg_tps', 0.0):.1f} pp={rec.get('pp_tps', 0.0):.1f} ctx={rec.get('context', 0)} ({rec.get('elapsed_s', 0)}s){ttft_txt}",
+            f"[{tid}] {rec['status']} tg={rec.get('tg_tps', 0.0):.1f} pp={rec.get('pp_tps', 0.0):.1f} ctx={rec.get('context', 0)} ({rec.get('elapsed_s', 0)}s){ttft_txt}{depths}" + (f" · {rec['error']}" if rec.get("error") else ""),
             file=sys.stderr if a.json else sys.stdout,
         )
         return rec
@@ -714,7 +844,10 @@ def main(argv: list[str] | None = None) -> int:
         first = anchor
         if quick_pair:
             _, design = select_orthogonal_array(factors, max_levels=max_levels, defaults=anchor)
-            first, quick_choices, reference = _quick_plan(anchor, design, probe, uc, baseline, a)
+            try:
+                first, quick_choices, reference = _quick_plan(anchor, design, probe, uc, baseline, a)
+            except ValueError as exc:
+                ap.error(str(exc))
         anchor_res = execute_cfg(first, uc, context)
         uc_trials.append(anchor_res)
         all_trials.append(anchor_res)
@@ -773,6 +906,9 @@ def main(argv: list[str] | None = None) -> int:
             for c in cfgs:
                 if quick_pair and sum(t["status"] == "OK" for t in uc_trials) >= 2:
                     break
+                if quick_pair and (len(uc_trials) >= 4 or _host_memory_failed(uc_trials)):
+                    print("Stopping Quick after a host memory failure or four attempts.", file=sys.stderr)
+                    break
                 if a.max_runs > 0 and trial_counter >= a.max_runs:
                     break
                 r = execute_cfg(c, uc, context)
@@ -795,7 +931,7 @@ def main(argv: list[str] | None = None) -> int:
             cur_factors = narrow_factors(cur_factors, uc_effects, oob)
 
         do_ceil = a.probe_ceiling if a.probe_ceiling is not None else (uc.probe_ceiling and not a.no_probe_ceiling)
-        if do_ceil:
+        if do_ceil and not _host_memory_failed(uc_trials):
             picks = select_picks(uc_trials, metric_key=metric_key)
             if picks.get("max_context"):
                 ceiling_info = probe_context_ceiling(
@@ -832,11 +968,18 @@ def main(argv: list[str] | None = None) -> int:
         if mc_pick is not best:
             reason = "Largest measured context within 3% of the balanced profile's throughput."
         best = mc_pick
+    if a.compare_config and best:
+        other = next((t for t in final_trials if t is not best and t["status"] == "OK"), None)
+        name = "Saved profile" if best["config"].get("source") == "saved" else "Forge"
+        reason = (f"{name} selected at {best['tg_tps']:.2f} vs {other['tg_tps']:.2f} t/s "
+                  f"at {best['context']} tokens. Requested repetitions per profile: {reps}."
+                  if other else f"{name} was the only successful trial. No speed comparison is available.")
     cfg_path: Path | None = None
     recommendation = None
+    publish_errors = []
     if best:
         cfg_path = _publish_config(engine_bin, a.config_out or (out_dir / "basalt_config.json"),
-                                   best["config"], resolved_model, probe, a.serve_port)
+                                   best["config"], resolved_model, probe, a.serve_port, publish_errors)
         if cfg_path:
             recommendation = describe_selection(best, probe, baseline, reason)
             recommendation["pick"] = "max_context" if best is mc_pick else "balanced"
@@ -847,7 +990,7 @@ def main(argv: list[str] | None = None) -> int:
                "valid": bool(cfg_path), "config_path": str(cfg_path) if cfg_path else None,
                "html_path": str(html_path)}
     if not cfg_path:
-        outcome["error"] = "Profile validation failed." if best else "No successful benchmark trials."
+        outcome["error"] = publish_errors[0] if publish_errors else ("Profile validation failed." if best else "No successful benchmark trials.")
         print(outcome["error"], file=sys.stderr)
     ledger.save_json("summary.json", {**outcome, "use_cases": trials_by_uc})
 

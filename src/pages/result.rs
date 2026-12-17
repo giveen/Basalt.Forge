@@ -28,6 +28,7 @@ fn config_brief(trial: &Value) -> String {
         return String::new();
     };
     let keys = [
+        "source",
         "kv",
         "max_context",
         "gpu_topology",
@@ -152,6 +153,7 @@ fn baseline_lines(baseline: &Value) -> Vec<String> {
             "{rows} community runs · expected decode {:.1} t/s",
             expected
         ));
+        lines.push("Community results may use different prompts, quantization and settings. They are a reference, not a direct comparison.".into());
     }
     if let Some(top) = baseline["top_matches"].as_array().and_then(|a| a.first()) {
         let submitter = top["submitter"].as_str().unwrap_or("Unknown");
@@ -470,6 +472,9 @@ impl Forge {
         if trials.is_empty() {
             return group.child(label("No trials were recorded for this goal.", 13., MUTED));
         }
+        if let Some(charts) = super::throughput::finished(group_index, &trials) {
+            group = group.child(charts);
+        }
         let mut table = col().w_full().gap(px(0.));
         table = table.child(
             row()
@@ -510,6 +515,10 @@ impl Forge {
             let ctx = context_of(trial);
             let elapsed = trial["elapsed_s"].as_f64().unwrap_or(0.0);
             let brief = config_brief(trial);
+            let brief = match trial["spill_bytes"].as_u64() {
+                Some(bytes) => format!("{:.1} GiB on disk · {brief}", bytes as f64 / 1073741824.),
+                None => brief,
+            };
             let selected = self
                 .s
                 .selected_trial
@@ -563,6 +572,13 @@ impl Forge {
                 ui.s.selected_trial = Some((uc_clone.clone(), trial_clone.clone()));
                 cx.notify();
             }));
+            if let Some(error) = trial["error"].as_str().filter(|s| !s.is_empty()) {
+                table = table.child(
+                    label(format!("{id} · {error}"), 12., AMBER)
+                        .w_full()
+                        .px(px(6.)),
+                );
+            }
         }
         group = group.child(
             col()
@@ -601,6 +617,7 @@ impl Forge {
                         22.,
                         FG,
                     ))
+                    .child(label("Decode is measured on a short prompt; it does not represent speed at the full configured context.", 11., MUTED).w_full())
                     .child(
                         mono(
                             if is_agg {
@@ -780,7 +797,17 @@ impl Forge {
                             .min_w_0()
                             .gap(px(4.))
                             .child(status_badge(status_title, status_color))
-                            .child(label(detail_line, 13., SOFT).w_full().min_w_0()),
+                            .child(label(detail_line.clone(), 13., SOFT).w_full().min_w_0())
+                            .when(res.status == "failed", |d| {
+                                d.child(action(
+                                    cx,
+                                    "copy-failure",
+                                    secondary_button("Copy error"),
+                                    move |ui, _, cx| {
+                                        ui.copy_text(detail_line.clone(), "Error copied.", cx)
+                                    },
+                                ))
+                            }),
                     )
                     .child(div().flex_none().child(toggle_output)),
             );
@@ -1060,12 +1087,52 @@ impl Forge {
                         .get("config")
                         .cloned()
                         .unwrap_or_else(|| trial.clone());
+                    let failure = trial["error"].as_str().unwrap_or("").to_string();
                     body = body.child(
                         panel()
                             .child(section_title(
                                 format!("Selected trial {id} · {status} · {uc}"),
-                                "Full configuration for this trial.",
+                                match trial["spill_bytes"].as_u64() {
+                                    Some(bytes) => format!(
+                                        "{:.1} GiB of experts on disk · {} experts",
+                                        bytes as f64 / 1073741824.,
+                                        compact_value(&trial["spill_experts"])
+                                    ),
+                                    None => "Full configuration for this trial.".to_string(),
+                                },
                             ))
+                            .when(!failure.is_empty(), |d| {
+                                let text = failure.clone();
+                                d.child(label(failure, 12., AMBER)).child(action(
+                                    cx,
+                                    "copy-trial-error",
+                                    secondary_button("Copy error"),
+                                    move |ui, _, cx| {
+                                        ui.copy_text(text.clone(), "Error copied.", cx)
+                                    },
+                                ))
+                            })
+                            .when_some(trial["pp_by_depth"].as_object(), |d, depths| {
+                                let mut rows: Vec<_> = depths
+                                    .iter()
+                                    .filter_map(|(k, v)| {
+                                        Some((k.parse::<u64>().ok()?, v.as_f64()?))
+                                    })
+                                    .collect();
+                                rows.sort_by_key(|row| row.0);
+                                d.children(rows.into_iter().map(|(depth, rate)| {
+                                    summary_line("Prefill", format!("pp{depth} · {rate:.2} t/s"))
+                                }))
+                            })
+                            .when_some(trial["repeat_tg_tps"].as_f64(), |d, repeat| {
+                                d.child(summary_line(
+                                    "First pass / repeat median",
+                                    format!(
+                                        "{} / {repeat:.2} t/s",
+                                        compact_value(&trial["first_tg_tps"])
+                                    ),
+                                ))
+                            })
                             .child(config_json_block(&config, 220., "selected-trial-json")),
                     );
                 }
@@ -1109,6 +1176,9 @@ impl Forge {
                             compact_value(&doc["planned_configs"]),
                         ))
                         .child(summary_line("Workloads", compact_value(&doc["fixtures"])))
+                        .when_some(doc["repetitions"].as_u64(), |d, reps| {
+                            d.child(summary_line("Passes per profile", reps.to_string()))
+                        })
                         .child(summary_line(
                             "Baseline matches",
                             compact_value(&doc["baseline_matches"]),
@@ -1121,7 +1191,34 @@ impl Forge {
                             ),
                         ));
                     plan = plan.child(rows);
-                    if doc["anchor"].is_object() {
+                    if let Some(candidates) = doc["candidates"].as_array().filter(|c| !c.is_empty())
+                    {
+                        for (i, candidate) in candidates.iter().enumerate() {
+                            plan = plan.child(
+                                label(
+                                    format!(
+                                        "Candidate {}{}",
+                                        i + 1,
+                                        if candidate["source"] == "saved" {
+                                            " · saved settings"
+                                        } else if i > 0 {
+                                            " · may be skipped"
+                                        } else {
+                                            ""
+                                        }
+                                    ),
+                                    12.5,
+                                    SOFT,
+                                )
+                                .mt(px(6.)),
+                            );
+                            plan = plan.child(config_json_block(
+                                candidate,
+                                200.,
+                                ("plan-candidate", i),
+                            ));
+                        }
+                    } else if doc["anchor"].is_object() {
                         plan = plan.child(label("Anchor config", 12.5, SOFT).mt(px(6.)));
                         plan =
                             plan.child(config_json_block(&doc["anchor"], 200., "plan-anchor-json"));
@@ -1281,6 +1378,13 @@ impl Forge {
             if res.log_tail.trim().is_empty() {
                 log_panel = log_panel.child(label("No output was captured.", 13., MUTED));
             } else {
+                let copy_log = res.log_tail.clone();
+                log_panel = log_panel.child(action(
+                    cx,
+                    "copy-result-log",
+                    secondary_button("Copy output"),
+                    move |ui, _, cx| ui.copy_text(copy_log.clone(), "Output copied.", cx),
+                ));
                 log_panel = log_panel.child(
                     col()
                         .id("result-log")

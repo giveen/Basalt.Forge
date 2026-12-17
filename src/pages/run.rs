@@ -204,8 +204,26 @@ impl Forge {
                         )
                         .child(mono(fmt_ttft(trial.ttft_ms), 12., SOFT).w(px(90.)))
                         .child(mono(fmt_ctx(trial.ctx), 12., SOFT).w(px(96.)))
-                        .child(mono(format!("{}s", trial.elapsed), 12., MUTED).flex_1()),
+                        .child(
+                            mono(
+                                if trial.status == "RUNNING" {
+                                    "—".into()
+                                } else {
+                                    format!("{}s", trial.elapsed)
+                                },
+                                12.,
+                                MUTED,
+                            )
+                            .flex_1(),
+                        ),
                 );
+                if let Some(error) = &trial.error {
+                    table = table.child(
+                        label(format!("{} · {error}", trial.id), 12., AMBER)
+                            .w_full()
+                            .px(px(6.)),
+                    );
+                }
             }
             trials_panel = trials_panel.child(
                 col()
@@ -284,6 +302,9 @@ impl Forge {
                 .gap(px(14.))
                 .child(header)
                 .child(stats)
+                .when(run.request.mode == Mode::Run, |page| {
+                    page.child(super::throughput::live(&run.live_trials))
+                })
                 .child(trials_panel)
                 .child(log_panel),
         )

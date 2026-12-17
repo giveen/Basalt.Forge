@@ -529,6 +529,15 @@ impl Forge {
                         goal_chip(cx, row_index * 3 + col_index, *goal, form.goal == *goal)
                     }))
             }));
+        if let (Some(model), Some(report)) = (selected, s.report.as_ref())
+            && report.ram_total_mib > 0
+            && model.size > report.ram_total_mib.saturating_mul(1024 * 1024)
+        {
+            model_panel = model_panel.child(label(
+                "This pack is larger than system RAM. Some data may need to stream from disk, so loading and trials can take longer. Available memory and process limits may further constrain the run.",
+                12., AMBER,
+            ).w_full());
+        }
         let goal_panel = panel()
             .child(section_title(
                 "2   Goal",
@@ -622,6 +631,9 @@ impl Forge {
                     SOFT,
                 ))
                 .child(self.field("serve-port"))
+                .child(label("Compare with a saved profile", 12.5, SOFT))
+                .child(self.field("compare-config"))
+                .child(label("Quick compares both profiles at the same context and RAM reserve. Choose Auto or Single stream. Set Repetitions to repeat the workload. Forge saves the winner separately.", 12., MUTED).w_full())
                 .child(field_pair(
                     "Max context cap",
                     "max-ctx",
@@ -768,7 +780,7 @@ impl Forge {
                         .child(label("Pins (one NAME=VALUE per line)", 12.5, SOFT))
                         .child(self.field("pins"))
                         .child(label(
-                            "Pin one settings key to a fixed value, for example kv=int8.",
+                                "Pin a setting, for example kv=int8 or ram_reserve_mib=12288 to reserve 12 GiB of RAM.",
                             12.,
                             MUTED,
                         )),
