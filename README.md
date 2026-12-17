@@ -4,6 +4,13 @@ Basalt Forge is a standalone desktop app for Linux and Windows. It finds a Basal
 
 Forge is a GUI with the optimizer built in. It uses the selected Basalt install for the engine, benchmark tools, metadata, and Python environment. It does not install Basalt, download models, or edit your active `basalt_config.json`. The optimizer source is bundled from Basalt PR #2756.
 
+## Getting started
+
+1. Open a successful [CI run](https://github.com/giveen/Basalt.Forge/actions/workflows/ci.yml) and download the artifact for your platform. Extract the ZIP.
+2. On Windows, open `basalt-forge.exe`. On Linux, allow execution in file properties or run `chmod +x Basalt-Forge-x86_64.AppImage`, then open the AppImage.
+3. Select the folder containing your existing Basalt installation and check it. Forge uses its Python environment and engine. Choose a models folder if your packs are stored elsewhere.
+4. Pick a model and goal. Use **Preview plan** to inspect the search before using the GPU, or **Run optimizer** to benchmark. Your active configuration stays unchanged.
+
 ![Basalt Forge Optimize screen](docs/screenshots/02-optimize.png)
 
 ## Screenshots
@@ -158,7 +165,11 @@ The goal sets `--use-case`:
 
 Forge runs the built-in optimizer with the selected Python interpreter and passes `--basalt-root <root>` so the optimizer uses the install's `bin/basalt`, `bin/basalt-bench`, `bin/basalt-device`, `data/flags.toml`, `docs/models/models.json`, and `docs/community/runs`.
 
-Choose **Quick** (`--quick`) or **Full** (`--full`). Forge passes this flag to **Preview plan** and **Run optimizer**; **Instant profile** does not use it. Quick uses 1 repetition and fewer levels. Full uses 3 repetitions plus a confirmation run. The UI labels this control **Depth for a live run**, and the **Run summary** shows **—** for **Instant profile** and **Preview plan**.
+Choose **Quick** (`--quick`) or **Full** (`--full`) for previews and live runs. **Instant profile** skips benchmarking.
+
+Quick normally compares two distinct configurations per goal with one repetition each. It starts with a hardware-informed profile and tries another candidate, drawing replacements from the remaining search if a trial fails. It can miss a faster configuration. Select **Exhaustive sweep** with Quick to run the wider one-repetition search. Explicit targets, screening, confirmation, custom levels, factor overrides or multiple iterations also enable the wider search. Full uses three repetitions and confirmation.
+
+When an explicit context is below 10,240 tokens, the benchmark omits the structured generation fixture to leave room for its prompt. Compare results with matching fixtures.
 
 ### 5. Advanced options
 
