@@ -248,6 +248,25 @@ def _quick_candidates(anchor, configs, probe, uc):
     return choices
 
 
+def _auto_reference(candidate, baseline, probe):
+    """Only compare a native-context trial with a close, like-for-like run."""
+    if not baseline.top_matches or candidate.get("max_context") != resolve_model_max_context(probe):
+        return None
+    match = baseline.top_matches[0]
+    if (match.similarity >= 90 and match.kv == candidate.get("kv")
+            and match.gpu_mode == candidate.get("gpu_topology")
+            and match.decode_conv_tps > 0 and match.prefill_16k_tps > 0):
+        return match
+    return None
+
+
+def _meets_reference(trial, reference):
+    # Allow a 15% margin for the longer context allocation and machine variation.
+    return (trial.get("status") == "OK" and trial.get("fixtures") == "conv"
+            and trial.get("tg_tps", 0) >= 0.85 * reference.decode_conv_tps
+            and trial.get("pp_by_depth", {}).get("16384", 0) >= 0.85 * reference.prefill_16k_tps)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="basalt-optimize", description="DoE-driven parameter optimizer for Basalt")
     ap.add_argument("model_pos", nargs="?", help="Path to .basalt model file")
@@ -468,8 +487,12 @@ def main(argv: list[str] | None = None) -> int:
             return 2 if isinstance(exc, ValueError) else 1
         planned = len(cfgs)
         if quick_pair:
-            planned = min(a.max_runs if a.max_runs > 0 else 2, 2, 1 + len(_quick_candidates(anchor, cfgs, probe, uc)))
+            choices = _quick_candidates(anchor, cfgs, probe, uc)
+            planned = min(a.max_runs if a.max_runs > 0 else 2, 2, 1 + len(choices))
             oa_name = f"Quick comparison ({oa_name} fallback)"
+            if a.use_case == "auto" and not a.max_runs and choices and _auto_reference(choices[0], baseline, probe):
+                oa_name = "Auto · native context first, second profile if below community target"
+                anchor = choices[0]
         plan_doc = {
             "mode": "plan-only",
             "model": probe.pack.model or probe.pack.arch,
@@ -610,7 +633,17 @@ def main(argv: list[str] | None = None) -> int:
         uc_trials: list[dict[str, Any]] = []
         uc_effects: list[Any] = []
         uc_morris: list[Any] = []
-        anchor_res = execute_cfg(anchor, uc, context)
+        quick_choices = None
+        reference = None
+        first = anchor
+        if quick_pair:
+            _, design = select_orthogonal_array(factors, max_levels=max_levels, defaults=anchor)
+            quick_choices = _quick_candidates(anchor, design, probe, uc)
+            if a.use_case == "auto" and not a.max_runs and quick_choices:
+                reference = _auto_reference(quick_choices[0], baseline, probe)
+                if reference:
+                    first, quick_choices[0] = quick_choices[0], anchor
+        anchor_res = execute_cfg(first, uc, context)
         uc_trials.append(anchor_res)
         all_trials.append(anchor_res)
 
@@ -656,9 +689,15 @@ def main(argv: list[str] | None = None) -> int:
         # Taguchi OA + iterative refinement
         cur_factors = factors
         for _ in range(max(1, a.iterate)):
-            _, cfgs = select_orthogonal_array(cur_factors, max_levels=max_levels, defaults=anchor)
-            if quick_pair:
-                cfgs = _quick_candidates(anchor, cfgs, probe, uc)
+            if quick_choices is None:
+                _, cfgs = select_orthogonal_array(cur_factors, max_levels=max_levels, defaults=anchor)
+            else:
+                cfgs = quick_choices
+                if reference and _meets_reference(anchor_res, reference):
+                    anchor_res["community_target_met"] = True
+                    print("Native context reached with conversation and prefill within the community target. "
+                          "Skipping the shorter comparison.", file=sys.stderr if a.json else sys.stdout)
+                    break
             for c in cfgs:
                 if quick_pair and sum(t["status"] == "OK" for t in uc_trials) >= 2:
                     break

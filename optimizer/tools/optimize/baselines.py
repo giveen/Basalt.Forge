@@ -25,6 +25,7 @@ class BaselineMatch:
     ram_gbps: float = 0.0
     ram_gib: float = 0.0
     file_path: str = ""
+    decode_conv_tps: float = 0.0
 
 
 @dataclass
@@ -156,6 +157,7 @@ def _score_row(row: dict[str, Any], probe: ProbeResult) -> tuple[float, Baseline
         gpu_summary=gpu_summary,
         gpu_mode=r_mode,
         decode_tps=float(row.get("decode_tps", 0) or 0),
+        decode_conv_tps=float(row.get("decode_conv_tps", 0) or 0),
         prefill_16k_tps=float(row.get("prefill_16k_tps", 0) or 0),
         engine_args=str(row.get("engine_args", "")),
         ram_gbps=r_ram_gbps,

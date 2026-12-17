@@ -169,7 +169,9 @@ Forge runs the built-in optimizer with the selected Python interpreter and passe
 
 Choose **Quick** (`--quick`) or **Full** (`--full`) for previews and live runs. **Instant profile** skips benchmarking.
 
-Quick normally compares two distinct configurations per goal with one repetition each. It starts with a hardware-informed profile and tries another candidate, drawing replacements from the remaining search if a trial fails. It can miss a faster configuration. Select **Exhaustive sweep** with Quick to run the wider one-repetition search. Explicit targets, screening, confirmation, custom levels, factor overrides or multiple iterations also enable the wider search. Full uses three repetitions and confirmation.
+Quick normally compares two distinct configurations per goal with one repetition each. It can try replacement candidates after failures. It can miss a faster configuration. Select **Exhaustive sweep** with Quick to run the wider one-repetition search. Explicit targets, screening, confirmation, custom levels, factor overrides or multiple iterations also enable the wider search. Full uses three repetitions and confirmation.
+
+Auto can test the native context first when the closest community run scores at least 90% similarity and matches the GPU mode and KV format. If both measured conversation and 16K prefill speeds reach 85% of that reference, Quick stops after one successful local trial. Otherwise it continues the comparison. The HTML report explains early stops.
 
 For Auto and Single stream, default Quick measures conversation and prefill. Select Full, Exhaustive sweep or an explicit repetition count to include prose and long structured generation. An explicit context below 10,240 tokens also omits structured generation to leave room for its prompt. The HTML report lists the fixtures. Compare throughput only across matching workloads.
 

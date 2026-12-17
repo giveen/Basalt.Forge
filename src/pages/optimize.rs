@@ -582,7 +582,7 @@ impl Forge {
                                     if form.full {
                                         "Broader search with three repetitions and a final check by default."
                                     } else {
-                                        "Two profiles by default. Auto and Single stream test conversation and prefill."
+                                        "Auto tests conversation and prefill. It can stop early at full context."
                                     },
                                     12.5,
                                     MUTED,
@@ -842,7 +842,7 @@ impl Forge {
             Mode::Plan => "Runs the system probe and builds the plan. No benchmarks run.",
             Mode::Run if form.full => "Full benchmarks a wider range of settings on your GPU.",
             Mode::Run => {
-                "Quick compares two profiles per workload by default. Choose Full for a broader search."
+                "Quick normally compares two profiles. Auto can finish after one strong community match."
             }
         };
         let summary_note = col()

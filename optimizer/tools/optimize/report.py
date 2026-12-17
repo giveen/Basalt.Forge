@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -79,7 +80,13 @@ def format_terminal_report(
         tg = float(t.get("tg_tps", 0) or 0)
         pp = float(t.get("pp_tps", 0) or 0)
         ctx = int(t.get("context", 0) or 0)
-        cmp_b = compare_to_baseline(tg, pp, baseline) if metric_key != "agg_tps" else {"tg_pct": None, "pp_pct": None, "warnings": []}
+        if t.get("fixtures") == "conv" and baseline.top_matches:
+            match = baseline.top_matches[0]
+            cmp_b = compare_to_baseline(tg, t.get("pp_by_depth", {}).get("16384", 0),
+                                        replace(baseline, expected_decode_tps=match.decode_conv_tps,
+                                                expected_prefill_16k_tps=match.prefill_16k_tps))
+        else:
+            cmp_b = compare_to_baseline(tg, pp, baseline) if metric_key != "agg_tps" else {"tg_pct": None, "pp_pct": None, "warnings": []}
         pct_str = f"  ({cmp_b['tg_pct']:.0f}% of baseline)" if cmp_b["tg_pct"] is not None else ""
         if metric_key == "agg_tps" and baseline.expected_decode_tps > 0:
             pct_str = f"  (single-stream ref: {baseline.expected_decode_tps:.1f} t/s)"
@@ -194,6 +201,7 @@ code {{ color: #a5f3fc; }}
 <body>
 <h1>basalt-optimize: {html.escape(probe.pack.model or probe.pack.arch)} ({html.escape(probe.pack.quant)})</h1>
 <p>CPU: {html.escape(probe.hardware.cpu_name)} | RAM: {probe.hardware.ram_total_mib // 1024} GiB ({probe.hardware.ram_gbps:.1f} GB/s) | Baseline rows: {baseline.total_rows_for_model}</p>
+{"<p>Auto stopped at native context. Conversation and 16K prefill each reached at least 85% of the nearest community run.</p>" if any(t.get("community_target_met") for t in trials) else ""}
 <h2>Pareto Frontier</h2>
 <ul>{pareto_rows or "<li>No passing trials</li>"}</ul>
 <h2>Taguchi Main Effects</h2>

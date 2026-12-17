@@ -22,6 +22,7 @@ sys.path.insert(0, str(OPTIMIZER_ROOT))
 
 from tools.optimize import cli, probe  # noqa: E402
 from tools.optimize.baselines import (  # noqa: E402
+    BaselineMatch,
     BaselineSummary,
     _norm_slug,
     _parse_engine_args,
@@ -154,6 +155,33 @@ def trial(
 
 
 class QuickComparisonTests(unittest.TestCase):
+    def test_auto_reference_requires_matching_hardware_and_workload(self):
+        match = BaselineMatch(96, "test", "Test", "Q4", "int8", "1x GPU", "single",
+                              500, 10000, "", decode_conv_tps=200)
+        baseline = BaselineSummary("Test", 1, top_matches=[match])
+        candidate = dict(gpu_topology="single", max_context=262144, kv="int8")
+        self.assertIs(cli._auto_reference(candidate, baseline, make_probe()), match)
+        for change in [dict(kv="fp16"), dict(gpu_topology="peer"), dict(max_context=16384)]:
+            self.assertIsNone(cli._auto_reference(candidate | change, baseline, make_probe()))
+        trial = dict(status="OK", fixtures="conv", tg_tps=180, pp_by_depth={"16384": 9000})
+        self.assertTrue(cli._meets_reference(trial, match))
+        for change in [dict(status="OOM"), dict(fixtures="prose"), dict(tg_tps=120),
+                       dict(pp_by_depth={"14336": 15000}), dict(pp_by_depth={"16384": 6000})]:
+            self.assertFalse(cli._meets_reference(trial | change, match))
+        match.similarity = 80
+        self.assertIsNone(cli._auto_reference(candidate, baseline, make_probe()))
+
+    def test_auto_stops_only_after_a_passing_local_measurement(self):
+        match = BaselineMatch(96, "test", "Test", "Q4", "int8", "1x GPU", "single",
+                              500, 1500, "", decode_conv_tps=100)
+        with patch.object(cli, "_auto_reference", return_value=match):
+            calls, doc = self.run_cli("--use-case", "auto", "--no-probe-ceiling")
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(doc["trials"][0]["community_target_met"])
+            match.decode_conv_tps = 500
+            calls, _ = self.run_cli("--use-case", "auto", "--no-probe-ceiling")
+            self.assertEqual(len(calls), 2)
+
     def run_cli(self, *options, fail_first=False, plan=False):
         calls = []
 
@@ -162,6 +190,7 @@ class QuickComparisonTests(unittest.TestCase):
             if fail_first and len(calls) == 1:
                 return {"status": "OOM", "tg_tps": 0.0}
             return {"status": "OK", "tg_tps": 100 + len(calls),
+                    "fixtures": uc.fixtures, "pp_by_depth": {"16384": 1500},
                     "pp_tps": 1500, "context": config.get("max_context", 8192)}
 
         with (
