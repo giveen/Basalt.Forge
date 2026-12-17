@@ -204,6 +204,7 @@ pub fn spawn_streaming(
             }
         }
     };
+    #[cfg(unix)]
     let pid = child.id();
 
     #[cfg(windows)]
