@@ -788,7 +788,7 @@ impl Forge {
             .unwrap_or_else(|| "Not checked".into());
         let model_line = selected
             .as_ref()
-            .map(|m| m.name.clone())
+            .map(|m| m.name.strip_suffix(".basalt").unwrap_or(&m.name).to_owned())
             .unwrap_or_else(|| "Not chosen".into());
         let hardware_line = s
             .report

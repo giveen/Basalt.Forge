@@ -682,12 +682,6 @@ impl Forge {
             .unwrap_or_default();
         if let Err(e) = self.persist_settings() {
             self.notice(format!("Could not save settings: {e}"), true);
-        } else {
-            let name = canonical
-                .file_name()
-                .map(|v| v.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Model".into());
-            self.notice(format!("Model selected: {name}"), false);
         }
         window.focus(&self.focus);
         cx.notify();
