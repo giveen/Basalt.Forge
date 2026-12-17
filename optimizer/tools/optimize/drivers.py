@@ -108,12 +108,20 @@ def run_bench_trial(
     eff_ctx = int(cfg.get("max_context") or probe.gpu_plan.get("max_context") or 16384)
     clamped_depths = clamped_prefill_depths(use_case, eff_ctx)
     depths_str = ",".join(str(d) for d in clamped_depths)
+    fixtures = use_case.fixtures
+    if cfg.get("max_context") and eff_ctx < 8192 + PREFILL_CONTEXT_MARGIN:
+        # basalt-bench reserves 8192 generated tokens for struct, plus its
+        # prompt. The conversational and prose fixtures reserve only 1200.
+        fixtures = ",".join(f for f in fixtures.split(",") if f != "struct")
+        if not fixtures or eff_ctx < 2048:
+            return {"status": "ERROR", "tg_tps": 0.0, "pp_tps": 0.0,
+                    "error": "Benchmark fixtures need at least 2048 tokens of context"}
     cmd = [
         bench_bin,
         "--model", model_path,
         "-o", "json",
         "--seed", "42",
-        "-t", use_case.fixtures,
+        "-t", fixtures,
         "-p", depths_str,
         "-r", str(max(1, reps)),
         "--",
@@ -195,6 +203,7 @@ def run_bench_trial(
         "tg_tps": tg_med,
         "pp_tps": pp_med,
         "pp_by_depth": pp_by_depth_med,
+        "fixtures": fixtures,
         "spread_pct": tg_spread,
         "rejected_reps": tg_rej,
         "acceptance_pct": round(statistics.mean(acc_vals), 1) if acc_vals else 0.0,

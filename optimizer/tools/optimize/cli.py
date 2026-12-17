@@ -206,7 +206,8 @@ def _build_anchor(
         if "max_context" not in pins:
             anchor["max_context"] = (min(model_max, kv_lim) // 1024) * 1024
     elif "max_context" in anchor and "max_context" not in pins:
-        anchor["max_context"] = max(int(anchor["max_context"]), uc.ctx_floor)
+        floor = min(uc.ctx_floor, resolve_model_max_context(probe, max_ctx_cap))
+        anchor["max_context"] = max(int(anchor["max_context"]), floor)
     for k, v in pins.items():
         anchor[k] = v
     return anchor

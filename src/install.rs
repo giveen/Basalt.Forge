@@ -304,6 +304,15 @@ pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
     };
 
     let engine = bin_path(&root, "basalt");
+    // Doctor probes hardware independently of the Python and optimizer checks.
+    // Collect its result last so the displayed check order stays stable.
+    let doctor = engine.is_file().then(|| {
+        let engine = engine.clone();
+        let root = root.clone();
+        std::thread::Builder::new()
+            .name("basalt-doctor".into())
+            .spawn(move || run_quick(&engine, &["doctor", "--json"], &root))
+    });
     if engine.is_file() {
         match run_quick(&engine, &["--version"], &root) {
             Ok(out) if out.status.success() => {
@@ -521,8 +530,14 @@ pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
         });
     }
 
-    if engine.is_file() {
-        match run_quick(&engine, &["doctor", "--json"], &root) {
+    if let Some(doctor) = doctor {
+        let result = match doctor {
+            Ok(worker) => worker
+                .join()
+                .unwrap_or_else(|_| Err("Machine check interrupted".into())),
+            Err(_) => run_quick(&engine, &["doctor", "--json"], &root),
+        };
+        match result {
             Ok(out) if out.status.success() => {
                 let doc: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
                 let ok = doc["ok"] == true;

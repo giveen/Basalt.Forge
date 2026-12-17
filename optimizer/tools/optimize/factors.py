@@ -259,7 +259,9 @@ def build_factor_space(
         grid = [min(use_case.ctx_floor, ceiling)] if ceiling > 0 else [8192]
     elif ceiling > grid[-1]:
         grid.append(ceiling)
-    if len(grid) > 1:
+    # A single capped level must still reach the engine. Omitting it lets
+    # basalt-bench silently choose a larger context for its fixtures.
+    if len(grid) > 1 or (max_ctx_cap > 0 and "max_context" not in (pins or {})):
         factors.append(Factor("max_context", grid, footprint_relevant=True, description="KV context capacity"))
 
     # 4. KV streaming (--kv-resident)
@@ -412,6 +414,8 @@ def build_factor_space(
         else:
             factor.levels = [val]
 
+    if max_ctx_cap > 0 and any(int(v) > max_ctx_cap for v in by_name["max_context"].levels):
+        raise ValueError("max_context exceeds --max-ctx")
     return factors
 
 

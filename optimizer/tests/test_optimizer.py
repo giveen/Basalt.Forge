@@ -192,6 +192,10 @@ class QuickComparisonTests(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertEqual([t["status"] for t in doc["trials"]], ["OOM", "OK", "OK"])
 
+    def test_small_context_cap_is_applied_to_anchor_and_alternatives(self):
+        calls, _ = self.run_cli("--max-ctx", "4096")
+        self.assertEqual([cfg["max_context"] for cfg in calls], [4096, 4096])
+
     def test_sweep_controls_are_respected(self):
         calls, _ = self.run_cli("--max-runs", "1")
         self.assertEqual(len(calls), 1)
@@ -265,6 +269,15 @@ class PrefillClampTests(unittest.TestCase):
             self.assertEqual(args[args.index("-p") + 1], "16384,63488")
             self.assertIn("--max-context", args)
             self.assertEqual(args[args.index("--max-context") + 1], "65536")
+            self.assertEqual(result["fixtures"], "conv,struct")
+            small = run_bench_trial(
+                "fake-bench", "/tmp/test.basalt", dict(cfg, max_context=4096),
+                make_probe(), USE_CASES["single"],
+            )
+            self.assertEqual(small["fixtures"], "conv,prose")
+            args = run.call_args.args[0]
+            self.assertEqual(args[args.index("-t") + 1], "conv,prose")
+            self.assertEqual(args[args.index("-p") + 1], "2048")
 
 
 class MeasurementTests(unittest.TestCase):
