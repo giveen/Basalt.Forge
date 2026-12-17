@@ -216,6 +216,13 @@ class QuickComparisonTests(unittest.TestCase):
         self.assertEqual(cli._quick_candidates(anchor, choices, make_probe(), USE_CASES["single"]),
                          [choices[2], choices[1]])
 
+    def test_long_context_retains_recommended_draft_strategy(self):
+        anchor = dict(gpu_topology="single", max_context=16384, drafter="dflash2", spec=8)
+        longer = dict(anchor, max_context=131072)
+        choices = [dict(longer, drafter="mtp", spec=4), dict(longer, spec=4), longer]
+        ranked = cli._quick_candidates(anchor, choices, make_probe(), USE_CASES["single"])
+        self.assertEqual(ranked[0], longer)
+
 
 class PrefillClampTests(unittest.TestCase):
     def test_max_context_trial_reserves_prompt_headroom(self) -> None:

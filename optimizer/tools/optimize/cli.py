@@ -231,7 +231,10 @@ def _quick_candidates(anchor, configs, probe, uc):
             ctx <= limit,
             cfg.get("gpu_topology") == anchor.get("gpu_topology"),
             ctx,
-            cfg.get("spec") != anchor.get("spec"),
+            # When increasing context, retain the model's recommended draft
+            # strategy so we don't confound capacity and speculative speed.
+            cfg.get("drafter") == anchor.get("drafter"),
+            cfg.get("spec") == anchor.get("spec"),
             cfg.get("kv") == anchor.get("kv"),
             -sum(v != anchor.get(k) for k, v in cfg.items()),
         )
