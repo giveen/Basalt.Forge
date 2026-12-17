@@ -66,7 +66,15 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    if config_path.is_none() {
+    // A resumed run can leave the previous configuration in this folder.
+    let rejected = outcome
+        .get("valid")
+        .and_then(Value::as_bool)
+        .or_else(|| summary.get("valid").and_then(Value::as_bool))
+        == Some(false);
+    if rejected {
+        config_path = None;
+    } else if config_path.is_none() {
         let fallback = dir.join("basalt_config.json");
         if fallback.is_file() {
             config_path = Some(fallback);
@@ -90,7 +98,7 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
     let log_path = Some(dir.join("forge-output.log"));
     let log_tail = log_path.as_ref().map(|p| text_tail(p)).unwrap_or_default();
 
-    let status = record
+    let mut status = record
         .as_ref()
         .map(|r| r.status.clone())
         .filter(|s| !s.is_empty())
@@ -101,15 +109,21 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
                 "interrupted".into()
             }
         });
-    let error = record.as_ref().and_then(|r| {
-        if matches!(r.status.as_str(), "failed" | "cancelled" | "interrupted")
-            && !r.detail.trim().is_empty()
-        {
-            Some(r.detail.clone())
-        } else {
-            None
-        }
-    });
+    if rejected && status == "done" {
+        status = "failed".into();
+    }
+    let error = record
+        .as_ref()
+        .and_then(|r| {
+            if matches!(r.status.as_str(), "failed" | "cancelled" | "interrupted")
+                && !r.detail.trim().is_empty()
+            {
+                Some(r.detail.clone())
+            } else {
+                None
+            }
+        })
+        .or_else(|| rejected.then(|| "The generated profile failed validation.".into()));
 
     ResultData {
         record,
@@ -179,6 +193,25 @@ mod tests {
             python_override: String::new(),
             created: "2026-01-01T00:00:00+00:00".into(),
         }
+    }
+
+    #[test]
+    fn rejected_profile_never_loads_an_older_config() {
+        let temp = Temp::new("rejected");
+        let config = temp.path().join("basalt_config.json");
+        write_json_atomic(&config, &json!({"version":2})).unwrap();
+        for result in [
+            json!({"valid":false}),
+            json!({"valid":false,"config_path":config}),
+        ] {
+            save_result_json(temp.path(), &result).unwrap();
+            let loaded = load_result(temp.path(), None);
+            assert!(loaded.config_path.is_none());
+            assert!(loaded.config.is_null());
+            assert_eq!(loaded.status, "failed");
+            assert!(loaded.error.is_some());
+        }
+        assert!(config.exists());
     }
 
     #[test]

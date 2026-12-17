@@ -194,7 +194,7 @@ pub fn spawn_streaming(
         match cmd.spawn() {
             Ok(child) => break child,
             Err(error)
-                if attempts < 8 && cfg!(unix) && error.raw_os_error() == Some(libc::ETXTBSY) =>
+                if attempts < 8 && error.kind() == std::io::ErrorKind::ExecutableFileBusy =>
             {
                 attempts += 1;
                 thread::sleep(std::time::Duration::from_millis(10));
@@ -204,6 +204,7 @@ pub fn spawn_streaming(
             }
         }
     };
+    #[cfg(unix)]
     let pid = child.id();
 
     #[cfg(windows)]

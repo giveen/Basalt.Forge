@@ -103,9 +103,7 @@ impl Forge {
             .map(|v| v.to_string_lossy().into_owned())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "No install selected".into());
-        let ready = s.report.as_ref().is_some_and(|r| {
-            crate::install::report_matches(r, &s.settings.root, &s.settings.python)
-        });
+        let ready = s.report.as_ref().is_some_and(|r| r.valid);
         let status_color = if ready { GREEN } else { AMBER };
         let status_text = if s.validating {
             "Checking install…"
@@ -307,7 +305,7 @@ impl Forge {
                     .border_color(rgba(0xe3b05e4d))
                     .child(label("Live runs use the GPU heavily", 13.5, AMBER).font_family("BasaltMedium"))
                     .child(label(
-                        "The optimizer loads the model and runs many benchmarks. It can take a long time. Close any running Basalt serve or benchmark process before you continue.",
+                        "Close any running Basalt server or benchmark before you continue. Forge will load the model and benchmark it on your GPU.",
                         13.,
                         SOFT,
                     )),

@@ -4,6 +4,15 @@ Basalt Forge is a standalone desktop app for Linux and Windows. It finds a Basal
 
 Forge is a GUI with the optimizer built in. It uses the selected Basalt install for the engine, benchmark tools, metadata, and Python environment. It does not install Basalt, download models, or edit your active `basalt_config.json`. The optimizer source is bundled from Basalt PR #2756.
 
+## Getting started
+
+1. Open a successful [CI run](https://github.com/giveen/Basalt.Forge/actions/workflows/ci.yml) and download the artifact for your platform. Extract the ZIP.
+2. On Windows, open `basalt-forge.exe`. On Linux, allow execution in file properties or run `chmod +x Basalt-Forge-x86_64.AppImage`, then open the AppImage.
+3. Select the folder containing your existing Basalt installation and check it. Forge uses its Python environment and engine. Choose a models folder if your packs are stored elsewhere.
+4. Pick a model and goal. Use **Preview plan** to inspect the search before using the GPU, or **Run optimizer** to benchmark. Your active configuration stays unchanged.
+
+If Linux blocks FUSE mounts, use the portable Linux artifact or run `./Basalt-Forge-x86_64.AppImage --appimage-extract-and-run`.
+
 ![Basalt Forge Optimize screen](docs/screenshots/02-optimize.png)
 
 ## Screenshots
@@ -137,7 +146,7 @@ Forge searches for `.basalt` files in:
 - the **Models folder** set on the Setup or Settings page
 - the last selected model folder
 
-It searches up to depth 3, keeps unnumbered packs and `-00.basalt` / `-01.basalt` files, and skips `-02.basalt` and higher parts. Select a pack from the list, use **Rescan**, or use **Browse for .basalt**. Use **Models folder** on the Optimize page to choose a different models folder without leaving the page.
+It searches up to depth 3, keeps unnumbered packs and `-00.basalt` / `-01.basalt` files, and skips `-02.basalt` and higher parts. Select a pack from the list. Use **Choose folder** to add a different location or **Rescan** to refresh the list.
 
 ### 3. Choose the goal
 
@@ -158,7 +167,27 @@ The goal sets `--use-case`:
 
 Forge runs the built-in optimizer with the selected Python interpreter and passes `--basalt-root <root>` so the optimizer uses the install's `bin/basalt`, `bin/basalt-bench`, `bin/basalt-device`, `data/flags.toml`, `docs/models/models.json`, and `docs/community/runs`.
 
-Choose **Quick** (`--quick`) or **Full** (`--full`). Forge passes this flag to **Preview plan** and **Run optimizer**; **Instant profile** does not use it. Quick uses 1 repetition and fewer levels. Full uses 3 repetitions plus a confirmation run. The UI labels this control **Depth for a live run**, and the **Run summary** shows **—** for **Instant profile** and **Preview plan**.
+Choose **Quick** (`--quick`) or **Full** (`--full`) for previews and live runs. **Instant profile** skips benchmarking.
+
+Quick normally compares two distinct configurations per goal with one repetition each. It can try replacement candidates after failures. It can miss a faster configuration. Select **Exhaustive sweep** with Quick to run the wider one-repetition search. Explicit targets, screening, confirmation, custom levels, factor overrides or multiple iterations also enable the wider search. Full uses three repetitions and confirmation.
+
+Auto can test native context first when a community run scores at least 90% similarity. The reference must match the model, quantization, GPU layout, operating system, GPU mode and KV format. Forge checks reported power limits, requires a compatible engine release and a run from the past 90 days, and checks agreement between independent contributors. Older or incomplete rows can still guide the search. Quick stops early only if both conversation and 16K prefill reach 85% of the reference without measurement warnings.
+
+### Reading the recommendation
+
+**Why this profile** explains the selection and shows three context sizes. **Selected** is the configured capacity. **Resident** estimates how many tokens can fit while keeping routed experts on the GPUs. **Startup** estimates how large a context can start, including cases where experts may move to system RAM. These estimates come from Basalt's plan for the chosen GPU placement and KV format. They do not measure sustained speed at maximum context.
+
+Confidence is a heuristic. Clean measurements start at Medium. Three valid repetitions or a successful early stop with corroborating community data can raise it to High. A warning lowers it to Low. Forge flags missing or inconsistent measurements, throughput spread above 15%, large GPU clock changes and possible RAM spill. The HTML report lists individual trial warnings.
+
+### Reusing measurements
+
+In **Advanced options**, enable **Reuse matching measurements from earlier runs** to share successful measurements between live runs in the same runs folder. The CLI equivalent is `--reuse-measurements`. Reuse is off by default. Each lookup requires a current fit check. Skipping fit pruning disables reuse. Confirmation trials always run fresh.
+
+Forge keeps up to 256 entries for 30 minutes in `.forge-cache` under the runs folder. Keys include engine and benchmark binaries, model part metadata and headers, hardware, driver, benchmark fixtures, workload and settings. Missing or changed identities prevent reuse. Delete that folder to clear saved measurements. The cache does not capture competing machine load, so leave it off when comparing performance.
+
+Forge validates a staged profile with `basalt config check` before replacing a saved file. A failed check preserves the previous file and marks the new result as failed.
+
+For Auto and Single stream, default Quick measures conversation and prefill. Select Full, Exhaustive sweep or an explicit repetition count to include prose and long structured generation. An explicit context below 10,240 tokens also omits structured generation to leave room for its prompt. The HTML report lists the fixtures. Compare throughput only across matching workloads.
 
 ### 5. Advanced options
 

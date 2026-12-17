@@ -6,18 +6,25 @@ on:
 
 jobs:
   rust:
-    name: Rust checks and build
-    runs-on: ubuntu-latest
+    name: Forge on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libxcb1-dev libxkbcommon-dev libxkbcommon-x11-0
+          sudo apt-get install -y build-essential libxcb1-dev libxkbcommon-dev libxkbcommon-x11-0 squashfs-tools xvfb xdotool mesa-vulkan-drivers
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Run Clippy
@@ -25,11 +32,55 @@ jobs:
       - name: Run Rust tests
         run: cargo test
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release --locked
+      - name: Package Linux AppImage
+        if: runner.os == 'Linux'
+        run: bash packaging/appimage.sh
+      - name: Open the packaged Linux setup window
+        if: runner.os == 'Linux'
+        run: |
+          xvfb-run -a -s '-screen 0 1440x960x24' bash -ec '
+            export XDG_DATA_HOME="$RUNNER_TEMP/forge-data"
+            target/Basalt-Forge-x86_64.AppImage --appimage-extract-and-run &
+            window=$(timeout 30 xdotool search --sync --onlyvisible --name "Basalt Forge" | head -1)
+            test -n "$window"
+            xdotool getwindowgeometry "$window"
+            xdotool windowkill "$window"
+          '
+      - name: Open the Windows setup window
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $app = Start-Process -FilePath target/release/basalt-forge.exe -PassThru
+          try {
+            for ($i = 0; $i -lt 60; $i++) {
+              Start-Sleep -Milliseconds 500
+              $app.Refresh()
+              if ($app.HasExited) { throw "Forge exited with code $($app.ExitCode)" }
+              if ($app.MainWindowTitle -eq 'Basalt Forge' -and $app.Responding) { break }
+            }
+            if ($i -eq 60) { throw "Forge did not open a responsive window" }
+          } finally {
+            if (!$app.HasExited) { Stop-Process -Id $app.Id }
+          }
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: Basalt-Forge-Linux-x64-portable
+          path: target/release/basalt-forge
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Basalt-Forge-${{ runner.os }}-x64
+          if-no-files-found: error
+          path: ${{ runner.os == 'Linux' && 'target/Basalt-Forge-x86_64.AppImage' || 'target/release/basalt-forge.exe' }}
 
   optimizer:
     name: Optimizer tests
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

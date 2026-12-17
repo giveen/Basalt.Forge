@@ -100,6 +100,8 @@ pub(crate) fn resolve_window_placement(
             saved.x < dx + dw && saved.x + width > dx && saved.y < dy + dh && saved.y + height > dy
         })
     {
+        let width = width.min(dw.max(WINDOW_MIN_WIDTH));
+        let height = height.min((dh - WINDOW_MARGIN).max(WINDOW_MIN_HEIGHT));
         let max_x = (dx + dw - width).max(dx);
         let max_y = (dy + dh - height).max(dy);
         return WindowPlacement {
@@ -110,6 +112,8 @@ pub(crate) fn resolve_window_placement(
         };
     }
     let (dx, dy, dw, dh) = primary;
+    let width = width.min(dw.max(WINDOW_MIN_WIDTH));
+    let height = height.min((dh - 2.0 * WINDOW_MARGIN).max(WINDOW_MIN_HEIGHT));
     WindowPlacement {
         x: dx + WINDOW_MARGIN.min((dw - width).max(0.0)),
         y: dy + WINDOW_MARGIN.min((dh - height).max(0.0)),
@@ -323,7 +327,7 @@ impl Forge {
                         ui.window_dirty = false;
                         let _ = ui.persist_settings();
                     }
-                    if ui.s.active_run.is_some() || ui.s.validating || changed {
+                    if (ui.s.page == Page::Run && ui.s.active_run.is_some()) || changed {
                         cx.notify();
                     }
                 });
@@ -399,6 +403,16 @@ impl Forge {
         cx: &mut Context<Self>,
     ) {
         let value = field.read(cx).text().to_owned();
+        // Invalidate stale checks before a background result can overwrite user edits.
+        if matches!(ev, InputEvent::Changed)
+            && ((key == "install-path" && value != self.s.settings.root)
+                || (key == "python" && value != self.s.settings.python))
+        {
+            self.s.validate_serial += 1;
+            self.s.report = None;
+            self.s.validating = false;
+            self.s.install_error = None;
+        }
         match ev {
             InputEvent::Changed => match key {
                 "install-path" => self.s.settings.root = value,
@@ -598,6 +612,7 @@ impl Forge {
         if root.trim().is_empty() {
             return;
         }
+        self.s.scanning = true;
         self.s.models_serial += 1;
         let serial = self.s.models_serial;
         let models_dir = self.s.settings.models_dir.clone();
@@ -667,12 +682,6 @@ impl Forge {
             .unwrap_or_default();
         if let Err(e) = self.persist_settings() {
             self.notice(format!("Could not save settings: {e}"), true);
-        } else {
-            let name = canonical
-                .file_name()
-                .map(|v| v.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Model".into());
-            self.notice(format!("Model selected: {name}"), false);
         }
         window.focus(&self.focus);
         cx.notify();
@@ -734,10 +743,15 @@ impl Forge {
                 key,
                 models,
             } => {
-                if serial != self.s.models_serial
-                    || key != format!("{}\n{}", self.s.settings.root, self.s.settings.models_dir)
-                {
+                if serial != self.s.models_serial {
                     return;
+                }
+                self.s.scanning = false;
+                if key != format!("{}\n{}", self.s.settings.root, self.s.settings.models_dir) {
+                    return;
+                }
+                if self.s.models_root != key {
+                    self.s.models_scroll.set_offset(point(px(0.), px(0.)));
                 }
                 self.s.models = models;
                 self.s.models_root = key;
@@ -750,13 +764,6 @@ impl Forge {
                 match event {
                     ProcessEvent::Line { stream, text } => {
                         let active = self.s.active_run.as_mut().unwrap();
-                        active.log.push(LogLine {
-                            err: stream == StreamKind::Stderr,
-                            text: text.clone(),
-                        });
-                        if active.log.len() > 1400 {
-                            active.log.drain(0..300);
-                        }
                         if stream == StreamKind::Stderr
                             && let Some(trial) = optimizer::parse_trial_line(&text)
                         {
@@ -781,7 +788,14 @@ impl Forge {
                                 active.live_trials.push(trial);
                             }
                         }
-                        cx.notify();
+                        active.log.push(LogLine {
+                            err: stream == StreamKind::Stderr,
+                            text,
+                        });
+                        if active.log.len() > 1400 {
+                            active.log.drain(0..300);
+                        }
+                        // The run timer coalesces bursts of log events into one repaint.
                     }
                     ProcessEvent::Finished {
                         code,
@@ -839,9 +853,14 @@ impl Forge {
         if let Some(value) = &parsed {
             let _ = crate::artifacts::save_result_json(&run_dir, value);
         }
+        let parsed_invalid = parsed
+            .as_ref()
+            .and_then(|v| v.get("valid"))
+            .and_then(|v| v.as_bool())
+            == Some(false);
         let status = if cancelled {
             "cancelled"
-        } else if code == Some(0) {
+        } else if code == Some(0) && !parsed_invalid {
             "done"
         } else {
             "failed"
@@ -860,11 +879,6 @@ impl Forge {
                 .and_then(|v| v.get("error"))
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            let parsed_invalid = parsed
-                .as_ref()
-                .and_then(|v| v.get("valid"))
-                .and_then(|v| v.as_bool())
-                == Some(false);
             let tail = active
                 .log
                 .iter()
@@ -877,7 +891,9 @@ impl Forge {
                 .rev()
                 .collect::<Vec<_>>()
                 .join(" · ");
-            let mut message = if let Some(code) = code {
+            let mut message = if code == Some(0) && parsed_invalid {
+                "Profile rejected.".to_string()
+            } else if let Some(code) = code {
                 format!("Optimizer exited with code {code}.")
             } else {
                 "The optimizer stopped before it finished.".to_string()
@@ -998,6 +1014,10 @@ impl Forge {
     }
 
     pub fn start_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.s.active_run.is_some() {
+            self.navigate(Page::Run, window, cx);
+            return;
+        }
         let Some(report) = self.s.report.clone() else {
             self.notice("Check the Basalt install first.", true);
             return;
@@ -1430,7 +1450,9 @@ impl Forge {
             Ok(()) => self.notice("Settings saved.", false),
             Err(e) => self.notice(format!("Could not save settings: {e}"), true),
         }
-        if !self.s.settings.root.trim().is_empty() {
+        if self.s.report.is_none() && !self.s.settings.root.trim().is_empty() {
+            self.validate_install(cx);
+        } else if !self.s.settings.root.trim().is_empty() {
             self.discover_models(cx);
         }
         cx.notify();
@@ -1474,6 +1496,9 @@ impl Forge {
         match key {
             "screen" => self.s.form.screen = !self.s.form.screen,
             "confirm" => self.s.form.confirm = !self.s.form.confirm,
+            "reuse-measurements" => {
+                self.s.form.reuse_measurements = !self.s.form.reuse_measurements
+            }
             "exhaustive" => self.s.form.exhaustive = !self.s.form.exhaustive,
             "experimental" => self.s.form.include_experimental = !self.s.form.include_experimental,
             "lossy" => self.s.form.allow_lossy = !self.s.form.allow_lossy,
@@ -1758,6 +1783,23 @@ mod tests {
                 height: 700.0,
             }
         );
+    }
+
+    #[test]
+    fn window_fits_when_moving_to_a_laptop_display() {
+        let display = (0., 0., 1366., 768.);
+        let oversized = WindowPlacement {
+            x: 0.,
+            y: 0.,
+            width: 1920.,
+            height: 1080.,
+        };
+        for saved in [WindowPlacement::default(), oversized] {
+            let placement = resolve_window_placement(&saved, &[display], display);
+            assert!(placement.x + placement.width <= display.2);
+            assert!(placement.y + placement.height <= display.3);
+            assert!(placement.height >= WINDOW_MIN_HEIGHT);
+        }
     }
 
     #[test]

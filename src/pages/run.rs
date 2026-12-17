@@ -123,10 +123,8 @@ impl Forge {
                 "Tokens seen in a passing trial",
             ));
 
-        let mut trials_panel = panel().child(section_title(
-            "Trials",
-            "Live results reported by the built-in basalt-optimize.",
-        ));
+        let mut trials_panel =
+            panel().child(section_title("Trials", "Latest results appear first."));
         if run.live_trials.is_empty() {
             trials_panel = trials_panel.child(
                 row()
@@ -163,7 +161,7 @@ impl Forge {
                     .child(label("Context", 11.5, MUTED).w(px(96.)))
                     .child(label("Time", 11.5, MUTED).flex_1()),
             );
-            for trial in &run.live_trials {
+            for trial in run.live_trials.iter().rev() {
                 let color = if trial.status == "OK" { GREEN } else { AMBER };
                 table = table.child(
                     row()
@@ -202,44 +200,59 @@ impl Forge {
             );
         }
 
-        let log_lines = run
-            .log
-            .iter()
-            .rev()
-            .take(220)
-            .rev()
-            .map(|line| {
-                mono(
-                    line.text.clone(),
-                    11.5,
-                    if line.err { 0xd9a49c } else { SECOND },
-                )
+        let mut log_panel = panel().child(action(
+            cx,
+            "live-log-toggle",
+            row()
                 .w_full()
-                .min_w_0()
-            })
-            .collect::<Vec<_>>();
-        let mut log_panel = panel().child(section_title(
-            "Output",
-            "Live output from the built-in basalt-optimize. The full log is saved in the run folder.",
+                .justify_between()
+                .child(section_title(
+                    "Optimizer log",
+                    "The full log is saved in the run folder.",
+                ))
+                .child(label(
+                    if self.s.show_log {
+                        "Hide output"
+                    } else {
+                        "Show output"
+                    },
+                    13.,
+                    SOFT,
+                )),
+            |ui, _, cx| {
+                ui.s.show_log = !ui.s.show_log;
+                cx.notify();
+            },
         ));
-        if log_lines.is_empty() {
-            log_panel = log_panel.child(label("Waiting for output…", 13., MUTED));
-        } else {
-            log_panel = log_panel.child(
-                col()
-                    .id("run-log")
+        if self.s.show_log {
+            if run.log.is_empty() {
+                log_panel = log_panel.child(label("Waiting for output…", 13., MUTED));
+            } else {
+                let log_lines = run.log.iter().rev().take(220).rev().map(|line| {
+                    mono(
+                        line.text.clone(),
+                        11.5,
+                        if line.err { 0xd9a49c } else { SECOND },
+                    )
                     .w_full()
-                    .max_h(px(300.))
-                    .overflow_y_scroll()
-                    .overflow_x_scroll()
-                    .gap(px(1.))
-                    .p(px(10.))
-                    .rounded(px(8.))
-                    .bg(rgb(WELL))
-                    .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
-                    .children(log_lines),
-            );
+                    .min_w_0()
+                });
+                log_panel = log_panel.child(
+                    col()
+                        .id("run-log")
+                        .w_full()
+                        .max_h(px(300.))
+                        .overflow_y_scroll()
+                        .overflow_x_scroll()
+                        .gap(px(1.))
+                        .p(px(10.))
+                        .rounded(px(8.))
+                        .bg(rgb(WELL))
+                        .border_1()
+                        .border_color(rgba(BORDER_SUBTLE))
+                        .children(log_lines),
+                );
+            }
         }
         self.page_scroll(
             "run-scroll",

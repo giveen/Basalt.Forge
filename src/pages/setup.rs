@@ -74,9 +74,7 @@ pub fn checklist(report: &InstallReport) -> Div {
 impl Forge {
     pub fn setup_page(&self, width: Pixels, cx: &Context<Self>) -> Div {
         let report = self.s.report.as_ref();
-        let valid = report.is_some_and(|r| {
-            crate::install::report_matches(r, &self.s.settings.root, &self.s.settings.python)
-        });
+        let valid = report.is_some_and(|r| r.valid);
         let root_title = std::path::Path::new(&self.s.settings.root)
             .file_name()
             .map(|v| v.to_string_lossy().into_owned())
@@ -117,13 +115,13 @@ impl Forge {
                     .child(label("BASALT FORGE", 12., SECOND).font_family("BasaltSemibold")),
             )
             .child(
-                label("Choose your Basalt install.", 38., FG)
+                label("Connect Basalt", 38., FG)
                     .font_family("BasaltDisplay")
                     .line_height(px(44.)),
             )
             .child(
                 label(
-                    "Select the Basalt folder, its tools folder, or the basalt binary. Forge uses that install's engine tools and its built-in optimizer to build a tuned profile for this machine.",
+                    "Forge tunes a model for this computer and saves a separate profile. Start by selecting the folder where you installed Basalt.",
                     16.,
                     SECOND,
                 )
@@ -135,15 +133,19 @@ impl Forge {
             .child(
                 col()
                     .gap(px(8.))
-                    .child(label("Basalt folder, tools folder or binary", 13.5, SOFT))
+                    .child(label("Basalt installation", 13.5, SOFT))
                     .child(path_row)
                     .child(label(
-                        "Forge looks for bin/basalt, bin/basalt-bench, bin/basalt-device, data/flags.toml, docs/community/runs and the Python environment in the install.",
+                        "You can also select the tools folder or the Basalt executable. Forge checks the installation automatically when you browse.",
                         12.5,
                         MUTED,
                     )),
             )
-            .child(
+            .child(action(cx, "setup-options",
+                row().gap(px(6.)).child(icon(if self.s.setup_options { "up" } else { "chevron" }))
+                    .child(label("Custom Python or models folder", 13., SOFT)),
+                |ui, _, cx| { ui.s.setup_options = !ui.s.setup_options; cx.notify(); }))
+            .when(self.s.setup_options, |d| d.child(
                 col()
                     .gap(px(8.))
                     .child(label("Python override (optional)", 13.5, SOFT))
@@ -174,11 +176,11 @@ impl Forge {
                             )),
                     )
                     .child(label(
-                        "Use this if your .basalt packs are outside the Basalt folder. Forge also searches <install>/models and a sibling models folder.",
+                        "Choose this if you store your .basalt files elsewhere.",
                         12.5,
                         MUTED,
                     )),
-            );
+            ));
         body = body.child(form);
 
         if self.s.validating {

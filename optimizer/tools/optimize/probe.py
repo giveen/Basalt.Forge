@@ -8,6 +8,7 @@ import re
 import subprocess
 import tomllib
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,7 @@ class HardwareInfo:
     os_name: str = "Linux"
     unified_memory: bool = False
     gpus: list[GpuInfo] = field(default_factory=list)
+    engine_version: str = ""
 
 
 @dataclass
@@ -117,6 +119,17 @@ def get_largest_context(gpu_plan: dict[str, Any]) -> dict[str, dict[str, int]]:
         return mem["largest_context"]
     top = gpu_plan.get("largest_context")
     return top if isinstance(top, dict) else {}
+
+
+def mode_plan(probe: ProbeResult, topology: str) -> dict[str, Any]:
+    """Missing multi-card estimates are unknown, never a single-card estimate."""
+    return probe.mode_plans.get(topology) or (probe.gpu_plan if topology == "single" else {})
+
+
+def context_limits(probe: ProbeResult, cfg: dict[str, Any]) -> dict[str, int]:
+    plan = mode_plan(probe, str(cfg.get("gpu_topology", "single")))
+    kv = cfg.get("kv") or (plan.get("memory") or {}).get("kv")
+    return get_largest_context(plan).get(kv) or {}
 
 
 def _detect_os_name() -> str:
@@ -336,6 +349,9 @@ def parse_nvidia_smi_csv(text: str, hw: HardwareInfo) -> None:
 
 def _probe_hardware(engine_bin: str, bench_bin: str, device_bin: str) -> HardwareInfo:
     hw = HardwareInfo()
+    rc, version, _ = _run_cmd([engine_bin, "--version"], timeout=5)
+    if rc == 0:
+        hw.engine_version = version.strip().lstrip("v")
     rc, out, _ = _run_cmd([engine_bin, "doctor", "--json"], timeout=30)
     if out.strip():
         try:
@@ -636,12 +652,16 @@ def probe_system(
     model_p = Path(model_path).resolve()
     root_p = Path(repo_root).resolve()
 
-    hw = _probe_hardware(engine_bin, bench_bin, device_bin)
+    # Overlap metadata I/O with device discovery, keeping GPU work serialized
+    # so two simultaneous CUDA contexts cannot distort the free VRAM readings.
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        hardware = executor.submit(_probe_hardware, engine_bin, bench_bin, device_bin)
+        rc_f, out_f, _ = _run_cmd([engine_bin, "--list-flags"], timeout=15)
+        supported_flags = [ln.strip() for ln in out_f.splitlines() if ln.strip().startswith("--")] if rc_f == 0 else []
+        flag_specs = _load_flag_specs(root_p)
+        pack = _probe_pack(model_p)
+        hw = hardware.result()
     profile = classify_hardware(hw)
-    rc_f, out_f, _ = _run_cmd([engine_bin, "--list-flags"], timeout=15)
-    supported_flags = [ln.strip() for ln in out_f.splitlines() if ln.strip().startswith("--")] if rc_f == 0 else []
-    flag_specs = _load_flag_specs(root_p)
-    pack = _probe_pack(model_p)
 
     primary_plan = _run_gpu_plan(engine_bin, model_p, ["--gpu", str(profile.main_gpu)])
     if primary_plan.get("model"):
@@ -680,7 +700,7 @@ def probe_system(
 
         all_fit = True
         for cid in split_cards:
-            p = _run_gpu_plan(engine_bin, model_p, ["--gpu", cid])
+            p = primary_plan if cid == str(profile.main_gpu) else _run_gpu_plan(engine_bin, model_p, ["--gpu", cid])
             mem = p.get("memory") or {}
             if p.get("error") or mem.get("verdict") == "no":
                 all_fit = False

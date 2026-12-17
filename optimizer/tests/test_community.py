@@ -1,0 +1,101 @@
+"""CPU-only regressions for community ranking and the Quick reference gate."""
+import json
+import sys
+import tempfile
+import unittest
+from datetime import date
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools.optimize.baselines import match_baseline
+from tools.optimize.probe import GpuInfo, HardwareInfo, PackInfo, ProbeResult, classify_hardware
+
+
+class CommunityTests(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name)
+        (self.root / "runs").mkdir()
+        hw = HardwareInfo(
+            ram_total_mib=247 * 1024, ram_gbps=72, engine_version="0.8.0",
+            gpus=[GpuInfo(0, "RTX 5090", "12.0", 32607, power_limit_w=475),
+                  GpuInfo(1, "RTX 5060 Ti", "12.0", 8151)],
+        )
+        self.probe = ProbeResult(
+            hw, PackInfo("test.basalt", model="Inkling-2-Mini", quant="NVFP4"),
+            [], {}, {"kv": {"supported": ["int8", "fp16"]}}, ["peer"], False,
+            profile=classify_hardware(hw),
+        )
+        self.card = {"name": "RTX 5090", "vram_gib": 32, "power_w": 475}
+        self.row = {
+            "model": "Inkling-2-Mini", "quant": "NVFP4", "kv": "int8",
+            "submitter": "one", "date": "2026-12-11", "preset": "community-1",
+            "engine_version": "0.7.3", "gpus": [self.card], "os": "Linux",
+            "ram_gib": 247, "ram_gbps": 72.3, "decode_tps": 616.2,
+            "decode_conv_tps": 377.7, "prefill_16k_tps": 18469.6,
+            "engine_args": "--gpu 0 --max-context 63233 --kv int8",
+        }
+
+    def match(self, *changes, mode=""):
+        for i, change in enumerate(changes):
+            (self.root / "runs" / f"{i}.json").write_text(json.dumps(self.row | change), encoding="utf-8")
+        return match_baseline(self.probe, self.root, gpu_mode_filter=mode, today=date(2026, 12, 16))
+
+    def test_one_close_source_is_eligible(self):
+        match = self.match({}).top_matches[0]
+        self.assertTrue(match.early_stop_eligible)
+        self.assertEqual((match.confidence, match.independent_sources), ("medium", 1))
+        self.assertLessEqual(match.similarity, 100)
+
+    def test_incomparable_rows_remain_hints(self):
+        for change in [
+            {"date": "2026-01-01"}, {"date": "2026-12-17"}, {"date": None},
+            {"engine_args": "--gpu 0,1 --kv int8"}, {"engine_args": "--gpu 0 --kv fp16"},
+            {"kv": "invalid", "engine_args": "--gpu 0 --kv invalid"},
+            {"preset": "custom"}, {"submitter": ""}, {"os": "Windows"},
+            {"quant": "MXFP4"}, {"engine_version": "0.6.9"}, {"engine_version": "1.8.0"},
+            {"engine_version": None}, {"decode_conv_tps": "NaN"}, {"prefill_16k_tps": "inf"},
+            {"decode_tps": []}, {"gpus": [self.card | {"name": "RTX 5090 Laptop"}]},
+            {"gpus": [self.card | {"vram_gib": 24}]}, {"gpus": [self.card | {"power_w": 200}]},
+        ]:
+            with self.subTest(change=change):
+                match = self.match(change).top_matches[0]
+                self.assertFalse(match.early_stop_eligible)
+                self.assertTrue(match.eligibility_reasons)
+                self.assertEqual(match.confidence, "low")
+
+    def test_repeated_submissions_have_one_vote_and_conflicts_disable_stopping(self):
+        duplicate = {"submitter": "ONE", "date": "2026-12-10", "decode_conv_tps": 1}
+        summary = self.match({}, duplicate, {"submitter": "two"})
+        self.assertEqual(summary.total_rows_for_model, 3)
+        self.assertEqual(len(summary.top_matches), 2)
+        for match in summary.top_matches:
+            self.assertEqual((match.confidence, match.independent_sources), ("high", 2))
+        conflict = self.match({}, duplicate, {"submitter": "two", "prefill_16k_tps": 2000})
+        self.assertTrue(all(not m.early_stop_eligible for m in conflict.top_matches))
+
+    def test_one_outlier_cannot_set_or_veto_a_corroborated_target(self):
+        result = self.match({"decode_conv_tps": 1}, {"submitter": "two"},
+                            {"submitter": "three", "decode_conv_tps": 395})
+        self.assertEqual([m.confidence for m in result.top_matches], ["high", "high", "low"])
+        self.assertEqual(result.top_matches[-1].submitter, "one")
+        self.assertFalse(result.top_matches[-1].early_stop_eligible)
+
+    def test_unknown_local_version_disables_early_stop(self):
+        self.probe.hardware.engine_version = ""
+        self.assertFalse(self.match({}).top_matches[0].early_stop_eligible)
+
+    def test_multi_gpu_requires_every_card_to_match(self):
+        peer = {"engine_args": "--gpu 0,1 --gpu-mode peer --kv int8"}
+        secondary = {"name": "RTX 5060 Ti", "vram_gib": 8}
+        for name, expected in [("RTX 5060 Ti", True), ("RTX 5060", False)]:
+            result = self.match(peer | {"gpus": [self.card, secondary | {"name": name}]}, mode="peer")
+            self.assertEqual(result.top_matches[0].early_stop_eligible, expected)
+
+    def test_bad_files_do_not_hide_a_valid_run(self):
+        (self.root / "runs" / "bad.json").write_bytes(b"\xff")
+        result = self.match({"gpus": [None]}, {}, {"model": "another pack"})
+        self.assertEqual(result.total_rows_for_model, 1)
+        self.assertTrue(result.top_matches[0].early_stop_eligible)

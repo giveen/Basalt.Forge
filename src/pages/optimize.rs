@@ -1,4 +1,4 @@
-use crate::app::{Forge, window_is_narrow};
+use crate::app::{Forge, content_padding, window_is_narrow};
 use crate::optimizer::{Ceiling, Goal, KvFloor, Mode};
 use crate::settings::format_size;
 use crate::state::Page;
@@ -17,6 +17,20 @@ fn model_content_height(count: usize) -> f32 {
     } else {
         count as f32 * MODEL_ROW_H + (count - 1) as f32 * MODEL_ROW_GAP + MODEL_LIST_PAD
     }
+}
+
+// Reserve space for offscreen rows so scrolling only builds a viewport of GPUI elements.
+fn model_window(count: usize, offset: f32) -> std::ops::Range<usize> {
+    let stride = MODEL_ROW_H + MODEL_ROW_GAP;
+    let first = (offset / stride) as usize;
+    let visible = (MODEL_LIST_H / stride).ceil() as usize;
+    first.saturating_sub(2).min(count)..(first + visible + 2).min(count)
+}
+
+fn model_spacer(rows: usize) -> Div {
+    div()
+        .flex_none()
+        .h(px(model_content_height(rows) - MODEL_LIST_PAD))
 }
 
 fn goal_icon(goal: Goal) -> &'static str {
@@ -68,7 +82,7 @@ fn goal_chip(cx: &Context<Forge>, index: usize, goal: Goal, selected: bool) -> S
     let chip = col()
         .flex_1()
         .min_w_0()
-        .h(px(86.))
+        .min_h(px(72.))
         .gap(px(6.))
         .p(px(10.))
         .rounded(px(8.))
@@ -82,14 +96,6 @@ fn goal_chip(cx: &Context<Forge>, index: usize, goal: Goal, selected: bool) -> S
             rgba(0xff7a3d99)
         } else {
             rgba(BORDER)
-        })
-        .when(selected, |d| {
-            d.shadow(vec![BoxShadow {
-                color: rgba(0xff7a3d26).into(),
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(10.),
-                spread_radius: px(0.),
-            }])
         })
         .hover(|d| {
             d.border_color(if selected {
@@ -117,7 +123,7 @@ fn goal_chip(cx: &Context<Forge>, index: usize, goal: Goal, selected: bool) -> S
                 ),
         )
         .child(
-            label(goal.hint(), 11., MUTED)
+            label(goal.hint(), 12., SOFT)
                 .line_height(px(15.))
                 .w_full()
                 .min_w_0(),
@@ -134,8 +140,8 @@ fn mode_chip(cx: &Context<Forge>, index: usize, mode: Mode, selected: bool) -> S
         Mode::Run => "Benchmark a designed set of configs and save the best profile.",
     };
     let chip = col()
-        .w(px(184.))
-        .flex_none()
+        .min_w(px(155.))
+        .flex_1()
         .gap(px(3.))
         .p(px(10.))
         .rounded(px(7.))
@@ -156,7 +162,7 @@ fn mode_chip(cx: &Context<Forge>, index: usize, mode: Mode, selected: bool) -> S
         .child(
             label(mode.label(), 13., if selected { FG } else { SOFT }).font_family("BasaltMedium"),
         )
-        .child(label(hint, 11., MUTED).line_height(px(16.)));
+        .child(label(hint, 12., SOFT).line_height(px(16.)));
     action(cx, ("mode", index), chip, move |ui, _, cx| {
         ui.set_form_mode(mode, cx);
     })
@@ -281,19 +287,14 @@ impl Forge {
     pub fn optimize_page(&self, width: Pixels, cx: &Context<Self>) -> Div {
         let s = &self.s;
         let form = &s.form;
-        let selected = self.selected_model();
-        let model_title = selected
-            .as_ref()
-            .map(|m| format!("{} · {}", m.name, format_size(m.size)))
-            .unwrap_or_else(|| "Choose a model pack and goal.".into());
-        let header = self.page_header("Optimize a profile", model_title, None);
+        // Render the last scan. request_run and start_run check the actual files.
+        let selected = s.models.iter().find(|m| m.path == s.settings.model_path);
         let narrow = window_is_narrow(width);
-        let blocker = if s.report.as_ref().is_none_or(|r| {
-            !crate::install::report_matches(r, &s.settings.root, &s.settings.python)
-        }) {
+        let install_ready = s.report.as_ref().is_some_and(|r| r.valid);
+        let blocker = if !install_ready {
             Some("Check the Basalt install in Settings.".to_string())
         } else if selected.is_none() {
-            Some("Choose a model pack.".to_string())
+            Some("Select a model to continue.".to_string())
         } else if let Err(err) = crate::optimizer::validate_options(form) {
             Some(err)
         } else if form.mode == Mode::Run && !s.report.as_ref().is_some_and(|r| r.live_ready) {
@@ -308,7 +309,15 @@ impl Forge {
             Mode::Plan => "Preview plan",
             Mode::Run => "Run optimizer",
         };
-        let start_control: AnyElement = if blocker.is_some() {
+        let start_control: AnyElement = if s.active_run.is_some() {
+            action(
+                cx,
+                "optimize-view",
+                primary_button("View active run"),
+                |ui, window, cx| ui.navigate(Page::Run, window, cx),
+            )
+            .into_any_element()
+        } else if blocker.is_some() {
             disabled_button(primary_label).into_any_element()
         } else {
             action(
@@ -320,23 +329,37 @@ impl Forge {
             .into_any_element()
         };
 
-        // Model card
-        let mut model_panel = panel();
-        model_panel = model_panel
-            .child(section_title("Model pack", "The .basalt pack to tune."))
-            .child(
-                row()
-                    .gap(px(8.))
-                    .w_full()
-                    .flex_wrap()
-                    .child(start_control)
-                    .child(action(
+        let header = self.page_header(
+            "Optimize a profile",
+            selected
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| "Choose a model and tune it for your hardware.".into()),
+            Some(start_control),
+        );
+        let mut model_panel = panel().child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(section_title("1   Model pack", "").flex_1())
+                .child(action(
+                    cx,
+                    "model-folder",
+                    secondary_button("Choose folder"),
+                    |ui, window, cx| {
+                        ui.open_picker(crate::picker::PickerMode::ModelsFolder, window, cx)
+                    },
+                ))
+                .when(!s.scanning, |d| {
+                    d.child(action(
                         cx,
                         "model-rescan",
                         secondary_button("Rescan"),
                         |ui, _, cx| ui.discover_models(cx),
-                    )),
-            );
+                    ))
+                })
+                .when(s.scanning, |d| d.child(disabled_button("Scanning…"))),
+        );
         if !s.settings.models_dir.is_empty() {
             model_panel = model_panel.child(
                 mono(
@@ -367,11 +390,7 @@ impl Forge {
                 .min_w_0()
                 .justify_between()
                 .gap(px(8.))
-                .child(label(
-                    format!("Found for this install ({count})"),
-                    12.,
-                    MUTED,
-                ))
+                .child(label(format!("{count} available"), 12., MUTED))
                 .when(scroll_max > 0.0, |d| {
                     d.child(
                         row()
@@ -395,6 +414,8 @@ impl Forge {
                             )),
                     )
                 });
+            let visible = model_window(count, scroll_off);
+            let remaining = count - visible.end;
             let list = col()
                 .id("models-list")
                 .flex_1()
@@ -408,7 +429,9 @@ impl Forge {
                 .bg(rgb(WELL))
                 .border_1()
                 .border_color(rgba(BORDER_SUBTLE))
-                .children(s.models.iter().enumerate().map(|(i, model)| {
+                .when(visible.start > 0, |d| d.child(model_spacer(visible.start)))
+                .children(visible.map(|i| {
+                    let model = &s.models[i];
                     let is_selected = s.settings.model_path == model.path;
                     let path = model.path.clone();
                     let face = row()
@@ -452,7 +475,8 @@ impl Forge {
                     action(cx, ("model-pick", i), face, move |ui, window, cx| {
                         ui.select_model(&path, window, cx);
                     })
-                }));
+                }))
+                .when(remaining > 0, |d| d.child(model_spacer(remaining)));
             let scrollbar = div()
                 .w(px(6.))
                 .h(px(MODEL_LIST_H))
@@ -482,10 +506,11 @@ impl Forge {
             );
         } else {
             model_panel = model_panel.child(label(
-                format!(
-                    "No .basalt packs found in {}. Set a models folder in Settings or put a pack in a models folder.",
-                    if s.settings.root.is_empty() { "the install" } else { &s.settings.root }
-                ),
+                if s.scanning {
+                    "Looking for .basalt files…"
+                } else {
+                    "No models found. Choose the folder that contains your .basalt files."
+                },
                 12.5,
                 MUTED,
             ));
@@ -505,12 +530,18 @@ impl Forge {
                     }))
             }));
         let goal_panel = panel()
-            .child(section_title("Goal", "What the profile should be best at."))
+            .child(section_title(
+                "2   Goal",
+                "Start with Auto, or choose a specific workload.",
+            ))
             .child(goal_grid);
 
         // Mode and depth
         let mode_panel = panel()
-            .child(section_title("Mode", "How much work Forge should do."))
+            .child(section_title(
+                "3   Mode",
+                "Choose how to build your profile.",
+            ))
             .child(
                 row().w_full().flex_wrap().gap(px(8.)).children(
                     [Mode::Instant, Mode::Plan, Mode::Run]
@@ -519,44 +550,46 @@ impl Forge {
                         .map(|(i, mode)| mode_chip(cx, i, *mode, form.mode == *mode)),
                 ),
             )
-            .child(
-                col()
-                    .gap(px(6.))
-                    .child(label("Depth for a live run", 12.5, SOFT))
-                    .child(
-                        row()
-                            .gap(px(8.))
-                            .child(choice_chip(
-                                cx,
-                                "depth-quick",
-                                "Quick".into(),
-                                !form.full,
-                                |ui, cx| {
-                                    ui.s.form.full = false;
-                                    cx.notify();
-                                },
-                            ))
-                            .child(choice_chip(
-                                cx,
-                                "depth-full",
-                                "Full".into(),
-                                form.full,
-                                |ui, cx| {
-                                    ui.s.form.full = true;
-                                    cx.notify();
-                                },
-                            ))
-                            .child(label(
-                                if form.full {
-                                    "3 repetitions plus a confirmation run. Slower."
-                                } else {
-                                    "1 repetition and fewer levels. Faster."
-                                },
-                                12.5,
-                                MUTED,
-                            )),
-                    ),
-            );
+            .when(form.mode == Mode::Run, |d| {
+                d.child(
+                    col()
+                        .gap(px(6.))
+                        .child(label("Benchmark depth", 12.5, SOFT))
+                        .child(
+                            row()
+                                .gap(px(8.))
+                                .child(choice_chip(
+                                    cx,
+                                    "depth-quick",
+                                    "Quick".into(),
+                                    !form.full,
+                                    |ui, cx| {
+                                        ui.s.form.full = false;
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(choice_chip(
+                                    cx,
+                                    "depth-full",
+                                    "Full".into(),
+                                    form.full,
+                                    |ui, cx| {
+                                        ui.s.form.full = true;
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(label(
+                                    if form.full {
+                                        "Broader search with three repetitions and a final check by default."
+                                    } else {
+                                        "Auto tests conversation and prefill. It can stop early at full context."
+                                    },
+                                    12.5,
+                                    MUTED,
+                                )),
+                        ),
+                )
+            });
 
         // Advanced card
         let mut advanced = panel().child(action(
@@ -712,7 +745,16 @@ impl Forge {
                             "Skip fit pruning",
                             form.no_fit_prune,
                             |ui, cx| ui.toggle_bool("noprune", cx),
-                        )),
+                        ))
+                        .when(form.mode == Mode::Run, |d| {
+                            d.child(checkbox_row(
+                                cx,
+                                6,
+                                "Reuse matching measurements from earlier runs",
+                                form.reuse_measurements,
+                                |ui, cx| ui.toggle_bool("reuse-measurements", cx),
+                            ))
+                        }),
                 )
                 .child(
                     col()
@@ -747,7 +789,7 @@ impl Forge {
         let install_line = s
             .report
             .as_ref()
-            .filter(|r| crate::install::report_matches(r, &s.settings.root, &s.settings.python))
+            .filter(|r| r.valid)
             .map(|r| {
                 r.root
                     .file_name()
@@ -757,7 +799,7 @@ impl Forge {
             .unwrap_or_else(|| "Not checked".into());
         let model_line = selected
             .as_ref()
-            .map(|m| m.name.clone())
+            .map(|m| m.name.strip_suffix(".basalt").unwrap_or(&m.name).to_owned())
             .unwrap_or_else(|| "Not chosen".into());
         let hardware_line = s
             .report
@@ -765,9 +807,6 @@ impl Forge {
             .map(|r| r.doctor_summary.clone())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "Not checked".into());
-        let install_ready = s.report.as_ref().is_some_and(|r| {
-            crate::install::report_matches(r, &s.settings.root, &s.settings.python)
-        });
         let install_row = col()
             .w_full()
             .min_w_0()
@@ -810,7 +849,10 @@ impl Forge {
         let description = match form.mode {
             Mode::Instant => "Uses the hardware probe and fit check. No benchmarks run.",
             Mode::Plan => "Runs the system probe and builds the plan. No benchmarks run.",
-            Mode::Run => "Runs benchmarks on the GPU. This can take a long time.",
+            Mode::Run if form.full => "Full benchmarks a wider range of settings on your GPU.",
+            Mode::Run => {
+                "Quick normally compares two profiles. Auto can finish after one strong community match."
+            }
         };
         let summary_note = col()
             .w_full()
@@ -818,7 +860,19 @@ impl Forge {
             .gap(px(6.))
             .child(label(description, 12.5, MUTED).w_full().min_w_0())
             .when_some(blocker, |d, blocker| {
-                d.child(label(blocker, 12.5, RED).w_full().min_w_0())
+                d.child(
+                    label(
+                        blocker,
+                        12.5,
+                        if selected.is_none() && install_ready {
+                            SOFT
+                        } else {
+                            RED
+                        },
+                    )
+                    .w_full()
+                    .min_w_0(),
+                )
             });
         let summary = panel()
             .gap(px(14.))
@@ -828,8 +882,7 @@ impl Forge {
                     .min_w_0()
                     .justify_between()
                     .gap(px(8.))
-                    .child(label("Run summary", 14., FG).font_family("BasaltSemibold"))
-                    .child(mono("TELEMETRY", 9., MUTED)),
+                    .child(label("Run summary", 14., FG).font_family("BasaltSemibold")),
             )
             .child(
                 col()
@@ -868,8 +921,7 @@ impl Forge {
                             .border_b_1()
                             .border_color(rgba(BORDER_STRONG)),
                         |ui, window, cx| ui.navigate(Page::Settings, window, cx),
-                    ))
-                    .child(mono("built-in optimizer · PR #2756", 10.5, MUTED)),
+                    )),
             );
 
         let main_col = col()
@@ -900,10 +952,46 @@ impl Forge {
                 .child(main_col)
                 .child(side_col)
         };
-        self.page_scroll(
-            "optimize-scroll",
-            width,
-            col().w_full().child(header).child(content),
-        )
+        // Keep the selected pack and start action in view while editing options.
+        col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .items_center()
+            .child(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .max_w(px(1440.))
+                    .px(content_padding(width))
+                    .pt(px(20.))
+                    .child(header.mb(px(10.))),
+            )
+            .child(self.page_scroll("optimize-scroll", width, content).w_full())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MODEL_LIST_H, MODEL_ROW_GAP, MODEL_ROW_H, model_content_height, model_window};
+
+    #[test]
+    fn model_rows_cover_the_viewport_without_building_the_entire_list() {
+        for count in [1, 5, 6, 20, 10_000] {
+            let height = model_content_height(count);
+            let max = (height - MODEL_LIST_H).max(0.);
+            for offset in [0., max / 2., max] {
+                let visible = model_window(count, offset);
+                assert!(visible.len() <= 10);
+                let stride = MODEL_ROW_H + MODEL_ROW_GAP;
+                assert!(visible.start as f32 * stride <= offset);
+                assert!(
+                    visible.end == count || visible.end as f32 * stride >= offset + MODEL_LIST_H
+                );
+                if offset == max {
+                    assert_eq!(visible.end, count);
+                }
+            }
+        }
     }
 }

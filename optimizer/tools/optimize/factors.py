@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .baselines import BaselineSummary
-from .probe import ProbeResult, get_largest_context
+from .probe import ProbeResult, get_largest_context, mode_plan
 
 
 @dataclass(frozen=True)
@@ -244,8 +244,13 @@ def build_factor_space(
         factors.append(Factor("kv", kv_levels, footprint_relevant=True, description="KV cache precision"))
 
     # 3. Context capacity
-    largest_ctx = get_largest_context(probe.gpu_plan)
-    kv_starts = [int((largest_ctx.get(k) or {}).get("starts", 0) or 0) for k in kv_levels]
+    modes = [pins["gpu_topology"]] if pins and "gpu_topology" in pins else topo_levels
+    kv_starts = [
+        int((limits.get(k) or {}).get("starts", 0) or 0)
+        for mode in modes
+        for limits in [get_largest_context(mode_plan(probe, mode))]
+        for k in kv_levels
+    ]
     max_starts = max(kv_starts, default=0)
     ceiling = min(model_max, max_starts) if max_starts > 0 else model_max
     ceiling = (ceiling // 1024) * 1024 if ceiling >= 1024 else ceiling
@@ -259,7 +264,9 @@ def build_factor_space(
         grid = [min(use_case.ctx_floor, ceiling)] if ceiling > 0 else [8192]
     elif ceiling > grid[-1]:
         grid.append(ceiling)
-    if len(grid) > 1:
+    # A single capped level must still reach the engine. Omitting it lets
+    # basalt-bench silently choose a larger context for its fixtures.
+    if len(grid) > 1 or (max_ctx_cap > 0 and "max_context" not in (pins or {})):
         factors.append(Factor("max_context", grid, footprint_relevant=True, description="KV context capacity"))
 
     # 4. KV streaming (--kv-resident)
@@ -412,6 +419,8 @@ def build_factor_space(
         else:
             factor.levels = [val]
 
+    if max_ctx_cap > 0 and any(int(v) > max_ctx_cap for v in by_name["max_context"].levels):
+        raise ValueError("max_context exceeds --max-ctx")
     return factors
 
 
@@ -711,7 +720,6 @@ def recommend_instant_config(
     prof = probe.profile
     mem = probe.gpu_plan.get("memory") or {}
     verdict = str(mem.get("verdict", "fits"))
-    largest = get_largest_context(probe.gpu_plan)
     model_max = resolve_model_max_context(probe, max_ctx_cap)
 
     # Topology: keep single when the model already fits on the main GPU; use peer/split only when needed
@@ -728,6 +736,7 @@ def recommend_instant_config(
             topo = "peer"
 
     # KV: pick near-lossless by default, or compact on tight VRAM / high-ctx concurrent server
+    largest = get_largest_context(mode_plan(probe, topo))
     kv_levels = _filter_kv_levels(probe, min_kv, False, use_case_name=use_case.name, model_max=model_max)
     kv = baseline.recommended_kv if baseline.recommended_kv in kv_levels else (kv_levels[0] if kv_levels else "fp16")
     if prof.vram_tier in ("tight", "mid") and "int8" in kv_levels:
