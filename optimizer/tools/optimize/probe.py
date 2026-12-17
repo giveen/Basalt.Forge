@@ -74,6 +74,7 @@ class PackInfo:
     has_mtp: bool = False
     has_dflash2: bool = False
     has_dmtp: bool = False
+    has_dspark: bool = False
     expert_types: list[int] = field(default_factory=list)
 
 
@@ -643,10 +644,11 @@ def _probe_pack(model_path: Path) -> PackInfo:
     names = set(mf.names())
     info.has_ple = arch in ("qwen4exp", "deepseek41", "hy4flash") or any(k in n for n in names for k in ("ple", "ngram", "engram"))
     info.has_vision = any(k in n for n in names for k in ("vision", "mmproj"))
-    info.has_mtp = "mtp/dense" in names
+    info.has_mtp = bool({"mtp/dense", "mtp/experts"} & names)
     info.has_dflash2 = "dflash2" in names
     info.has_dmtp = "dmtp" in names
-    info.has_drafter = info.has_mtp or info.has_dflash2 or info.has_dmtp or any("draft" in n or "dfly" in n for n in names)
+    info.has_dspark = bool({"dspark", "dspark/gguf"} & names)
+    info.has_drafter = info.has_dspark or info.has_mtp or info.has_dflash2 or info.has_dmtp or any("draft" in n or "dfly" in n for n in names)
     layout_entries = list(_iter_expert_layout(mf))
     info.quant = _detect_quant(mf, meta, model_path, layout_entries=layout_entries)
     info.expert_types = sorted({tid for gu, down, up, _ in layout_entries for tid in (gu, down, up)})
@@ -761,6 +763,25 @@ def probe_system(
             valid_modes.remove(mode)
         if mode in mode_plans:
             mode_plans[mode]["error"] = why
+
+    # The default host total can exclude the entire n-gram table. Ask Basalt
+    # for the alternate layout too, since peer and primary expert counts change.
+    if pack.has_ple and (not supported_flags or "--ple-io" in supported_flags):
+        for mode, plan in mode_plans.items():
+            host = (plan.get("memory") or {}).get("host") or {}
+            current = host.get("ple_mode")
+            if plan.get("error") or current not in ("direct", "ram"):
+                continue
+            alternate = "ram" if current == "direct" else "direct"
+            args = ["--gpu", str(profile.main_gpu)]
+            if mode != "single":
+                cards = profile.peer_gpus if mode == "peer" else profile.split_gpus
+                args = ["--gpu", cards, "--gpu-mode", mode]
+            other = _run_gpu_plan(engine_bin, model_p, [*args, "--ple-io", alternate])
+            other_host = (other.get("memory") or {}).get("host") or {}
+            plan["ple_hosts"] = {current: host}
+            if not other.get("error") and other_host.get("ple_mode") == alternate:
+                plan["ple_hosts"][alternate] = other_host
 
     return ProbeResult(
         hardware=hw,

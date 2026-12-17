@@ -54,6 +54,9 @@ def describe_selection(best, probe, baseline, reason):
         confidence = "High"
     if best.get("cached"):
         reason += " Reused a recent matching measurement."
+    if best.get("repeat_tg_tps"):
+        reason += (f" First pass {best['first_tg_tps']:.2f} t/s, "
+                   f"repeat median {best['repeat_tg_tps']:.2f} t/s.")
     if best.get("spill_bytes"):
         reason += f" Basalt placed {best['spill_bytes'] / 1024**3:.1f} GiB of experts on disk. Disk reads may limit speed."
     topology = cfg.get("gpu_topology", "single")
@@ -197,6 +200,11 @@ def write_html_report(
         ttft = t.get("ttft_ms")
         spill = f"{t['spill_bytes'] / 1024**3:.1f}" if "spill_bytes" in t else "—"
         notes = [*t.get("anomalies", [])]
+        if t.get("pp_by_depth"):
+            notes.append("Prefill " + ", ".join(f"pp{depth} {speed:.2f} t/s"
+                                               for depth, speed in t["pp_by_depth"].items()))
+        if t.get("repeat_tg_tps"):
+            notes.append(f"First pass {t['first_tg_tps']:.2f} t/s, repeat median {t['repeat_tg_tps']:.2f} t/s.")
         if t.get("error"):
             notes.append(str(t["error"]))
         source = "Cached" if t.get("cached") else "Skipped" if t.get("status") == "SKIP_PRED" else "Local"

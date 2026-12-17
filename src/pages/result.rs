@@ -1109,6 +1109,27 @@ impl Forge {
                                     },
                                 ))
                             })
+                            .when_some(trial["pp_by_depth"].as_object(), |d, depths| {
+                                let mut rows: Vec<_> = depths
+                                    .iter()
+                                    .filter_map(|(k, v)| {
+                                        Some((k.parse::<u64>().ok()?, v.as_f64()?))
+                                    })
+                                    .collect();
+                                rows.sort_by_key(|row| row.0);
+                                d.children(rows.into_iter().map(|(depth, rate)| {
+                                    summary_line("Prefill", format!("pp{depth} · {rate:.2} t/s"))
+                                }))
+                            })
+                            .when_some(trial["repeat_tg_tps"].as_f64(), |d, repeat| {
+                                d.child(summary_line(
+                                    "First pass / repeat median",
+                                    format!(
+                                        "{} / {repeat:.2} t/s",
+                                        compact_value(&trial["first_tg_tps"])
+                                    ),
+                                ))
+                            })
                             .child(config_json_block(&config, 220., "selected-trial-json")),
                     );
                 }
@@ -1152,6 +1173,9 @@ impl Forge {
                             compact_value(&doc["planned_configs"]),
                         ))
                         .child(summary_line("Workloads", compact_value(&doc["fixtures"])))
+                        .when_some(doc["repetitions"].as_u64(), |d, reps| {
+                            d.child(summary_line("Passes per profile", reps.to_string()))
+                        })
                         .child(summary_line(
                             "Baseline matches",
                             compact_value(&doc["baseline_matches"]),

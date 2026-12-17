@@ -45,7 +45,7 @@ USE_CASES: dict[str, UseCaseSpec] = {
         name="max-context",
         driver="bench",
         fixtures="conv,struct",
-        prefill_depths=(16384, 65536),
+        prefill_depths=(16384, 32768, 65536),
         parallel=1,
         ctx_floor=65536,
         prompt_tokens=1024,
@@ -193,6 +193,30 @@ def _vram_share_ratio(probe: ProbeResult, gpu_list: str) -> str:
     return ",".join(str(v // g) for v in vrams)
 
 
+def _pack_reserve(probe: ProbeResult) -> int:
+    hw = probe.hardware
+    if (hw.ram_total_mib and probe.pack.total_bytes > hw.ram_total_mib * 1024**2
+            and _flag_supported_for_arch("ram-reserve-mib", probe)):
+        return min(12288, max(1024, (hw.ram_available_mib or hw.ram_total_mib) // 10))
+    return 0
+
+
+def prefer_direct(probe: ProbeResult, cfg: dict[str, Any]) -> bool:
+    """Keep room for expert weights and the host reserve before locking the table."""
+    plan = mode_plan(probe, cfg.get("gpu_topology", "single"))
+    hosts = plan.get("ple_hosts", {})
+    ram = hosts.get("ram", {})
+    total = int(ram.get("total") or 0)
+    available = [int(v) for v in (ram.get("available"), probe.hardware.ram_available_mib * 1024**2) if v]
+    if not total or not available:
+        return True
+    reserve = int(cfg.get("ram_reserve_mib", _pack_reserve(probe) or 2048)) * 1024**2
+    if total + reserve > min(available):
+        direct = int(hosts.get("direct", {}).get("total") or 0)
+        return not direct or direct < total
+    return probe.profile.ram_tier in ("tight", "mid")
+
+
 def build_factor_space(
     probe: ProbeResult,
     baseline: BaselineSummary,
@@ -285,7 +309,13 @@ def build_factor_space(
             spec_levels = [4, 6, 8]
         else:
             spec_levels = [4, 6]
-        factors.append(Factor("spec", spec_levels, footprint_relevant=False, description="Speculative verify window"))
+        if default_spec > 0 and default_spec not in spec_levels:
+            spec_levels.insert(0, default_spec)
+        if probe.pack.has_drafter and default_spec > 1:
+            spec_levels.append(0)
+        if probe.gpu_plan.get("spec") == 0:
+            spec_levels.insert(0, 0)
+        factors.append(Factor("spec", spec_levels, footprint_relevant=True, description="Speculative verify window"))
 
     # 6. Drafter selection (only include when >1 drafter section is present in the pack)
     if _flag_supported_for_arch("drafter", probe) and probe.pack.has_drafter:
@@ -301,7 +331,9 @@ def build_factor_space(
 
     # 7. Draft experts
     if _flag_supported_for_arch("draft-experts", probe):
-        factors.append(Factor("draft_experts", [32, 64, 96, 128], footprint_relevant=True, description="Drafter experts in VRAM"))
+        # ERNIE sizes its hot-expert cache from free VRAM when this flag is omitted.
+        slots = ["auto", 32, 64, 96, 128] if probe.pack.arch == "ernie55" else [32, 64, 96, 128]
+        factors.append(Factor("draft_experts", slots, footprint_relevant=True, description="Drafter experts in VRAM"))
 
     # 8. Suffix draft
     if _flag_supported_for_arch("suffix-draft", probe):
@@ -314,12 +346,8 @@ def build_factor_space(
     ram_avail_mib = probe.hardware.ram_available_mib or probe.hardware.ram_total_mib
     # Keep headroom when the pack exceeds physical RAM and experts must stream.
     # The user can pin a different reserve for their workload.
-    if (probe.pack.total_bytes > 0 and probe.hardware.ram_total_mib > 0
-            and probe.pack.total_bytes > probe.hardware.ram_total_mib * 1024 * 1024
-            and _flag_supported_for_arch("ram-reserve-mib", probe)
-            and "ram_reserve_mib" not in (pins or {})
-            and "ram_reserve_mib" not in (factor_overrides or {})):
-        reserve = min(12288, max(1024, ram_avail_mib // 10))
+    reserve = _pack_reserve(probe)
+    if reserve and "ram_reserve_mib" not in (pins or {}) and "ram_reserve_mib" not in (factor_overrides or {}):
         factors.append(Factor("ram_reserve_mib", [reserve], footprint_relevant=True,
                               description="RAM reserved for the system (MiB)"))
 
@@ -338,12 +366,14 @@ def build_factor_space(
         factors.append(Factor("no_prompt_split", [False, True], footprint_relevant=False, description="Keep prompt layers on main GPU in peer mode"))
 
     if _flag_supported_for_arch("ple-io", probe) and probe.pack.has_ple:
-        if prof.ram_tier == "massive" and ram_avail_mib > host_total_mib + 32768:
-            factors.append(Factor("ple_io", ["ram"], footprint_relevant=True, description="PLE n-gram table I/O"))
-        elif prof.ram_tier != "tight" and ram_avail_mib > host_total_mib + 16384:
-            factors.append(Factor("ple_io", ["direct", "ram"], footprint_relevant=True, description="PLE n-gram table I/O"))
-        else:
-            factors.append(Factor("ple_io", ["direct"], footprint_relevant=True, description="PLE n-gram table I/O"))
+        levels = ["direct"]
+        pinned = pins or {}
+        modes = [pinned["gpu_topology"]] if "gpu_topology" in pinned else topo_levels
+        if pinned.get("ple_io") == "ram" or any(
+            not prefer_direct(probe, dict(pinned, gpu_topology=mode)) for mode in modes
+        ):
+            levels.append("ram")
+        factors.append(Factor("ple_io", levels, footprint_relevant=True, description="PLE n-gram table I/O"))
     if _flag_supported_for_arch("ple-row-cache", probe) and probe.pack.has_ple:
         if prof.ram_tier != "massive" or ram_avail_mib <= host_total_mib + 32768:
             prc_levels = [1048576, 8000000, 24000000] if ram_avail_mib > 16384 else [1048576, 8000000]
@@ -366,7 +396,7 @@ def build_factor_space(
         if _flag_supported_for_arch("prefill", probe):
             factors.append(Factor("prefill", ["auto", "auto:16384", "auto:32768"], footprint_relevant=False, description="Prompt chunk size"))
         if _flag_supported_for_arch("pool-affinity", probe):
-            factors.append(Factor("pool_affinity", ["auto", "p-cores", "all"], footprint_relevant=False, description="CPU expert pool affinity"))
+            factors.append(Factor("pool_affinity", ["default", "auto", "p-cores", "all"], footprint_relevant=False, description="CPU expert pool affinity"))
         if _flag_supported_for_arch("pool-workers", probe) and probe.hardware.cpu_cores >= 8:
             c = probe.hardware.cpu_cores
             pw = sorted({0, max(2, c // 2), max(2, c - 2)})
@@ -477,7 +507,7 @@ def config_to_engine_flags(cfg: dict[str, Any], probe: ProbeResult) -> list[str]
         drafter = "mtp" if (topo == "split" and str(cfg["drafter"]) == "dmtp") else str(cfg["drafter"])
         flags.extend(["--drafter", drafter])
 
-    if "draft_experts" in cfg and _flag_supported_for_arch("draft-experts", probe):
+    if cfg.get("draft_experts") not in (None, "auto") and _flag_supported_for_arch("draft-experts", probe):
         flags.extend(["--draft-experts", str(int(cfg["draft_experts"]))])
 
     if "suffix_draft" in cfg and _flag_supported_for_arch("suffix-draft", probe):
@@ -515,7 +545,7 @@ def config_to_engine_flags(cfg: dict[str, Any], probe: ProbeResult) -> list[str]
     if "prefill" in cfg and cfg["prefill"] and _flag_supported_for_arch("prefill", probe):
         flags.extend(["--prefill", str(cfg["prefill"])])
 
-    if "pool_affinity" in cfg and cfg["pool_affinity"] and _flag_supported_for_arch("pool-affinity", probe):
+    if cfg.get("pool_affinity") not in (None, "", "default") and _flag_supported_for_arch("pool-affinity", probe):
         flags.extend(["--pool-affinity", str(cfg["pool_affinity"])])
 
     if "pool_workers" in cfg and int(cfg["pool_workers"] or 0) > 0 and _flag_supported_for_arch("pool-workers", probe):
@@ -630,7 +660,7 @@ def config_to_basalt_config(cfg: dict[str, Any], model_path: str, probe: ProbeRe
         entry["pool-workers"] = int(cfg["pool_workers"])
     if cfg.get("relaxed_drafting") and float(cfg["relaxed_drafting"]) > 0:
         entry["relaxed-drafting"] = float(cfg["relaxed_drafting"])
-    if cfg.get("draft_experts") is not None and _flag_supported_for_arch("draft-experts", probe):
+    if cfg.get("draft_experts") not in (None, "auto") and _flag_supported_for_arch("draft-experts", probe):
         entry["draft-experts"] = int(cfg["draft_experts"])
     if cfg.get("route_tail_skip") is not None and _flag_supported_for_arch("route-tail-skip", probe):
         route_tail_skip = cfg["route_tail_skip"]
@@ -704,7 +734,7 @@ def config_to_basalt_config(cfg: dict[str, Any], model_path: str, probe: ProbeRe
         engine_sec["prefill"] = str(cfg["prefill"])
     if cfg.get("prefill_cpu_share") is not None and _flag_supported_for_arch("prefill-cpu-share", probe) and _differs_from_default("prefill-cpu-share", float(cfg["prefill_cpu_share"])):
         engine_sec["prefill-cpu-share"] = float(cfg["prefill_cpu_share"])
-    if cfg.get("pool_affinity") and _flag_supported_for_arch("pool-affinity", probe) and _differs_from_default("pool-affinity", cfg["pool_affinity"]):
+    if cfg.get("pool_affinity") not in (None, "", "default") and _flag_supported_for_arch("pool-affinity", probe):
         engine_sec["pool-affinity"] = str(cfg["pool_affinity"])
     if cfg.get("adapt_every") is not None and _flag_supported_for_arch("adapt-every", probe) and _differs_from_default("adapt-every", int(cfg["adapt_every"]), default_override=1):
         engine_sec["adapt-every"] = int(cfg["adapt_every"])
@@ -803,10 +833,12 @@ def recommend_instant_config(
     if topo == "peer" and (prof.heterogeneous_gpus or slow_pcie_peer) and _flag_supported_for_arch("no-prompt-split", probe):
         cfg["no_prompt_split"] = True
     if _flag_supported_for_arch("ple-io", probe) and probe.pack.has_ple:
-        cfg["ple_io"] = "direct" if prof.ram_tier in ("tight", "mid") else "ram"
+        cfg["ple_io"] = "direct" if prefer_direct(probe, cfg) else "ram"
         if cfg["ple_io"] == "direct" and _flag_supported_for_arch("ple-row-cache", probe) and probe.hardware.ram_available_mib > 16384:
             cfg["ple_row_cache"] = 24000000 if probe.hardware.ram_available_mib >= 24576 else 8000000
-    if prof.ram_tier == "tight" and probe.hardware.os_name in ("Windows", "WSL2") and _flag_supported_for_arch("ram-reserve-mib", probe):
+    if reserve := _pack_reserve(probe):
+        cfg["ram_reserve_mib"] = reserve
+    elif prof.ram_tier == "tight" and probe.hardware.os_name in ("Windows", "WSL2") and _flag_supported_for_arch("ram-reserve-mib", probe):
         cfg["ram_reserve_mib"] = 4096
     if _flag_supported_for_arch("vram-reserve-mib", probe):
         if prof.vram_tier in ("tight", "mid"):
@@ -857,7 +889,7 @@ class FitCache:
         all_flags = config_to_engine_flags(cfg, probe)
         footprint_value_flags = {
             "--gpu", "--gpu-mode", "--gpu-share", "--kv", "--max-context", "--kv-resident",
-            "--draft-experts", "--ple-io", "--max-running", "--kv-pool",
+            "--spec", "--draft-experts", "--ple-io", "--ple-row-cache", "--max-running", "--kv-pool",
             "--vram-reserve-mib", "--peer-reserve-mib", "--resident-budget-gib", "--ram-reserve-mib",
         }
         footprint_switches = {"--peer-exclusive"}

@@ -35,6 +35,7 @@ from .factors import (
     config_to_basalt_config,
     config_to_engine_flags,
     config_to_server_flags,
+    prefer_direct,
     recommend_instant_config,
     resolve_model_max_context,
 )
@@ -80,12 +81,14 @@ def _parse_pins(items: list[str]) -> dict[str, Any]:
     return pins
 
 
-def _apply_pins(cfg: dict[str, Any], pins: dict[str, Any]) -> dict[str, Any]:
+def _apply_pins(cfg: dict[str, Any], pins: dict[str, Any], probe=None) -> dict[str, Any]:
     out = dict(cfg)
     for k, v in pins.items():
         if k == "kv_pool" and v is True:
             v = "on"
         out[k] = v
+    if probe and "ple_io" in out and "ple_io" not in pins and prefer_direct(probe, out):
+        out["ple_io"] = "direct"
     return out
 
 
@@ -227,6 +230,9 @@ def _build_anchor(
     for f in factors:
         if f.name in pins:
             anchor[f.name] = pins[f.name]
+        elif (f.name, f.levels[0]) in (("pool_affinity", "default"), ("draft_experts", "auto")):
+            # Omission lets Basalt adapt worker counts and draft slots to the machine.
+            anchor[f.name] = f.levels[0]
         elif f.name in baseline.anchor_config and baseline.anchor_config[f.name] in f.levels:
             anchor[f.name] = baseline.anchor_config[f.name]
         elif f.name in inst_seed and inst_seed[f.name] in f.levels:
@@ -254,6 +260,9 @@ def _build_anchor(
         anchor["max_context"] = max(int(anchor["max_context"]), floor)
     for k, v in pins.items():
         anchor[k] = v
+    ple = next((f for f in factors if f.name == "ple_io"), None)
+    if ple and "direct" in ple.levels and "ple_io" not in pins and prefer_direct(probe, anchor):
+        anchor["ple_io"] = "direct"
     return anchor
 
 
@@ -273,6 +282,7 @@ def _quick_candidates(anchor, configs, probe, uc):
         resident = ctx > 0 and ctx <= limits.get("fits", 0)
         return (
             feasible,
+            cfg.get("ple_io") != "ram" or not prefer_direct(probe, cfg),
             (ctx, resident) if uc.name == "max-context" else (),
             cfg.get("gpu_topology") == anchor.get("gpu_topology"),
             ctx,
@@ -424,8 +434,16 @@ def _quick_plan(anchor, design, probe, uc, baseline, args):
             raise ValueError("The saved profile uses lossy settings. Enable Allow lossy to compare it.")
         return first, [saved], None
     choices = _quick_candidates(anchor, design, probe, uc)
+    # At a fixed context compare only the cost of drafting. Preserve larger
+    # context candidates and explicitly pinned windows.
+    if (uc.name == "single" and probe.pack.has_drafter and anchor.get("spec", 0) > 1
+            and "spec" not in _parse_pins(args.pin)
+            and (not choices or choices[0].get("max_context", 0) <= anchor.get("max_context", 0))):
+        control = dict(anchor, spec=0)
+        choices = [control, *(c for c in choices if c != control)]
     reference = None
-    if args.use_case == "auto" and not args.max_runs and choices:
+    if (args.use_case == "auto" and not args.max_runs and choices
+            and choices[0].get("spec") == anchor.get("spec")):
         reference = _auto_reference(choices[0], baseline, probe)
         if reference:
             anchor, choices[0] = choices[0], anchor
@@ -505,7 +523,7 @@ def main(argv: list[str] | None = None) -> int:
                 min_kv=a.min_kv,
                 fit_cache=inst_fit,
             )
-            inst_cfg = _apply_pins(inst_cfg, pins)
+            inst_cfg = _apply_pins(inst_cfg, pins, probe)
             if inst_fit is not None:
                 fv = inst_fit.check(inst_cfg)
                 if not fv.ok:
@@ -544,7 +562,7 @@ def main(argv: list[str] | None = None) -> int:
                 pins=pins,
             )
             inst_cfg = recommend_instant_config(probe, baseline, USE_CASES["single"], fit_cache=inst_fit)
-            inst_cfg = _apply_pins(inst_cfg, pins)
+            inst_cfg = _apply_pins(inst_cfg, pins, probe)
             if inst_fit is not None:
                 fv = inst_fit.check(inst_cfg)
                 if not fv.ok:
@@ -591,6 +609,10 @@ def main(argv: list[str] | None = None) -> int:
         a.full, a.exhaustive, a.screen, a.confirm, a.iterate > 1,
         a.levels, a.reps and not a.compare_config, factor_overrides, has_targets,
     ))
+
+    if (quick_pair and not a.reps and uc_names == ["single"] and probe.pack.has_ple
+            and 0 < probe.hardware.ram_available_mib * 1024**2 < probe.pack.total_bytes):
+        reps = 2
 
     if a.compare_config and not quick_pair:
         ap.error("Compare requires Quick without advanced sweep options or targets.")
@@ -650,6 +672,7 @@ def main(argv: list[str] | None = None) -> int:
             "use_case": uc.name,
             "orthogonal_array": oa_name,
             "planned_configs": planned,
+            "repetitions": reps,
             "fixtures": uc.fixtures,
             "anchor": anchor,
             "candidates": preview_candidates,

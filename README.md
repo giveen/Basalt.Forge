@@ -169,7 +169,13 @@ Forge runs the built-in optimizer with the selected Python interpreter and passe
 
 Choose **Quick** (`--quick`) or **Full** (`--full`) for previews and live runs. **Instant profile** skips benchmarking.
 
-Quick normally compares two distinct configurations per goal with one repetition each. It can try replacement candidates after failures. It can miss a faster configuration. Select **Exhaustive sweep** with Quick to run the wider one-repetition search. Explicit targets, screening, confirmation, custom levels, factor overrides or multiple iterations also enable the wider search. Full uses three repetitions and confirmation.
+Quick normally compares two distinct configurations per goal with one repetition each. Auto and Single stream use two passes per profile when the pack contains an n-gram table and the pack size exceeds available RAM. Results show first-pass speed and the median of later passes separately. The overall median still determines the score. When the second candidate offers no extra context, Quick can compare a detected drafter against speculation off at the same settings. Pin `spec` to keep a specific window.
+
+Forge checks the estimated host footprint for direct n-gram reads and a RAM-backed table on each supported GPU layout. When the RAM table would crowd out experts or the system reserve, Forge prefers direct reads. A missing estimate also defaults to direct reads. You can override this choice with a `ple_io` pin.
+
+Max context measures prefill at 16K, 32K and 64K. Forge shortens prompts when needed to leave 2,048 tokens free, so choose at least 67,584 tokens for the full 64K test. The selected trial shows each measured depth. The conversation decode fixture is separate from these prefill tests.
+
+Quick can try replacement candidates after failures. It can miss a faster configuration. Select **Exhaustive sweep** with Quick to run the wider one-repetition search. Explicit targets, screening, confirmation, custom levels, factor overrides or multiple iterations also enable the wider search. Full uses three repetitions and confirmation.
 
 Auto can test native context first when a community run scores at least 90% similarity. The reference must match the model, quantization, GPU layout, operating system, GPU mode and KV format. Forge checks reported power limits, requires a compatible engine release and a run from the past 90 days, and checks agreement between independent contributors. Older or incomplete rows can still guide the search. Quick stops early only if both conversation and 16K prefill reach 85% of the reference without measurement warnings.
 

@@ -153,8 +153,11 @@ def run_bench_trial(
     info = doc.get("engine_info")
     if not isinstance(info, dict):
         info = {}
-    placement = {key: int(str(info[key])) for key in ("spill_bytes", "spill_experts", "ram_experts_mib")
-                 if str(info.get(key, "")).isascii() and str(info.get(key, "")).isdigit()}
+    metrics: dict[str, float | int] = {}
+    for key in ("spill_bytes", "spill_experts", "ram_experts_mib"):
+        value = str(info.get(key, ""))
+        if value.isascii() and value.isdigit():
+            metrics[key] = int(value)
     results = doc.get("results") or []
     by_rep_tg: dict[int, tuple[float, float]] = {}
     measured_fixtures: dict[int, set[str]] = {}
@@ -196,6 +199,13 @@ def run_bench_trial(
     if tg_med <= 0.0:
         return {"status": "IMPLAUSIBLE", "tg_tps": 0.0, "pp_tps": 0.0, "elapsed_s": elapsed, "error": tg_reason}
 
+    # Separate the first pass from subsequent passes without assuming that
+    # the OS file cache was empty. Keep the all-pass median for selection.
+    if 1 in by_rep_tg and len(by_rep_tg) > 1 and not tg_rej:
+        rates = {rep: sample["tps"] for rep, sample in zip(by_rep_tg, tg_samples)}
+        metrics["first_tg_tps"] = round(rates.pop(1), 2)
+        metrics["repeat_tg_tps"] = round(statistics.median(rates.values()), 2)
+
     pp_by_depth_med: dict[str, float] = {}
     anomalies = []
     if tg_rej or len(by_rep_tg) < reps:
@@ -219,7 +229,7 @@ def run_bench_trial(
 
     return {
         "status": "OK",
-        **placement,
+        **metrics,
         "tg_tps": tg_med,
         "pp_tps": pp_med,
         "pp_by_depth": pp_by_depth_med,
