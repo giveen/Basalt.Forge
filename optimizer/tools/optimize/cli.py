@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -430,11 +431,19 @@ def main(argv: list[str] | None = None) -> int:
     has_targets = any([a.target_tps > 0, a.target_pp_tps > 0, a.target_ctx > 0, a.min_stream_tps > 0])
     quick_pair = a.quick and not any((
         a.full, a.exhaustive, a.screen, a.confirm, a.iterate > 1,
-        a.levels, factor_overrides, has_targets,
+        a.levels, a.reps, factor_overrides, has_targets,
     ))
 
+    def workload(name):
+        spec = USE_CASES[name]
+        # Compare like-for-like short generations. The long structured fixture
+        # remains part of the wider search, including explicit repetition runs.
+        if quick_pair and name == "single":
+            return replace(spec, fixtures="conv,prose")
+        return spec
+
     if not do_run:
-        uc = USE_CASES[uc_names[0]]
+        uc = workload(uc_names[0])
         try:
             factors = build_factor_space(
                 probe, baseline, uc,
@@ -468,6 +477,7 @@ def main(argv: list[str] | None = None) -> int:
             "use_case": uc.name,
             "orthogonal_array": oa_name,
             "planned_configs": planned,
+            "fixtures": uc.fixtures,
             "anchor": anchor,
             "factors": [{"name": f.name, "levels": f.levels} for f in factors],
         }
@@ -551,7 +561,7 @@ def main(argv: list[str] | None = None) -> int:
         return rec
 
     for uc_name in uc_names:
-        uc = USE_CASES[uc_name]
+        uc = workload(uc_name)
         metric_key = uc.objective
         try:
             factors = build_factor_space(
@@ -577,6 +587,7 @@ def main(argv: list[str] | None = None) -> int:
             "model": resolved_model,
             "use_case": uc.name,
             "driver": uc.driver,
+            "fixtures": uc.fixtures,
             "reps": reps,
             "parallel": a.parallel or None,
             "min_tgs": a.min_tgs,

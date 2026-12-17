@@ -580,7 +580,7 @@ impl Forge {
                                     if form.full {
                                         "Broader search with three repetitions and a final check by default."
                                     } else {
-                                        "Compares two profiles per workload by default. Advanced options can expand the search."
+                                        "Two profiles by default. Auto and Single stream use conversation and prose."
                                     },
                                     12.5,
                                     MUTED,

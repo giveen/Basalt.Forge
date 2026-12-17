@@ -163,6 +163,7 @@ def write_html_report(
         rows_html.append(
             f"<tr><td>{html.escape(str(t.get('trial_id', '')))}</td>"
             f"<td>{html.escape(str(t.get('status', '')))}</td>"
+            f"<td>{html.escape(str(t.get('fixtures', '—')))}</td>"
             f"<td>{float(t.get('tg_tps', 0) or 0):.1f}</td>"
             f"<td>{float(t.get('agg_tps', 0) or 0):.1f}</td>"
             f"<td>{float(t.get('pp_tps', 0) or 0):.1f}</td>"
@@ -199,7 +200,7 @@ code {{ color: #a5f3fc; }}
 {effects_svg}
 <h2>All Trials ({len(trials)})</h2>
 <table>
-<thead><tr><th>Trial</th><th>Status</th><th>tg t/s</th><th>agg t/s</th><th>pp t/s</th><th>TTFT ms</th><th>Context</th><th>Config</th></tr></thead>
+<thead><tr><th>Trial</th><th>Status</th><th>Fixtures</th><th>tg t/s</th><th>agg t/s</th><th>pp t/s</th><th>TTFT ms</th><th>Context</th><th>Config</th></tr></thead>
 <tbody>{"".join(rows_html)}</tbody>
 </table>
 </body>
