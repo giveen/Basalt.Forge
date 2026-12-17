@@ -1,4 +1,4 @@
-use crate::app::{Forge, window_is_narrow};
+use crate::app::Forge;
 use crate::optimizer::Mode;
 use crate::theme::*;
 use gpui::prelude::*;
@@ -22,20 +22,26 @@ pub(super) fn fmt_ctx(tokens: u64) -> String {
     }
 }
 
+pub(super) fn fmt_ttft(ms: Option<f64>) -> String {
+    match ms {
+        Some(value) if value > 0.0 => format!("{value:.1} ms"),
+        _ => "—".into(),
+    }
+}
+
 fn stat_card(title: &'static str, value: String, hint: &'static str) -> Div {
     panel()
         .flex_1()
-        .min_w(px(150.))
+        .min_w(px(140.))
         .gap(px(2.))
         .p(px(14.))
-        .child(label(title, 12., MUTED))
-        .child(label(value, 22., FG).font_family("BasaltSemibold"))
-        .child(label(hint, 11.5, MUTED))
+        .child(label(title, 11.5, MUTED))
+        .child(mono(value, 20., FG))
+        .child(label(hint, 11., MUTED).w_full().min_w_0())
 }
 
 impl Forge {
-    pub fn run_page(&self, cx: &Context<Self>) -> Div {
-        let width = px(1280.);
+    pub fn run_page(&self, width: Pixels, cx: &Context<Self>) -> Div {
         let Some(run) = &self.s.active_run else {
             return self.page_scroll(
                 "run-scroll",
@@ -126,7 +132,7 @@ impl Forge {
                 row()
                     .gap(px(10.))
                     .py(px(6.))
-                    .child(icon("clock").size(px(17.)).text_color(rgb(ACCENT)))
+                    .child(icon("clock").size(px(16.)).text_color(rgb(SECOND)))
                     .child(label(
                         if run.request.mode == Mode::Instant {
                             "Probing the machine and writing the instant profile…"
@@ -140,12 +146,7 @@ impl Forge {
                     )),
             );
         } else {
-            let mut table = col()
-                .w_full()
-                .id("run-trials")
-                .max_h(px(230.))
-                .overflow_y_scroll()
-                .gap(px(0.));
+            let mut table = col().w_full().gap(px(0.));
             table = table.child(
                 row()
                     .flex_none()
@@ -153,11 +154,12 @@ impl Forge {
                     .h(px(28.))
                     .px(px(6.))
                     .border_b_1()
-                    .border_color(rgb(LINE))
+                    .border_color(rgba(BORDER))
                     .child(label("Trial", 11.5, MUTED).w(px(66.)))
                     .child(label("Status", 11.5, MUTED).w(px(96.)))
                     .child(label("Decode", 11.5, MUTED).w(px(110.)))
                     .child(label("Prefill", 11.5, MUTED).w(px(110.)))
+                    .child(label("TTFT", 11.5, MUTED).w(px(90.)))
                     .child(label("Context", 11.5, MUTED).w(px(96.)))
                     .child(label("Time", 11.5, MUTED).flex_1()),
             );
@@ -170,16 +172,34 @@ impl Forge {
                         .h(px(31.))
                         .px(px(6.))
                         .border_b_1()
-                        .border_color(rgba(0xffffff0a))
-                        .child(mono(trial.id.clone(), 12.5, FG).w(px(66.)))
-                        .child(label(trial.status.clone(), 12.5, color).w(px(96.)))
-                        .child(mono(format!("{:.1} t/s", trial.tg), 12.5, FG).w(px(110.)))
-                        .child(mono(format!("{:.1} t/s", trial.pp), 12.5, SOFT).w(px(110.)))
-                        .child(mono(fmt_ctx(trial.ctx), 12.5, SOFT).w(px(96.)))
-                        .child(mono(format!("{}s", trial.elapsed), 12.5, MUTED).flex_1()),
+                        .border_color(rgba(DIVIDER))
+                        .child(mono(trial.id.clone(), 12., FG).w(px(66.)))
+                        .child(
+                            div()
+                                .w(px(96.))
+                                .flex_none()
+                                .child(status_badge(trial.status.clone(), color)),
+                        )
+                        .child(mono(format!("{:.1} t/s", trial.tg), 12., FG).w(px(110.)))
+                        .child(mono(format!("{:.1} t/s", trial.pp), 12., SOFT).w(px(110.)))
+                        .child(mono(fmt_ttft(trial.ttft_ms), 12., SOFT).w(px(90.)))
+                        .child(mono(fmt_ctx(trial.ctx), 12., SOFT).w(px(96.)))
+                        .child(mono(format!("{}s", trial.elapsed), 12., MUTED).flex_1()),
                 );
             }
-            trials_panel = trials_panel.child(table);
+            trials_panel = trials_panel.child(
+                col()
+                    .id("run-trials")
+                    .w_full()
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .overflow_x_scroll()
+                    .rounded(px(8.))
+                    .bg(rgb(WELL))
+                    .border_1()
+                    .border_color(rgba(BORDER_SUBTLE))
+                    .child(div().w_full().min_w(px(710.)).child(table)),
+            );
         }
 
         let log_lines = run
@@ -192,7 +212,7 @@ impl Forge {
                 mono(
                     line.text.clone(),
                     11.5,
-                    if line.err { 0xb9a49c } else { 0xaab3ba },
+                    if line.err { 0xd9a49c } else { SECOND },
                 )
                 .w_full()
                 .min_w_0()
@@ -211,14 +231,16 @@ impl Forge {
                     .w_full()
                     .max_h(px(300.))
                     .overflow_y_scroll()
+                    .overflow_x_scroll()
                     .gap(px(1.))
                     .p(px(10.))
-                    .rounded(px(7.))
-                    .bg(rgb(0x111315))
+                    .rounded(px(8.))
+                    .bg(rgb(WELL))
+                    .border_1()
+                    .border_color(rgba(BORDER_SUBTLE))
                     .children(log_lines),
             );
         }
-        let _ = window_is_narrow;
         self.page_scroll(
             "run-scroll",
             width,

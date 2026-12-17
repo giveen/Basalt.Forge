@@ -178,7 +178,7 @@ The **Run summary** shows **Install**, **Model**, **Goal**, **Mode**, **Depth**,
 
 ### 6. Live runs
 
-For **Run optimizer**, Forge opens **Run the optimizer?** with **Cancel** and **Run optimizer** before it starts because the optimizer uses the GPU heavily. The **Running optimizer** page (sidebar **Current run**) shows **Elapsed**, **Trials**, **Best decode**, **Best prefill**, **Max context**, the **Trials** table, and **Output**.
+For **Run optimizer**, Forge opens **Run the optimizer?** with **Cancel** and **Run optimizer** before it starts because the optimizer uses the GPU heavily. The **Running optimizer** page (sidebar **Current run**) shows **Elapsed**, **Trials**, **Best decode**, **Best prefill**, **Max context**, the **Trials** table (with **TTFT** for server trials), and **Output**.
 
 Select **Stop run** to open **Stop the optimizer?**. Select **Stop run** again to stop the optimizer and its benchmark processes, or **Keep running** to continue. The trial ledger stays in the run folder, so you can resume the live run from the **Runs** page.
 
@@ -188,13 +188,17 @@ The **Result** page shows:
 
 - For **Preview plan** (**Plan preview**): the **Experiment plan** (**Model**, **Quant**, **Goal**, **Valid GPU modes**, **Orthogonal array**, **Planned configs**, **Baseline matches**, **Expected decode**), **Anchor config**, and **Factors**. Buttons: **Copy plan JSON** and **Open run folder**.
 - For **Instant profile**: **Engine config check** (**PASSED**, **FAILED**, or **NOT REPORTED**), the config path, the `basalt serve --config ...` command under **Start with:**, the config JSON, and **Copy config path**, **Copy config JSON**, and **Open run folder**.
-- For **Run optimizer** (**Optimized profile**): **Hardware and model**, **Community baseline**, **Context ceiling** when reported, **Saved profile** with **Copy config path**, **Copy config JSON**, **Open run folder**, and **Open report**, **Profile picks** (**Fastest**, **Balanced**, **Max context**), trial tables, and **Output** with **Show output** / **Hide output** and **Open full log**.
+- For **Run optimizer** (**Optimized profile**): **Hardware and model**, **Community baseline**, **Context ceiling** when reported, **Saved profile** with **Copy config path**, **Copy config JSON**, **Open run folder**, and **Open report**, **Profile picks** (**Fastest**, **Balanced**, **Max context**), trial tables (with **TTFT** for server trials), and **Output** with **Show output** / **Hide output** and **Open full log**.
+
+For results with a saved profile, select **Verify profile** to check the saved config with 3 short fixed prompts (code, prose, and chat). Forge starts `basalt serve --config <profile>`, sends the prompts with reasoning off, and shows decode t/s and TTFT for each prompt. Decode speed counts the tokens after the first token. The check does not change the run files.
+
+The built-in optimizer sets `reasoning_effort: "none"` for raw speed trials and counts decode tokens after the first token. Server trials report **ttft_ms** in the result files, the HTML report, and the trial tables.
 
 The **Runs** page lists saved runs. Select **Open** to review a run, **View run** for the active run, or **Resume** for a stopped, failed, or interrupted live run. **New run** goes to the Optimize page.
 
 ### 8. Settings
 
-The **Settings** page has **Basalt install** with **Browse**, **Check install**, and **Save settings**; **Python override**; **Models folder** with **Browse**; **Runs folder** with **Browse** and **Open folder**; and **About**.
+The **Settings** page has **Basalt install** with **Browse**, **Check install**, and **Save settings**; **Python override**; **Models folder** with **Browse**; **Output folder** with **Browse** and **Open folder**; and **About**.
 
 ### Window placement
 

@@ -1,5 +1,7 @@
 use crate::app::{Forge, json_pretty};
-use crate::optimizer::{Mode, context_of, metric_key, rate_of, saved_pick, select_picks};
+use crate::optimizer::{
+    Mode, context_of, metric_key, rate_of, saved_pick, select_picks, ttft_ms_of,
+};
 use crate::state::Page;
 use crate::theme::*;
 use gpui::prelude::*;
@@ -57,19 +59,18 @@ fn config_json_block(value: &Value, max_h: f32, id: impl Into<ElementId>) -> Div
         .w_full()
         .min_w_0()
         .rounded(px(8.))
-        .bg(rgb(0x111315))
+        .bg(rgb(WELL))
         .border_1()
-        .border_color(rgb(0x25282d))
+        .border_color(rgba(BORDER_SUBTLE))
         .child(
             col()
                 .id(id)
                 .w_full()
                 .max_h(px(max_h))
                 .overflow_y_scroll()
-                .p(px(12.))
+                .p(px(10.))
                 .child(
-                    label(json_pretty(value), 11.5, 0xc6ccd2)
-                        .font_family("Geist Mono")
+                    mono(json_pretty(value), 11., SECOND)
                         .line_height(px(17.))
                         .w_full()
                         .min_w_0(),
@@ -181,13 +182,14 @@ fn elapsed_text(res: &crate::artifacts::ResultData) -> Option<String> {
 fn summary_line(name: &'static str, value: String) -> Div {
     row()
         .w_full()
+        .items_start()
         .justify_between()
-        .gap(px(10.))
+        .gap(px(12.))
         .py(px(6.))
         .border_b_1()
-        .border_color(rgba(0xffffff0a))
-        .child(label(name, 12.5, MUTED))
-        .child(label(value, 13., FG).text_right())
+        .border_color(rgba(DIVIDER))
+        .child(label(name, 12., MUTED).flex_none())
+        .child(mono(value, 11.5, FG).flex_1().min_w_0().text_right())
 }
 
 fn row_cell(text: String, width: f32, color: u32, mono_font: bool) -> Div {
@@ -198,6 +200,143 @@ fn row_cell(text: String, width: f32, color: u32, mono_font: bool) -> Div {
     };
     cell = cell.w(px(width)).flex_none().truncate();
     cell
+}
+
+fn fact_card(title: &'static str, detail: &'static str, lines: Vec<String>) -> Div {
+    let mut card = panel()
+        .flex_1()
+        .min_w(px(300.))
+        .gap(px(8.))
+        .child(section_title(title, detail));
+    for line in lines {
+        card = card.child(mono(line, 11.5, SOFT).w_full().min_w_0());
+    }
+    card
+}
+
+fn verify_panel(verify: &crate::state::VerifyState) -> Div {
+    let mut card = panel().child(section_title(
+        "Profile check",
+        "3 short prompts sent to the saved config: code, prose and chat. Reasoning is off.",
+    ));
+    if verify.running {
+        return card.child(
+            row()
+                .gap(px(8.))
+                .child(icon("clock").size(px(14.)).text_color(rgb(ACCENT)))
+                .child(
+                    label(
+                        "Starting basalt serve and running the prompts. The first model load can take a while.",
+                        13.,
+                        SOFT,
+                    )
+                    .w_full()
+                    .min_w_0(),
+                ),
+        );
+    }
+    if let Some(error) = &verify.error {
+        return card.child(
+            row()
+                .items_start()
+                .gap(px(8.))
+                .child(icon("x").size(px(14.)).text_color(rgb(RED)).mt(px(2.)))
+                .child(label(error.clone(), 13., RED).w_full().min_w_0()),
+        );
+    }
+    let Some(report) = &verify.report else {
+        return card;
+    };
+    let mut table = col().w_full().gap(px(0.));
+    table = table.child(
+        row()
+            .flex_none()
+            .w_full()
+            .h(px(28.))
+            .px(px(6.))
+            .border_b_1()
+            .border_color(rgba(BORDER))
+            .child(label("Prompt", 11.5, MUTED).w(px(110.)))
+            .child(label("Tokens", 11.5, MUTED).w(px(80.)))
+            .child(label("Decode", 11.5, MUTED).w(px(130.)))
+            .child(label("TTFT", 11.5, MUTED).w(px(110.)))
+            .child(label("Time", 11.5, MUTED).flex_1()),
+    );
+    for prompt in &report.prompts {
+        table = table.child(
+            row()
+                .flex_none()
+                .w_full()
+                .h(px(32.))
+                .px(px(6.))
+                .border_b_1()
+                .border_color(rgba(DIVIDER))
+                .child(label(prompt.name.clone(), 12.5, FG).w(px(110.)))
+                .child(mono(prompt.tokens.to_string(), 12., SOFT).w(px(80.)))
+                .child(mono(format!("{:.1} t/s", prompt.decode_tps), 12., FG).w(px(130.)))
+                .child(mono(format!("{:.1} ms", prompt.ttft_ms), 12., SOFT).w(px(110.)))
+                .child(mono(format!("{:.1}s", prompt.wall_s), 12., MUTED).flex_1()),
+        );
+    }
+    card = card.child(
+        col()
+            .id("verify-table-scroll")
+            .w_full()
+            .overflow_x_scroll()
+            .rounded(px(8.))
+            .bg(rgb(WELL))
+            .border_1()
+            .border_color(rgba(BORDER_SUBTLE))
+            .child(div().w_full().min_w(px(520.)).child(table)),
+    );
+    if !report.model.is_empty() {
+        card = card.child(
+            mono(format!("Served model: {}", report.model), 11.5, MUTED)
+                .w_full()
+                .min_w_0(),
+        );
+    }
+    let reasoning: u64 = report.prompts.iter().map(|p| p.reasoning_tokens).sum();
+    if reasoning > 0 {
+        card = card.child(
+            label(
+                format!(
+                    "The server reported {reasoning} reasoning tokens, but reasoning was requested off."
+                ),
+                12.,
+                AMBER,
+            )
+            .w_full()
+            .min_w_0(),
+        );
+    } else {
+        card = card.child(label(
+            "Decode speed counts the tokens after the first token.",
+            11.5,
+            MUTED,
+        ));
+    }
+    card
+}
+
+fn start_with_card(root: &str, config_path: &str) -> Div {
+    let bin = crate::install::bin_path(std::path::Path::new(root), "basalt");
+    col()
+        .w_full()
+        .min_w_0()
+        .gap(px(3.))
+        .p(px(10.))
+        .rounded(px(8.))
+        .bg(rgb(WELL))
+        .border_1()
+        .border_color(rgba(BORDER_SUBTLE))
+        .child(label("Start with:", 11.5, MUTED))
+        .child(
+            mono(format!("{} serve --config", bin.display()), 12., SECOND)
+                .w_full()
+                .min_w_0(),
+        )
+        .child(mono(config_path.to_string(), 12., SOFT).w_full().min_w_0())
 }
 
 impl Forge {
@@ -223,7 +362,7 @@ impl Forge {
                 .h(px(28.))
                 .px(px(6.))
                 .border_b_1()
-                .border_color(rgb(LINE))
+                .border_color(rgba(BORDER))
                 .child(row_cell("Trial".into(), 64., MUTED, false))
                 .child(row_cell("Status".into(), 96., MUTED, false))
                 .child(row_cell(
@@ -237,6 +376,7 @@ impl Forge {
                     false,
                 ))
                 .child(row_cell("Prefill".into(), 104., MUTED, false))
+                .child(row_cell("TTFT".into(), 92., MUTED, false))
                 .child(row_cell("Context".into(), 86., MUTED, false))
                 .child(row_cell("Time".into(), 68., MUTED, false))
                 .child(label("Config", 11.5, MUTED).flex_1()),
@@ -266,23 +406,32 @@ impl Forge {
                 .h(px(32.))
                 .px(px(6.))
                 .rounded(px(5.))
-                .when(selected, |d| d.bg(rgb(HOVER)))
-                .hover(|d| d.bg(rgb(0x202226)))
+                .when(selected, |d| {
+                    d.bg(rgba(0xff7a3d14))
+                        .border_1()
+                        .border_color(rgba(0xff7a3d4d))
+                })
+                .hover(|d| d.bg(rgb(HOVER)))
                 .border_b_1()
-                .border_color(rgba(0xffffff0a))
+                .border_color(rgba(DIVIDER))
                 .child(row_cell(id.clone(), 64., SOFT, true))
-                .child(row_cell(status.clone(), 96., status_color, false))
+                .child(
+                    div()
+                        .w(px(96.))
+                        .flex_none()
+                        .child(status_badge(status.clone(), status_color)),
+                )
                 .child(row_cell(rate_text, 116., FG, true))
                 .child(row_cell(format!("{pp:.1} t/s"), 104., SOFT, true))
+                .child(row_cell(
+                    crate::pages::run::fmt_ttft(ttft_ms_of(trial)),
+                    92.,
+                    SOFT,
+                    true,
+                ))
                 .child(row_cell(crate::pages::run::fmt_ctx(ctx), 86., SOFT, true))
                 .child(row_cell(format!("{elapsed:.0}s"), 68., MUTED, true))
-                .child(
-                    label(brief, 11.5, MUTED)
-                        .font_family("Geist Mono")
-                        .flex_1()
-                        .min_w_0()
-                        .truncate(),
-                );
+                .child(mono(brief, 10.5, MUTED).flex_1().truncate());
             let uc_clone = use_case.clone();
             let trial_clone = trial.clone();
             let action_id = SharedString::from(format!("trial-{group_index}-{row_index}"));
@@ -297,7 +446,12 @@ impl Forge {
                 .w_full()
                 .max_h(px(310.))
                 .overflow_y_scroll()
-                .child(table),
+                .overflow_x_scroll()
+                .rounded(px(8.))
+                .bg(rgb(WELL))
+                .border_1()
+                .border_color(rgba(BORDER_SUBTLE))
+                .child(div().w_full().min_w(px(860.)).child(table)),
         );
         group
     }
@@ -309,16 +463,14 @@ impl Forge {
         metric: &str,
         saved: bool,
     ) -> Div {
-        let mut card = panel().flex_1().min_w(px(200.)).gap(px(5.)).p(px(14.));
+        let mut card = panel().flex_1().min_w(px(220.)).gap(px(4.)).p(px(12.));
         card = card.child(
             row()
                 .w_full()
                 .justify_between()
                 .gap(px(8.))
-                .child(label(title, 12.5, MUTED).font_family("BasaltMedium"))
-                .when(saved, |d| {
-                    d.child(label("SAVED", 10.5, GREEN).font_family("BasaltMedium"))
-                }),
+                .child(label(title, 12., MUTED).font_family("BasaltMedium"))
+                .when(saved, |d| d.child(status_badge("SAVED", GREEN))),
         );
         match trial {
             Some(trial) => {
@@ -326,24 +478,25 @@ impl Forge {
                 let ctx = context_of(trial);
                 let is_agg = metric == "agg_tps";
                 card = card
-                    .child(
-                        label(
-                            format!("{rate:.1} {}", if is_agg { "agg t/s" } else { "t/s" }),
-                            24.,
-                            FG,
-                        )
-                        .font_family("BasaltSemibold"),
-                    )
-                    .child(label(
-                        format!(
-                            "{} context · prefill {:.1} t/s",
-                            crate::pages::run::fmt_ctx(ctx),
-                            trial["pp_tps"].as_f64().unwrap_or(0.0)
-                        ),
-                        12.5,
-                        SOFT,
+                    .child(mono(
+                        format!("{rate:.1} {}", if is_agg { "agg t/s" } else { "t/s" }),
+                        22.,
+                        FG,
                     ))
-                    .child(label(config_brief(trial), 11., MUTED).font_family("Geist Mono"));
+                    .child(
+                        mono(
+                            format!(
+                                "{} context · prefill {:.1} t/s",
+                                crate::pages::run::fmt_ctx(ctx),
+                                trial["pp_tps"].as_f64().unwrap_or(0.0)
+                            ),
+                            11.,
+                            SOFT,
+                        )
+                        .w_full()
+                        .min_w_0(),
+                    )
+                    .child(mono(config_brief(trial), 10.5, MUTED).w_full().min_w_0());
             }
             None => {
                 card = card.child(label("No passing trial", 15., SOFT));
@@ -413,27 +566,34 @@ impl Forge {
             ),
             None => format!("{model_name} · {goal} · {}", mode.label()),
         };
-        let header = self.page_header(
-            title,
-            detail,
-            Some(
-                row()
-                    .gap(px(8.))
-                    .child(action(
-                        cx,
-                        "result-runs",
-                        secondary_button("Runs"),
-                        |ui, window, cx| ui.navigate(Page::Runs, window, cx),
-                    ))
-                    .child(action(
-                        cx,
-                        "result-new",
-                        secondary_button("New run"),
-                        |ui, window, cx| ui.navigate(Page::Optimize, window, cx),
-                    ))
-                    .into_any_element(),
-            ),
-        );
+        let can_verify =
+            res.config_path.as_ref().is_some_and(|path| path.is_file()) && res.request.is_some();
+        let verifying = self.s.verify.as_ref().is_some_and(|verify| verify.running);
+        let mut header_actions = row().gap(px(8.));
+        if can_verify && !verifying {
+            header_actions = header_actions.child(action(
+                cx,
+                "result-verify",
+                primary_button("Verify profile"),
+                |ui, _, cx| ui.verify_profile(cx),
+            ));
+        } else if can_verify {
+            header_actions = header_actions.child(disabled_button("Verifying profile…"));
+        }
+        header_actions = header_actions
+            .child(action(
+                cx,
+                "result-runs",
+                secondary_button("Runs"),
+                |ui, window, cx| ui.navigate(Page::Runs, window, cx),
+            ))
+            .child(action(
+                cx,
+                "result-new",
+                secondary_button("New run"),
+                |ui, window, cx| ui.navigate(Page::Optimize, window, cx),
+            ));
+        let header = self.page_header(title, detail, Some(header_actions.into_any_element()));
 
         let (status_title, status_color) = match res.status.as_str() {
             "done" => ("Completed", GREEN),
@@ -456,26 +616,6 @@ impl Forge {
                 Mode::Plan => "The plan was generated without GPU runs.".into(),
                 Mode::Instant => "The instant profile was generated without benchmarks.".into(),
             });
-        let banner = panel()
-            .border_color(rgb(status_color))
-            .gap(px(4.))
-            .p(px(14.))
-            .child(
-                row()
-                    .gap(px(9.))
-                    .child(
-                        icon(match res.status.as_str() {
-                            "done" => "check",
-                            "failed" => "x",
-                            _ => "bulb",
-                        })
-                        .size(px(17.))
-                        .text_color(rgb(status_color)),
-                    )
-                    .child(label(status_title, 15.5, status_color).font_family("BasaltSemibold")),
-            )
-            .child(label(detail_line, 13.5, SOFT));
-
         let toggle_output = action(
             cx,
             "result-toggle-log",
@@ -489,6 +629,36 @@ impl Forge {
                 cx.notify();
             },
         );
+        let banner = panel()
+            .bg(rgba((status_color << 8) | 0x0b))
+            .border_color(rgba((status_color << 8) | 0x4d))
+            .gap(px(6.))
+            .p(px(14.))
+            .child(
+                row()
+                    .items_start()
+                    .w_full()
+                    .gap(px(10.))
+                    .child(
+                        icon(match res.status.as_str() {
+                            "done" => "check",
+                            "failed" => "x",
+                            _ => "bulb",
+                        })
+                        .size(px(16.))
+                        .text_color(rgb(status_color))
+                        .mt(px(3.)),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(4.))
+                            .child(status_badge(status_title, status_color))
+                            .child(label(detail_line, 13., SOFT).w_full().min_w_0()),
+                    )
+                    .child(div().flex_none().child(toggle_output)),
+            );
 
         let run_folder = res
             .request
@@ -503,7 +673,9 @@ impl Forge {
             .unwrap_or_default();
 
         let mut body = col().w_full().gap(px(14.)).child(header).child(banner);
-        body = body.child(row().w_full().justify_end().child(toggle_output));
+        if let Some(verify) = &self.s.verify {
+            body = body.child(verify_panel(verify));
+        }
 
         match mode {
             Mode::Run => {
@@ -544,59 +716,6 @@ impl Forge {
                     }
                 }
 
-                // Hardware and model
-                let hw_lines = hardware_lines(&res.probe);
-                if !hw_lines.is_empty() {
-                    let mut card = panel().child(section_title(
-                        "Hardware and model",
-                        "Detected from probe.json.",
-                    ));
-                    for line in hw_lines {
-                        card = card.child(label(line, 13., SOFT));
-                    }
-                    body = body.child(card);
-                }
-                let base_lines = baseline_lines(&res.baseline);
-                if !base_lines.is_empty() {
-                    let mut card = panel().child(section_title(
-                        "Community baseline",
-                        "Nearest matches from baseline.json.",
-                    ));
-                    for line in base_lines {
-                        card = card.child(label(line, 13., SOFT));
-                    }
-                    body = body.child(card);
-                }
-                let ceiling = if res.summary.get("ceiling").is_some_and(|v| v.is_object()) {
-                    &res.summary["ceiling"]
-                } else {
-                    &res.outcome["ceiling"]
-                };
-                if ceiling.is_object() && ceiling["ceiling_ctx"].as_u64().is_some() {
-                    let ceiling_ctx = ceiling["ceiling_ctx"].as_u64().unwrap_or(0);
-                    let recommended = ceiling["recommended_ctx"].as_u64().unwrap_or(0);
-                    let at_max = ceiling["at_model_max"].as_bool().unwrap_or(false);
-                    let tg = ceiling["tg_tps"].as_f64().unwrap_or(0.0);
-                    body = body.child(
-                        panel()
-                            .child(section_title(
-                                "Context ceiling",
-                                "From the context ceiling probe.",
-                            ))
-                            .child(label(
-                                format!(
-                                    "Ceiling {} tokens{} · recommended {} tokens · spot decode {:.1} t/s",
-                                    crate::pages::run::fmt_ctx(ceiling_ctx),
-                                    if at_max { " (model maximum)" } else { "" },
-                                    crate::pages::run::fmt_ctx(recommended),
-                                    tg
-                                ),
-                                13.5,
-                                SOFT,
-                            )),
-                    );
-                }
-
                 // Saved profile
                 let mut profile = panel().child(section_title(
                     "Saved profile",
@@ -604,23 +723,12 @@ impl Forge {
                 ));
                 if let Some(path) = &res.config_path {
                     profile = profile.child(
-                        mono(path.to_string_lossy().into_owned(), 12., SOFT)
-                            .font_family("Geist Mono")
+                        mono(path.to_string_lossy().into_owned(), 11.5, SOFT)
                             .w_full()
                             .min_w_0(),
                     );
-                    if let Some(root) = res.request.as_ref().map(|r| r.root.clone()) {
-                        let bin = crate::install::bin_path(std::path::Path::new(&root), "basalt");
-                        profile = profile.child(label("Start with:", 12., MUTED).mt(px(4.)));
-                        profile = profile.child(
-                            mono(
-                                format!("{} serve --config {}", bin.display(), path.display()),
-                                12.,
-                                0xc6ccd2,
-                            )
-                            .w_full()
-                            .min_w_0(),
-                        );
+                    if let Some(root) = res.request.as_ref().map(|r| &r.root) {
+                        profile = profile.child(start_with_card(root, &path.to_string_lossy()));
                     }
                     let has_config = !res.config.is_null();
                     if has_config {
@@ -731,6 +839,7 @@ impl Forge {
                         .child(
                             row()
                                 .w_full()
+                                .items_start()
                                 .flex_wrap()
                                 .gap(px(10.))
                                 .child(self.pick_card(
@@ -753,6 +862,57 @@ impl Forge {
                                 )),
                         );
                     body = body.child(picks_panel);
+                }
+
+                // Key facts in a responsive grid
+                let mut facts: Vec<Div> = Vec::new();
+                let hw_lines = hardware_lines(&res.probe);
+                if !hw_lines.is_empty() {
+                    facts.push(fact_card(
+                        "Hardware and model",
+                        "Detected from probe.json.",
+                        hw_lines,
+                    ));
+                }
+                let base_lines = baseline_lines(&res.baseline);
+                if !base_lines.is_empty() {
+                    facts.push(fact_card(
+                        "Community baseline",
+                        "Nearest matches from baseline.json.",
+                        base_lines,
+                    ));
+                }
+                let ceiling = if res.summary.get("ceiling").is_some_and(|v| v.is_object()) {
+                    &res.summary["ceiling"]
+                } else {
+                    &res.outcome["ceiling"]
+                };
+                if ceiling.is_object() && ceiling["ceiling_ctx"].as_u64().is_some() {
+                    let ceiling_ctx = ceiling["ceiling_ctx"].as_u64().unwrap_or(0);
+                    let recommended = ceiling["recommended_ctx"].as_u64().unwrap_or(0);
+                    let at_max = ceiling["at_model_max"].as_bool().unwrap_or(false);
+                    let tg = ceiling["tg_tps"].as_f64().unwrap_or(0.0);
+                    facts.push(fact_card(
+                        "Context ceiling",
+                        "From the context ceiling probe.",
+                        vec![format!(
+                            "Ceiling {} tokens{} · recommended {} tokens · spot decode {:.1} t/s",
+                            crate::pages::run::fmt_ctx(ceiling_ctx),
+                            if at_max { " (model maximum)" } else { "" },
+                            crate::pages::run::fmt_ctx(recommended),
+                            tg
+                        )],
+                    ));
+                }
+                if !facts.is_empty() {
+                    body = body.child(
+                        row()
+                            .w_full()
+                            .items_start()
+                            .flex_wrap()
+                            .gap(px(14.))
+                            .children(facts),
+                    );
                 }
 
                 if groups.is_empty() {
@@ -854,8 +1014,8 @@ impl Forge {
                                     .items_start()
                                     .gap(px(10.))
                                     .py(px(4.))
-                                    .child(mono(name.to_string(), 12., FG).w(px(170.)).flex_none())
-                                    .child(label(levels, 12.5, SOFT).flex_1().min_w_0()),
+                                    .child(mono(name.to_string(), 11.5, FG).w(px(170.)).flex_none())
+                                    .child(mono(levels, 11.5, SOFT).flex_1().min_w_0()),
                             );
                         }
                     }
@@ -914,21 +1074,15 @@ impl Forge {
                         .gap(px(8.))
                         .child(label("Engine config check", 13., MUTED))
                         .child(match valid {
-                            Some(true) => label("PASSED", 12.5, GREEN).font_family("BasaltMedium"),
-                            Some(false) => label("FAILED", 12.5, RED).font_family("BasaltMedium"),
-                            None => label("NOT REPORTED", 12.5, AMBER).font_family("BasaltMedium"),
+                            Some(true) => status_badge("PASSED", GREEN),
+                            Some(false) => status_badge("FAILED", RED),
+                            None => status_badge("NOT REPORTED", AMBER),
                         }),
                 );
                 if let Some(path) = &config_path {
-                    instant = instant.child(mono(path.clone(), 12., SOFT).w_full().min_w_0());
-                    if let Some(root) = res.request.as_ref().map(|r| r.root.clone()) {
-                        let bin = crate::install::bin_path(std::path::Path::new(&root), "basalt");
-                        instant = instant.child(label("Start with:", 12., MUTED));
-                        instant = instant.child(mono(
-                            format!("{} serve --config {}", bin.display(), path),
-                            12.,
-                            0xc6ccd2,
-                        ));
+                    instant = instant.child(mono(path.clone(), 11.5, SOFT).w_full().min_w_0());
+                    if let Some(root) = res.request.as_ref().map(|r| &r.root) {
+                        instant = instant.child(start_with_card(root, path));
                     }
                 }
                 if config.is_object() {
@@ -1000,12 +1154,14 @@ impl Forge {
                         .w_full()
                         .max_h(px(300.))
                         .overflow_y_scroll()
+                        .overflow_x_scroll()
                         .p(px(10.))
-                        .rounded(px(7.))
-                        .bg(rgb(0x111315))
+                        .rounded(px(8.))
+                        .bg(rgb(WELL))
+                        .border_1()
+                        .border_color(rgba(BORDER_SUBTLE))
                         .child(
-                            label(res.log_tail.clone(), 11.5, 0xaab3ba)
-                                .font_family("Geist Mono")
+                            mono(res.log_tail.clone(), 11., SECOND)
                                 .line_height(px(17.))
                                 .w_full()
                                 .min_w_0(),

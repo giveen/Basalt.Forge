@@ -72,6 +72,18 @@ def validate_measurements(
     return round(med, 2), round(spread, 1), rejected, ""
 
 
+def decode_rate(tokens: int, ttft_s: float, wall_s: float) -> tuple[float, float]:
+    """Return (decode_tps, decode_s) with the first token removed from decode.
+
+    The first token is the TTFT sample. Decode speed counts the remaining
+    tokens over the time after it: (completion_tokens - 1) / (wall - ttft).
+    """
+    decode_tokens = max(int(tokens) - 1, 0)
+    decode_s = max(0.01, wall_s - ttft_s) if ttft_s > 0 and wall_s > ttft_s else max(0.01, wall_s)
+    tps = decode_tokens / decode_s if decode_tokens > 0 else 0.0
+    return tps, decode_s
+
+
 def _classify_failure(rc: int, stderr: str) -> str:
     low = stderr.lower()
     if "out of memory" in low or "cuda error" in low and "memory" in low or "does not fit" in low:
@@ -334,6 +346,7 @@ def run_server_trial(
                 "messages": messages,
                 "max_tokens": use_case.gen_tokens,
                 "temperature": 0.0,
+                "reasoning_effort": "none",
                 "stream": True,
                 "stream_options": {"include_usage": True},
             })
@@ -343,6 +356,7 @@ def run_server_trial(
             comp_toks = 0
             prompt_toks = 0
             cached_toks = 0
+            reasoning_toks = 0
             chunks = 0
             try:
                 c.request(
@@ -372,6 +386,8 @@ def run_server_trial(
                         prompt_toks = int(u.get("prompt_tokens") or prompt_toks)
                         ptd = u.get("prompt_tokens_details") or {}
                         cached_toks = int(ptd.get("cached_tokens") or cached_toks)
+                        ctd = u.get("completion_tokens_details") or {}
+                        reasoning_toks = int(ctd.get("reasoning_tokens") or reasoning_toks)
                     for ch in j.get("choices") or []:
                         delta = ch.get("delta") or {}
                         if delta.get("content") or delta.get("reasoning_content"):
@@ -380,16 +396,22 @@ def run_server_trial(
                             chunks += 1
                 wall = time.monotonic() - st
                 toks = comp_toks if comp_toks > 0 else chunks
-                gen_s = max(0.01, wall - ttft) if ttft > 0 and wall > ttft else max(0.01, wall)
+                decode_tokens = max(toks - 1, 0)
+                if decode_tokens <= 0:
+                    results[idx] = {"ok": False, "error": f"server returned {toks} token(s)"}
+                    return
+                tps, gen_s = decode_rate(toks, ttft, wall)
                 results[idx] = {
-                    "ok": toks > 0,
+                    "ok": True,
                     "tokens": toks,
+                    "decode_tokens": decode_tokens,
                     "prompt_tokens": prompt_toks,
                     "cached_tokens": cached_toks,
                     "wall_s": wall,
                     "gen_s": gen_s,
                     "ttft_s": ttft,
-                    "tps": toks / gen_s,
+                    "tps": tps,
+                    "reasoning_tokens": reasoning_toks,
                 }
             except Exception as exc:
                 results[idx] = {"ok": False, "error": str(exc)}
@@ -403,6 +425,7 @@ def run_server_trial(
                 "messages": _build_messages(use_case.prompt_tokens, use_case.reuse, 0),
                 "max_tokens": 16,
                 "temperature": 0.0,
+                "reasoning_effort": "none",
             })
             wc = http.client.HTTPConnection("127.0.0.1", port, timeout=min(60, timeout_s))
             wc.request("POST", "/v1/chat/completions", warm_body, {"Content-Type": "application/json", "X-Session-Id": "basalt-opt-warmup"})
@@ -507,6 +530,7 @@ def run_server_trial(
             "ttft_min_ms": ttft_min_ms,
             "ttft_max_ms": ttft_max_ms,
             "cache_hit_pct": cache_hit_pct,
+            "reasoning_tokens": sum(int(r.get("reasoning_tokens", 0) or 0) for r in ok_streams),
             "pp_tps": 0.0,
             "streams_ok": last_ok_count,
             "streams_total": n_streams,

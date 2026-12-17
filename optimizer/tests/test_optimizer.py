@@ -39,6 +39,7 @@ from tools.optimize.drivers import (  # noqa: E402
     _build_messages,
     _classify_failure,
     clamped_prefill_depths,
+    decode_rate,
     run_bench_trial,
     validate_measurements,
 )
@@ -60,7 +61,7 @@ from tools.optimize.probe import (  # noqa: E402
     get_largest_context,
     parse_nvidia_smi_csv,
 )
-from tools.optimize.report import select_picks  # noqa: E402
+from tools.optimize.report import select_picks, write_html_report  # noqa: E402
 from tools.optimize.state import TrialLedger  # noqa: E402
 
 
@@ -243,6 +244,32 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(spread, 0.0)
         self.assertEqual(rejected, 3)
         self.assertIn("wall-clock", reason)
+
+    def test_decode_rate_removes_first_token_from_decode(self) -> None:
+        tps, decode_s = decode_rate(257, 0.5, 2.5)
+        self.assertAlmostEqual(decode_s, 2.0)
+        self.assertAlmostEqual(tps, 128.0)
+        tps, decode_s = decode_rate(256, 0.2, 4.2)
+        self.assertAlmostEqual(decode_s, 4.0)
+        self.assertAlmostEqual(tps, 63.75)
+        tps, _ = decode_rate(1, 0.5, 2.0)
+        self.assertEqual(tps, 0.0)
+
+    def test_html_report_shows_ttft_column(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.html"
+            row = trial("t1", tg=50.0, pp=0.0, ctx=65536, config={"kv": "int8"})
+            row["ttft_ms"] = 123.4
+            write_html_report(
+                path,
+                make_probe(),
+                BaselineSummary(model="Test", total_rows_for_model=0),
+                [row],
+                [],
+            )
+            doc = path.read_text(encoding="utf-8")
+            self.assertIn("<th>TTFT ms</th>", doc)
+            self.assertIn("123.4", doc)
 
     def test_failure_classification(self) -> None:
         self.assertEqual(_classify_failure(1, "CUDA error: out of memory"), "OOM")

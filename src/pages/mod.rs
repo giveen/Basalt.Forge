@@ -5,7 +5,7 @@ mod runs;
 mod settings;
 mod setup;
 
-pub use setup::checklist;
+pub use setup::check_rows;
 
 use crate::app::Forge;
 use crate::picker::PickerMode;
@@ -18,25 +18,51 @@ use gpui::*;
 impl Forge {
     pub fn sidebar(&self, width: Pixels, cx: &Context<Self>) -> Div {
         let s = &self.s;
+        let rail = width < px(1080.);
+        let side_width = if rail {
+            px(60.)
+        } else if width < px(1240.) {
+            px(196.)
+        } else {
+            px(218.)
+        };
         let mut nav = col().w_full().gap(px(2.));
         let item =
             |id: &'static str, icon_name: &'static str, title: &'static str, active: bool| {
                 let base = row()
-                    .h(px(36.))
-                    .w_full()
-                    .gap(px(10.))
-                    .px(px(10.))
-                    .rounded(px(8.))
-                    .child(icon(icon_name).size(px(16.)).text_color(rgb(if active {
+                    .relative()
+                    .h(px(34.))
+                    .when(rail, |d| d.w(px(36.)).justify_center())
+                    .when(!rail, |d| d.w_full().gap(px(8.)).px(px(8.)))
+                    .rounded(px(6.))
+                    .when(active, |d| {
+                        d.bg(rgba(0xffffff0d))
+                            .border_1()
+                            .border_color(rgba(BORDER_SUBTLE))
+                    })
+                    .child(icon(icon_name).size(px(15.)).text_color(rgb(if active {
                         ACCENT
                     } else {
-                        SOFT
+                        MUTED
                     })))
-                    .child(
-                        label(title, 14., if active { FG } else { SOFT })
-                            .font_family("BasaltMedium"),
-                    )
-                    .when(active, |d| d.bg(rgb(0x1e1f23)));
+                    .when(!rail, |d| {
+                        d.child(
+                            label(title, 13.5, if active { FG } else { SOFT })
+                                .font_family("BasaltMedium"),
+                        )
+                    })
+                    .when(active, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left(px(0.))
+                                .top(px(9.))
+                                .h(px(16.))
+                                .w(px(2.))
+                                .rounded(px(1.))
+                                .bg(rgb(ACCENT)),
+                        )
+                    });
                 action(cx, id, base, move |ui, window, cx| {
                     let page = match id {
                         "optimize" => Page::Optimize,
@@ -88,78 +114,157 @@ impl Forge {
         } else {
             "Install needs attention"
         };
-        let mut footer = col()
-            .w_full()
+
+        let logo = row()
             .gap(px(8.))
-            .p(px(10.))
-            .rounded(px(8.))
-            .bg(rgb(0x18191c))
-            .border_1()
-            .border_color(rgb(0x25272c));
-        footer = footer
-            .child(
-                row()
-                    .w_full()
-                    .min_w_0()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .size(px(8.))
-                            .flex_none()
-                            .rounded(px(4.))
-                            .bg(rgb(status_color)),
-                    )
-                    .child(label(status_text, 12.5, SOFT).flex_1().min_w_0().truncate()),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .min_w_0()
-                    .child(label(root_name, 12., MUTED).flex_1().min_w_0().truncate()),
-            );
-        footer = footer.child(action(
-            cx,
-            "sidebar-change",
-            row()
-                .gap(px(6.))
-                .child(icon("folder").size(px(13.)))
-                .child(label("Change install", 12.5, FG)),
-            |ui, window, cx| ui.navigate(Page::Settings, window, cx),
-        ));
-        if let Some(run) = &s.active_run {
-            let elapsed = run.started.elapsed().as_secs();
-            footer = footer.child(action(
-                cx,
-                "sidebar-run",
-                row()
-                    .gap(px(8.))
-                    .h(px(32.))
-                    .child(icon("play").size(px(13.)).text_color(rgb(ACCENT)))
-                    .child(label(format!("Running · {elapsed}s"), 12.5, FG)),
-                |ui, window, cx| ui.navigate(Page::Run, window, cx),
-            ));
-        }
-        let side = col()
-            .w(px(224.))
+            .mb(px(16.))
+            .when(rail, |d| d.w_full().justify_center())
+            .when(!rail, |d| d.px(px(2.)))
+            .child(icon("bolt").size(px(18.)).text_color(rgb(FG)))
+            .when(!rail, |d| {
+                d.child(label("Basalt Forge", 15.5, FG).font_family("BasaltSemibold"))
+            });
+        let mut side = col()
+            .w(side_width)
             .h_full()
             .flex_none()
             .bg(rgb(SIDE))
             .border_r_1()
-            .border_color(rgb(0x24262b))
-            .px(px(14.))
-            .py(px(18.));
-        side.child(
-            row()
-                .gap(px(9.))
-                .mb(px(22.))
-                .px(px(4.))
-                .child(icon("bolt").size(px(20.)).text_color(rgb(ACCENT)))
-                .child(label("Basalt Forge", 16.5, FG).font_family("BasaltSemibold")),
-        )
-        .child(nav)
-        .child(div().flex_1())
-        .child(footer)
-        .when(width < px(1080.), |d| d.w(px(196.)))
+            .border_color(rgba(BORDER_SUBTLE))
+            .when(rail, |d| d.px(px(12.)).py(px(12.)))
+            .when(!rail, |d| d.px(px(10.)).py(px(12.)))
+            .child(logo)
+            .child(nav);
+
+        if let Some(run) = &s.active_run {
+            if rail {
+                side = side.child(div().flex_1());
+            } else {
+                let elapsed = run.started.elapsed().as_secs();
+                let model = run
+                    .request
+                    .model_path()
+                    .file_name()
+                    .map(|v| v.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Model".into());
+                let run_card = action(
+                    cx,
+                    "sidebar-run-card",
+                    col()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .mt(px(12.))
+                        .p(px(8.))
+                        .rounded(px(8.))
+                        .bg(rgb(WELL))
+                        .border_1()
+                        .border_color(rgba(BORDER_SUBTLE))
+                        .hover(|d| d.bg(rgb(HOVER)))
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w_0()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .size(px(6.))
+                                        .flex_none()
+                                        .rounded(px(3.))
+                                        .bg(rgb(AMBER)),
+                                )
+                                .child(label("Current run", 11., MUTED).flex_1().truncate()),
+                        )
+                        .child(
+                            label(model, 11.5, FG)
+                                .font_family("BasaltMedium")
+                                .truncate(),
+                        )
+                        .child(
+                            mono(
+                                format!(
+                                    "{} · {} trials · {}",
+                                    run.request.mode.label(),
+                                    run.live_trials.len(),
+                                    run::fmt_duration(elapsed)
+                                ),
+                                10.5,
+                                SOFT,
+                            )
+                            .truncate(),
+                        ),
+                    |ui, window, cx| ui.navigate(Page::Run, window, cx),
+                );
+                side = side.child(run_card).child(div().flex_1());
+            }
+        } else {
+            side = side.child(div().flex_1());
+        }
+
+        if rail {
+            side.child(
+                col().w_full().items_center().gap(px(6.)).child(action(
+                    cx,
+                    "sidebar-status",
+                    row()
+                        .size(px(30.))
+                        .justify_center()
+                        .rounded(px(7.))
+                        .bg(rgb(WELL))
+                        .border_1()
+                        .border_color(rgba(BORDER_SUBTLE))
+                        .hover(|d| d.bg(rgb(HOVER)))
+                        .child(div().size(px(7.)).rounded(px(4.)).bg(rgb(status_color))),
+                    |ui, window, cx| ui.navigate(Page::Settings, window, cx),
+                )),
+            )
+        } else {
+            let mut footer = col()
+                .w_full()
+                .gap(px(5.))
+                .p(px(8.))
+                .rounded(px(8.))
+                .bg(rgb(WELL))
+                .border_1()
+                .border_color(rgba(BORDER_SUBTLE));
+            footer = footer
+                .child(
+                    row()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .flex_none()
+                                .rounded(px(3.))
+                                .bg(rgb(status_color)),
+                        )
+                        .child(label(status_text, 11.5, SOFT).flex_1().truncate()),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(6.))
+                        .child(
+                            label(root_name, 11., MUTED)
+                                .font(mono_font())
+                                .flex_1()
+                                .truncate(),
+                        )
+                        .child(action(
+                            cx,
+                            "sidebar-change",
+                            row()
+                                .gap(px(4.))
+                                .child(icon("folder").size(px(11.)))
+                                .child(label("Change install", 11.5, SECOND)),
+                            |ui, window, cx| ui.navigate(Page::Settings, window, cx),
+                        )),
+                );
+            side.child(footer)
+        }
     }
 
     pub fn modal_view(&self, window: &mut Window, cx: &Context<Self>) -> Div {
@@ -197,9 +302,9 @@ impl Forge {
                     .gap(px(8.))
                     .p(px(12.))
                     .rounded(px(8.))
-                    .bg(rgb(0x22201c))
+                    .bg(rgba(0xe3b05e14))
                     .border_1()
-                    .border_color(rgb(0x5b4527))
+                    .border_color(rgba(0xe3b05e4d))
                     .child(label("Live runs use the GPU heavily", 13.5, AMBER).font_family("BasaltMedium"))
                     .child(label(
                         "The optimizer loads the model and runs many benchmarks. It can take a long time. Close any running Basalt serve or benchmark process before you continue.",
@@ -233,7 +338,7 @@ impl Forge {
                 .rounded(px(12.))
                 .bg(rgb(CARD))
                 .border_1()
-                .border_color(rgb(0x34373d))
+                .border_color(rgba(BORDER_STRONG))
                 .occlude()
                 .child(body)
                 .child(actions),
@@ -276,7 +381,7 @@ impl Forge {
                 .rounded(px(12.))
                 .bg(rgb(CARD))
                 .border_1()
-                .border_color(rgb(0x34373d))
+                .border_color(rgba(BORDER_STRONG))
                 .occlude()
                 .child(body)
                 .child(actions),
@@ -287,7 +392,6 @@ impl Forge {
         let picker = &self.s.picker;
         let (heading, location) = match picker.mode {
             PickerMode::Install => ("Choose a Basalt folder or binary", "On this PC"),
-            PickerMode::Model => ("Choose a model pack", "On this PC"),
             PickerMode::ModelsFolder => ("Choose a models folder", "On this PC"),
             PickerMode::OutputFolder => ("Choose a runs folder", "On this PC"),
         };
@@ -325,9 +429,9 @@ impl Forge {
                     .size(px(34.))
                     .justify_center()
                     .rounded(px(7.))
-                    .bg(rgb(0x202125))
+                    .bg(rgb(0x181c21))
                     .border_1()
-                    .border_color(rgb(0x36373b))
+                    .border_color(rgba(BORDER_STRONG))
                     .hover(|d| d.bg(rgb(HOVER)))
                     .child(icon("up")),
                 |ui, window, cx| ui.picker_up(window, cx),
@@ -352,9 +456,9 @@ impl Forge {
                         .gap(px(8.))
                         .px(px(10.))
                         .rounded(px(8.))
-                        .bg(rgb(FIELD))
+                        .bg(rgb(WELL))
                         .border_1()
-                        .border_color(rgb(0x2d3036))
+                        .border_color(rgba(BORDER))
                         .child(icon("search").size(px(14.)))
                         .child(
                             div()
@@ -389,23 +493,27 @@ impl Forge {
                     .min_w_0()
                     .gap(px(9.))
                     .px(px(10.))
-                    .h(px(36.))
-                    .rounded(px(7.))
-                    .when(selected, |d| d.bg(rgb(HOVER)))
-                    .hover(|d| d.bg(rgb(0x202226)))
-                    .child(icon(icon_name).size(px(16.)).text_color(rgb(if selected {
+                    .h(px(32.))
+                    .rounded(px(6.))
+                    .when(selected, |d| {
+                        d.bg(rgb(HOVER))
+                            .border_1()
+                            .border_color(rgba(BORDER_SUBTLE))
+                    })
+                    .hover(|d| d.bg(rgb(HOVER)))
+                    .child(icon(icon_name).size(px(15.)).text_color(rgb(if selected {
                         ACCENT
                     } else {
-                        0x676a71
+                        MUTED
                     })))
                     .child(
-                        label(entry.name.clone(), 14., FG)
+                        label(entry.name.clone(), 13.5, FG)
                             .min_w_0()
                             .flex_1()
                             .truncate(),
                     )
                     .when(!is_dir && entry.size > 0, |d| {
-                        d.child(label(format_size(entry.size), 12., MUTED))
+                        d.child(mono(format_size(entry.size), 11.5, MUTED))
                     });
                 rows.push(
                     action(
@@ -459,8 +567,14 @@ impl Forge {
                 .id("picker-list")
                 .flex_1()
                 .min_h_0()
+                .w_full()
                 .overflow_y_scroll()
-                .px(px(14.))
+                .bg(rgb(WELL))
+                .border_t_1()
+                .border_b_1()
+                .border_color(rgba(BORDER_SUBTLE))
+                .px(px(10.))
+                .py(px(6.))
                 .gap(px(2.))
                 .children(rows)
                 .into_any_element()
@@ -483,14 +597,8 @@ impl Forge {
             .px(px(20.))
             .gap(px(10.))
             .border_t_1()
-            .border_color(rgb(0x26282d))
-            .child(
-                label(hint, 12.5, SOFT)
-                    .font_family("Geist Mono")
-                    .min_w_0()
-                    .flex_1()
-                    .truncate(),
-            )
+            .border_color(rgba(BORDER_SUBTLE))
+            .child(mono(hint, 12., SOFT).min_w_0().flex_1().truncate())
             .child(action(
                 cx,
                 "picker-cancel",
@@ -516,7 +624,7 @@ impl Forge {
                 .rounded(px(12.))
                 .bg(rgb(CARD))
                 .border_1()
-                .border_color(rgb(0x34373d))
+                .border_color(rgba(BORDER_STRONG))
                 .overflow_hidden()
                 .occlude()
                 .child(header)

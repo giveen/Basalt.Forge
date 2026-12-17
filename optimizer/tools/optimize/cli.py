@@ -500,8 +500,9 @@ def main(argv: list[str] | None = None) -> int:
             )
         rec = {"trial_id": tid, "config_key": ckey, "config": cfg, "use_case": uc.name, **res}
         ledger.record_result(rec)
+        ttft_txt = f" ttft={rec['ttft_ms']:.1f}ms" if rec.get("ttft_ms") is not None else ""
         print(
-            f"[{tid}] {rec['status']} tg={rec.get('tg_tps', 0.0):.1f} pp={rec.get('pp_tps', 0.0):.1f} ctx={rec.get('context', 0)} ({rec.get('elapsed_s', 0)}s)",
+            f"[{tid}] {rec['status']} tg={rec.get('tg_tps', 0.0):.1f} pp={rec.get('pp_tps', 0.0):.1f} ctx={rec.get('context', 0)} ({rec.get('elapsed_s', 0)}s){ttft_txt}",
             file=sys.stderr if a.json else sys.stdout,
         )
         return rec

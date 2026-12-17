@@ -7,6 +7,10 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../optimizer/run_optimizer.py"),
     ),
     (
+        "verify_profile.py",
+        include_str!("../optimizer/verify_profile.py"),
+    ),
+    (
         "tools/model_file.py",
         include_str!("../optimizer/tools/model_file.py"),
     ),
@@ -72,6 +76,10 @@ pub fn script_path(extracted: &Path) -> PathBuf {
     extracted.join("run_optimizer.py")
 }
 
+pub fn verify_script_path(extracted: &Path) -> PathBuf {
+    extracted.join("verify_profile.py")
+}
+
 pub fn python_args(script: &Path, optimizer_args: &[String]) -> Vec<String> {
     let mut args = vec!["-u".to_string(), script.to_string_lossy().into_owned()];
     args.extend(optimizer_args.iter().cloned());
@@ -125,6 +133,7 @@ mod tests {
             assert_eq!(fs::read_to_string(&path).unwrap(), *content);
         }
         assert!(script_path(&extracted).is_file());
+        assert!(verify_script_path(&extracted).is_file());
 
         fs::write(extracted.join("tools/optimize/cli.py"), b"broken").unwrap();
         ensure_extracted_in(&base).unwrap();

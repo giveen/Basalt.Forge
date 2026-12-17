@@ -356,9 +356,13 @@ impl Render for Input {
             .min_h(self.line_height)
             .overflow_hidden()
             .cursor_text()
-            .font_family(if self.mono { "Geist Mono" } else { "Geist" })
+            .font(if self.mono {
+                crate::theme::mono_font()
+            } else {
+                font("Geist")
+            })
             .text_size(px(self.font_size))
-            .text_color(rgb(if self.read_only { 0xd7d9dc } else { 0xe9eaec }))
+            .text_color(rgb(if self.read_only { 0xa6afb8 } else { 0xf0f2f4 }))
             .when(self.read_only || self.highlighter.is_some(), |d| d.h_full())
             .key_context("BasaltInput")
             .track_focus(&self.focus)

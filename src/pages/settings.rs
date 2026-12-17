@@ -6,64 +6,107 @@ use gpui::*;
 use std::fs;
 use std::path::PathBuf;
 
+fn field_button(title: &'static str) -> Div {
+    secondary_button(title)
+        .h(px(30.))
+        .px(px(10.))
+        .text_size(px(12.))
+}
+
+fn field_shell(content: Div, trailing: Vec<AnyElement>) -> Div {
+    row()
+        .w_full()
+        .min_h(px(40.))
+        .gap(px(6.))
+        .pl(px(10.))
+        .pr(px(4.))
+        .py(px(4.))
+        .rounded(px(8.))
+        .bg(rgb(WELL))
+        .border_1()
+        .border_color(rgba(BORDER))
+        .child(div().flex_1().min_w_0().child(content))
+        .when(!trailing.is_empty(), |d| {
+            d.child(row().flex_none().gap(px(4.)).children(trailing))
+        })
+}
+
 impl Forge {
-    pub fn settings_page(&self, cx: &Context<Self>) -> Div {
-        let width = px(1280.);
+    pub fn settings_page(&self, width: Pixels, cx: &Context<Self>) -> Div {
         let header = self.page_header(
             "Settings",
             "Install checks, Python, models and the output folder.".into(),
             None,
         );
+        let dirty = self.settings_dirty();
+        let save_button: AnyElement = if dirty {
+            action(
+                cx,
+                "settings-save",
+                primary_button("Save settings"),
+                |ui, _window, cx| ui.save_settings(cx),
+            )
+            .into_any_element()
+        } else {
+            disabled_button("Save settings").into_any_element()
+        };
+        let check_button: AnyElement = if self.s.validating {
+            disabled_button("Checking…").into_any_element()
+        } else {
+            action(
+                cx,
+                "settings-check",
+                secondary_button("Check install"),
+                |ui, _window, cx| {
+                    if !ui.s.validating {
+                        ui.validate_install(cx);
+                    }
+                },
+            )
+            .into_any_element()
+        };
 
-        let mut install_panel = panel().child(section_title(
-            "Basalt install",
-            "The Basalt folder, tools folder or binary Forge uses for the engine tools.",
-        ));
-        install_panel = install_panel
-            .child(
-                row()
-                    .items_start()
-                    .w_full()
-                    .gap(px(8.))
-                    .child(div().flex_1().min_w_0().child(self.field("install-path")))
-                    .child(action(
+        let mut install_panel = panel()
+            .gap(px(10.))
+            .child(section_title(
+                "Basalt install",
+                "The Basalt folder, tools folder or binary Forge uses for the engine tools.",
+            ))
+            .child(field_shell(
+                self.field_inline("install-path"),
+                vec![
+                    action(
                         cx,
                         "settings-browse",
-                        secondary_button("Browse"),
+                        field_button("Browse"),
                         |ui, window, cx| ui.open_picker(PickerMode::Install, window, cx),
-                    )),
-            )
+                    )
+                    .into_any_element(),
+                ],
+            ))
             .child(
                 row()
                     .w_full()
                     .gap(px(8.))
                     .flex_wrap()
-                    .child(action(
-                        cx,
-                        "settings-check",
-                        if self.s.validating {
-                            disabled_button("Checking…")
-                        } else {
-                            primary_button("Check install")
-                        },
-                        |ui, _window, cx| {
-                            if !ui.s.validating {
-                                ui.validate_install(cx);
-                            }
-                        },
-                    ))
-                    .child(action(
-                        cx,
-                        "settings-save",
-                        secondary_button("Save settings"),
-                        |ui, _window, cx| ui.save_settings(cx),
-                    )),
+                    .items_center()
+                    .child(save_button)
+                    .child(check_button)
+                    .when(dirty, |d| {
+                        d.child(
+                            row()
+                                .gap(px(6.))
+                                .ml(px(2.))
+                                .child(div().size(px(5.)).rounded(px(999.)).bg(rgb(AMBER)))
+                                .child(label("Unsaved changes", 12., AMBER)),
+                        )
+                    }),
             );
         if self.s.validating {
             install_panel = install_panel.child(
                 row()
                     .gap(px(8.))
-                    .child(icon("clock").size(px(16.)).text_color(rgb(ACCENT)))
+                    .child(icon("clock").size(px(16.)).text_color(rgb(SECOND)))
                     .child(label(
                         "Checking the install and running its self-tests…",
                         13.5,
@@ -72,22 +115,101 @@ impl Forge {
             );
         }
         if let Some(err) = &self.s.install_error {
-            install_panel = install_panel.child(label(err.clone(), 13.5, RED));
+            install_panel = install_panel.child(label(err.clone(), 13., RED));
         }
         if let Some(report) = &self.s.report {
-            install_panel = install_panel.child(
-                col()
-                    .gap(px(8.))
+            let open = self.s.install_details.unwrap_or(!report.valid);
+            let passed = report
+                .checks
+                .iter()
+                .filter(|check| matches!(check.status, crate::install::CheckStatus::Ok))
+                .count();
+            let (status_label, status_color) = if report.valid {
+                ("READY", GREEN)
+            } else {
+                ("NEEDS ATTENTION", RED)
+            };
+            let chevron = if open {
+                icon("chevron")
+                    .size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .with_transformation(Transformation::rotate(radians(std::f32::consts::PI)))
+            } else {
+                icon("chevron").size(px(12.)).text_color(rgb(MUTED))
+            };
+            let status_bar = action(
+                cx,
+                "settings-install-toggle",
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .h(px(40.))
+                    .rounded(px(8.))
+                    .bg(rgba((status_color << 8) | 0x0e))
+                    .border_1()
+                    .border_color(rgba((status_color << 8) | 0x33))
+                    .overflow_hidden()
+                    .hover(|d| d.bg(rgb(HOVER)))
+                    .child(div().w(px(3.)).h_full().flex_none().bg(rgb(status_color)))
                     .child(
-                        label(
-                            format!("Last checked: {}", report.root.display()),
-                            12.,
-                            MUTED,
-                        )
-                        .font_family("Geist Mono"),
-                    )
-                    .child(super::checklist(report)),
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(10.))
+                            .pl(px(11.))
+                            .pr(px(10.))
+                            .child(label("Install check", 13., FG).font_family("BasaltMedium"))
+                            .child(
+                                row()
+                                    .flex_none()
+                                    .gap(px(5.))
+                                    .child(
+                                        div().size(px(6.)).rounded(px(999.)).bg(rgb(status_color)),
+                                    )
+                                    .child(
+                                        label(status_label, 10.5, status_color)
+                                            .font_family("BasaltSemibold")
+                                            .line_height(px(14.)),
+                                    ),
+                            )
+                            .child(label(
+                                format!("{passed} of {} checks passed", report.checks.len()),
+                                12.,
+                                MUTED,
+                            ))
+                            .child(div().flex_1())
+                            .child(label(if open { "Hide" } else { "Show" }, 12., SECOND))
+                            .child(chevron),
+                    ),
+                |ui, _, cx| ui.toggle_bool("install-details", cx),
             );
+            install_panel =
+                install_panel.child(col().w_full().min_w_0().gap(px(8.)).child(status_bar).when(
+                    open,
+                    |d| {
+                        d.child(
+                            col()
+                                .w_full()
+                                .min_w_0()
+                                .gap(px(8.))
+                                .child(
+                                    mono(
+                                        format!("Last checked: {}", report.root.display()),
+                                        11.,
+                                        MUTED,
+                                    )
+                                    .w_full()
+                                    .min_w_0(),
+                                )
+                                .child(
+                                    panel()
+                                        .gap(px(0.))
+                                        .p(px(12.))
+                                        .child(super::check_rows(report)),
+                                ),
+                        )
+                    },
+                ));
         }
         install_panel = install_panel.child(label(
             "The optimizer is built into Forge from Basalt PR #2756. Forge never changes the Basalt install.",
@@ -96,11 +218,12 @@ impl Forge {
         ));
 
         let python_panel = panel()
+            .gap(px(10.))
             .child(section_title(
                 "Python override",
                 "Leave this empty to use the Python environment inside the install's .venv folder.",
             ))
-            .child(self.field("python"))
+            .child(field_shell(self.field_inline("python"), Vec::new()))
             .child(label(
                 "Used as the Python interpreter for the built-in optimizer when set. The install needs numpy and the rest of Basalt's tools to pass the self-test.",
                 12.5,
@@ -108,25 +231,25 @@ impl Forge {
             ));
 
         let models_panel = panel()
+            .gap(px(10.))
             .child(section_title(
                 "Models folder",
                 "Optional folder Forge searches for .basalt model packs.",
             ))
-            .child(
-                row()
-                    .items_start()
-                    .w_full()
-                    .gap(px(8.))
-                    .child(div().flex_1().min_w_0().child(self.field("models-dir")))
-                    .child(action(
+            .child(field_shell(
+                self.field_inline("models-dir"),
+                vec![
+                    action(
                         cx,
                         "models-dir-browse",
-                        secondary_button("Browse"),
+                        field_button("Browse"),
                         |ui, window, cx| {
                             ui.open_picker(PickerMode::ModelsFolder, window, cx)
                         },
-                    )),
-            )
+                    )
+                    .into_any_element(),
+                ],
+            ))
             .child(label(
                 "Forge also searches <install>/models, a sibling models folder, and the last selected model folder.",
                 12.5,
@@ -134,40 +257,40 @@ impl Forge {
             ));
 
         let runs_panel = panel()
+            .gap(px(10.))
             .child(section_title(
-                "Runs folder",
-                "New run folders are created here with the config, report, ledger and logs.",
+                "Output folder",
+                "Each run gets its own folder here with the config, report, ledger and logs.",
             ))
-            .child(
-                row()
-                    .gap(px(8.))
+            .child(field_shell(
+                div()
                     .w_full()
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            mono(self.s.settings.runs_dir.clone(), 12., SOFT)
-                                .min_w_0()
-                                .truncate(),
-                        ),
-                    )
-                    .child(action(
+                    .min_w_0()
+                    .child(mono(self.s.settings.runs_dir.clone(), 12., SOFT).truncate()),
+                vec![
+                    action(
                         cx,
                         "runs-dir-browse",
-                        secondary_button("Browse"),
+                        field_button("Browse"),
                         |ui, window, cx| ui.open_picker(PickerMode::OutputFolder, window, cx),
-                    ))
-                    .child(action(
+                    )
+                    .into_any_element(),
+                    action(
                         cx,
                         "runs-dir-open",
-                        secondary_button("Open folder"),
+                        field_button("Open folder"),
                         move |ui, _window, cx| {
                             let dir = PathBuf::from(&ui.s.settings.runs_dir);
                             let _ = fs::create_dir_all(&dir);
                             ui.open_path(&dir, cx);
                         },
-                    )),
-            );
+                    )
+                    .into_any_element(),
+                ],
+            ));
 
         let about_panel = panel()
+            .gap(px(10.))
             .child(section_title("About", "Basalt Forge 0.1.0"))
             .child(label(
                 "Forge is a GUI with the basalt-optimize optimizer built in. It probes the machine, runs a designed set of trials and saves the profile from the optimizer. It does not install Basalt, download models or edit your active basalt_config.json.",
@@ -185,7 +308,7 @@ impl Forge {
             width,
             col()
                 .w_full()
-                .gap(px(14.))
+                .gap(px(10.))
                 .child(header)
                 .child(install_panel)
                 .child(python_panel)

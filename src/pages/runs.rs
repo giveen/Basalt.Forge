@@ -4,33 +4,42 @@ use crate::theme::*;
 use gpui::prelude::*;
 use gpui::*;
 
+const MUTED_GREEN: u32 = 0x7db893;
+
+struct PathTooltip {
+    text: SharedString,
+}
+
+impl Render for PathTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(9.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .bg(rgb(0x1c2026))
+            .border_1()
+            .border_color(rgba(BORDER_STRONG))
+            .child(mono(self.text.clone(), 11., SOFT))
+    }
+}
+
 fn short_time(raw: &str) -> String {
-    if raw.len() >= 16 {
-        raw[..16].replace('T', " ")
-    } else {
-        raw.to_string()
-    }
+    raw.get(..16)
+        .map(|head| head.replace('T', " "))
+        .unwrap_or_else(|| raw.to_string())
 }
 
-fn mode_title(mode: &str) -> &'static str {
+fn mode_display(mode: &str) -> (&'static str, &'static str) {
     match mode {
-        "instant" => "Instant profile",
-        "plan" => "Preview plan",
-        _ => "Run optimizer",
-    }
-}
-
-fn mode_icon(mode: &str) -> &'static str {
-    match mode {
-        "instant" => "bolt",
-        "plan" => "sliders",
-        _ => "play",
+        "instant" => ("bolt", "Instant profile"),
+        "plan" => ("sliders", "Preview plan"),
+        _ => ("play", "Run optimizer"),
     }
 }
 
 fn status_colors(status: &str) -> (&'static str, u32) {
     match status {
-        "done" => ("DONE", GREEN),
+        "done" => ("DONE", MUTED_GREEN),
         "running" => ("RUNNING", AMBER),
         "cancelled" => ("STOPPED", AMBER),
         "interrupted" => ("INTERRUPTED", AMBER),
@@ -39,9 +48,17 @@ fn status_colors(status: &str) -> (&'static str, u32) {
     }
 }
 
+fn meta_dot() -> Div {
+    div()
+        .size(px(2.5))
+        .flex_none()
+        .rounded(px(999.))
+        .bg(rgb(DIM))
+}
+
 impl Forge {
-    pub fn runs_page(&self, cx: &Context<Self>) -> Div {
-        let width = px(1280.);
+    pub fn runs_page(&self, width: Pixels, cx: &Context<Self>) -> Div {
+        let narrow = width < px(1180.);
         let header = self.page_header(
             "Runs",
             "Optimizer runs saved on this computer.".into(),
@@ -55,7 +72,7 @@ impl Forge {
                 .into_any_element(),
             ),
         );
-        let mut body = col().w_full().gap(px(12.)).child(header);
+        let mut body = col().w_full().gap(px(10.)).child(header);
         if self.s.recent.is_empty() {
             body = body.child(
                 panel()
@@ -70,6 +87,7 @@ impl Forge {
         } else {
             for (index, record) in self.s.recent.iter().enumerate() {
                 let (status_label, status_color) = status_colors(&record.status);
+                let (mode_icon_name, mode_title) = mode_display(&record.mode);
                 let active = self
                     .s
                     .active_run
@@ -77,90 +95,128 @@ impl Forge {
                     .is_some_and(|run| run.id == record.id);
                 let open_id = record.id.clone();
                 let resume_id = record.id.clone();
-                let mut card = panel().gap(px(8.)).p(px(14.)).child(
-                    row()
-                        .items_start()
-                        .w_full()
-                        .gap(px(12.))
-                        .child(
-                            row()
-                                .size(px(34.))
-                                .flex_none()
-                                .justify_center()
-                                .rounded(px(8.))
-                                .bg(rgb(FIELD))
-                                .child(icon(mode_icon(&record.mode)).size(px(17.))),
-                        )
-                        .child(
-                            col()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(2.))
-                                .child(
-                                    row()
-                                        .gap(px(8.))
-                                        .child(
-                                            label(record.model_name.clone(), 14.5, FG)
-                                                .font_family("BasaltMedium")
-                                                .min_w_0()
-                                                .truncate(),
-                                        )
-                                        .child(
-                                            label(status_label, 11.5, status_color)
-                                                .font_family("BasaltMedium"),
-                                        ),
-                                )
-                                .child(label(
-                                    format!(
-                                        "{} · {} · {}{}",
-                                        mode_title(&record.mode),
-                                        record.goal,
-                                        short_time(&record.created),
-                                        if active { " · active" } else { "" }
-                                    ),
-                                    12.5,
-                                    SOFT,
-                                ))
-                                .child(
-                                    label(record.detail.clone(), 12.5, MUTED).line_height(px(18.)),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .flex_none()
-                                .gap(px(8.))
-                                .child(action(
-                                    cx,
-                                    ("run-open", index),
-                                    secondary_button(if active { "View run" } else { "Open" }),
-                                    move |ui, window, cx| ui.open_record(&open_id, window, cx),
-                                ))
-                                .when(
-                                    record.mode == "run"
-                                        && record.status != "done"
-                                        && record.status != "running",
-                                    |d| {
-                                        d.child(action(
-                                            cx,
-                                            ("run-resume", index),
-                                            secondary_button("Resume"),
-                                            move |ui, window, cx| {
-                                                ui.resume_record(&resume_id, window, cx)
-                                            },
-                                        ))
-                                    },
-                                ),
-                        ),
-                );
-                if !record.config_path.is_empty() && record.status == "done" {
-                    card = card.child(
-                        row().w_full().pl(px(46.)).child(
-                            mono(record.config_path.clone(), 11.5, MUTED)
-                                .min_w_0()
-                                .truncate(),
-                        ),
-                    );
+                let icon_box = row()
+                    .size(px(30.))
+                    .flex_none()
+                    .justify_center()
+                    .rounded(px(7.))
+                    .bg(rgb(WELL))
+                    .border_1()
+                    .border_color(rgba(BORDER_SUBTLE))
+                    .child(icon(mode_icon_name).size(px(14.)));
+                let meta_row = row()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(px(6.))
+                    .gap_y(px(2.))
+                    .child(label(mode_title, 12., SOFT))
+                    .child(meta_dot())
+                    .child(label(record.goal.clone(), 12., SOFT))
+                    .child(meta_dot())
+                    .child(mono(short_time(&record.created), 10.5, MUTED));
+                let mut info_col = col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(3.))
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(8.))
+                            .child(
+                                label(record.model_name.clone(), 14., FG)
+                                    .font_family("BasaltMedium")
+                                    .truncate(),
+                            )
+                            .child(status_pill(status_label, status_color))
+                            .when(active, |d| d.child(status_pill("ACTIVE", ACCENT))),
+                    )
+                    .child(meta_row);
+                if !record.detail.is_empty() && record.status != "done" {
+                    info_col = info_col.child(label(record.detail.clone(), 12., MUTED).truncate());
                 }
+                let compact_open = secondary_button(if active { "View run" } else { "Open" })
+                    .h(px(30.))
+                    .px(px(10.))
+                    .text_size(px(12.));
+                let compact_resume = secondary_button("Resume")
+                    .h(px(30.))
+                    .px(px(10.))
+                    .text_size(px(12.));
+                let mut actions = row().flex_none().gap(px(6.));
+                if !record.config_path.is_empty() {
+                    let tip_text = record.config_path.clone();
+                    let copy_path = record.config_path.clone();
+                    let chip = action(
+                        cx,
+                        ("run-config-copy", index),
+                        row()
+                            .h(px(24.))
+                            .px(px(7.))
+                            .gap(px(5.))
+                            .rounded(px(5.))
+                            .bg(rgb(WELL))
+                            .border_1()
+                            .border_color(rgba(BORDER_SUBTLE))
+                            .hover(|d| d.bg(rgb(HOVER)).border_color(rgba(BORDER_STRONG)))
+                            .child(icon("copy").size(px(11.)).text_color(rgb(MUTED)))
+                            .child(mono("basalt_config.json", 10.5, MUTED)),
+                        move |ui, _, cx| ui.copy_text(copy_path.clone(), "Config path copied.", cx),
+                    )
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| PathTooltip {
+                            text: tip_text.clone().into(),
+                        })
+                        .into()
+                    });
+                    actions = actions.child(chip);
+                }
+                actions = actions
+                    .child(action(
+                        cx,
+                        ("run-open", index),
+                        compact_open,
+                        move |ui, window, cx| ui.open_record(&open_id, window, cx),
+                    ))
+                    .when(
+                        record.mode == "run"
+                            && record.status != "done"
+                            && record.status != "running",
+                        |d| {
+                            d.child(action(
+                                cx,
+                                ("run-resume", index),
+                                compact_resume,
+                                move |ui, window, cx| ui.resume_record(&resume_id, window, cx),
+                            ))
+                        },
+                    );
+                let card = if narrow {
+                    panel()
+                        .gap(px(8.))
+                        .p(px(12.))
+                        .child(
+                            row()
+                                .items_start()
+                                .w_full()
+                                .gap(px(10.))
+                                .child(icon_box)
+                                .child(info_col),
+                        )
+                        .child(row().w_full().justify_end().child(actions))
+                } else {
+                    panel().gap(px(0.)).p(px(12.)).child(
+                        row()
+                            .items_center()
+                            .w_full()
+                            .gap(px(10.))
+                            .child(icon_box)
+                            .child(info_col)
+                            .child(actions),
+                    )
+                };
                 body = body.child(card);
             }
         }

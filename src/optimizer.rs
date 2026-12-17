@@ -605,11 +605,12 @@ pub struct LiveTrial {
     pub pp: f64,
     pub ctx: u64,
     pub elapsed: u64,
+    pub ttft_ms: Option<f64>,
 }
 
 pub fn parse_trial_line(line: &str) -> Option<LiveTrial> {
     let re = Regex::new(
-        r"^\[(t\d+)\]\s+(\S+)\s+tg=([0-9]+(?:\.[0-9]+)?)\s+pp=([0-9]+(?:\.[0-9]+)?)\s+ctx=(\d+)\s+\((\d+)s\)",
+        r"^\[(t\d+)\]\s+(\S+)\s+tg=([0-9]+(?:\.[0-9]+)?)\s+pp=([0-9]+(?:\.[0-9]+)?)\s+ctx=(\d+)\s+\((\d+)s\)(?:\s+ttft=([0-9]+(?:\.[0-9]+)?)ms)?",
     )
     .ok()?;
     let caps = re.captures(line.trim())?;
@@ -620,7 +621,15 @@ pub fn parse_trial_line(line: &str) -> Option<LiveTrial> {
         pp: caps.get(4)?.as_str().parse().ok()?,
         ctx: caps.get(5)?.as_str().parse().ok()?,
         elapsed: caps.get(6)?.as_str().parse().ok()?,
+        ttft_ms: caps.get(7).and_then(|m| m.as_str().parse().ok()),
     })
+}
+
+pub fn ttft_ms_of(trial: &Value) -> Option<f64> {
+    trial
+        .get("ttft_ms")
+        .and_then(|value| value.as_f64())
+        .filter(|value| *value > 0.0)
 }
 
 pub fn ordered_use_cases<I>(keys: I) -> Vec<String>
@@ -1441,6 +1450,11 @@ mod tests {
         assert_eq!(trial.pp, 1250.0);
         assert_eq!(trial.ctx, 131072);
         assert_eq!(trial.elapsed, 17);
+        assert_eq!(trial.ttft_ms, None);
+
+        let server = parse_trial_line("[t002] OK tg=45.0 pp=0.0 ctx=65536 (8s) ttft=123.4ms")
+            .expect("server trial line should parse");
+        assert_eq!(server.ttft_ms, Some(123.4));
 
         let failed = parse_trial_line("[t12] FAIL tg=0 pp=0 ctx=8192 (3s)").unwrap();
         assert_eq!(failed.id, "t12");
@@ -1449,6 +1463,13 @@ mod tests {
         assert!(parse_trial_line("probing machine").is_none());
         assert!(parse_trial_line("[t001] OK tg=bad pp=1 ctx=1 (1s)").is_none());
         assert!(parse_trial_line("[t001] OK tg=1 pp=1 ctx=-1 (1s)").is_none());
+    }
+
+    #[test]
+    fn ttft_helper_ignores_missing_and_zero_values() {
+        assert_eq!(ttft_ms_of(&json!({"ttft_ms": 42.5})), Some(42.5));
+        assert_eq!(ttft_ms_of(&json!({"ttft_ms": 0.0})), None);
+        assert_eq!(ttft_ms_of(&json!({})), None);
     }
 
     #[test]

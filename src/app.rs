@@ -10,6 +10,7 @@ use crate::process::{self, ProcessEvent, StreamKind};
 use crate::settings::{self, RunRecord, Settings, WindowPlacement};
 use crate::state::*;
 use crate::theme::*;
+use crate::verify;
 use async_channel::{Receiver, Sender};
 use gpui::prelude::*;
 use gpui::*;
@@ -198,7 +199,7 @@ pub(crate) fn run() {
                     window.on_window_should_close(cx, move |window, cx| {
                         close_view.update(cx, |ui, _| {
                             ui.capture_window_bounds(window);
-                            let _ = ui.s.settings.save();
+                            let _ = ui.persist_settings();
                         });
                         true
                     });
@@ -258,8 +259,10 @@ impl Forge {
             inputs.insert(key, field);
         }
         let (events, rx) = async_channel::unbounded::<AppEvent>();
+        let saved_settings = settings.clone();
         let s = ForgeState {
             settings,
+            saved_settings,
             recent: settings::load_recent(),
             form: FormOptions::default(),
             page: Page::Setup,
@@ -318,7 +321,7 @@ impl Forge {
                     }
                     if ui.window_dirty {
                         ui.window_dirty = false;
-                        let _ = ui.s.settings.save();
+                        let _ = ui.persist_settings();
                     }
                     if ui.s.active_run.is_some() || ui.s.validating || changed {
                         cx.notify();
@@ -373,6 +376,20 @@ impl Forge {
         field_box(self.inputs[key].clone())
     }
 
+    pub fn field_inline(&self, key: &'static str) -> Div {
+        div().w_full().min_w_0().child(self.inputs[key].clone())
+    }
+
+    pub fn settings_dirty(&self) -> bool {
+        !self.s.settings.form_matches(&self.s.saved_settings)
+    }
+
+    fn persist_settings(&mut self) -> Result<(), String> {
+        self.s.settings.save().map_err(|e| e.to_string())?;
+        self.s.saved_settings = self.s.settings.clone();
+        Ok(())
+    }
+
     fn on_input(
         &mut self,
         key: &'static str,
@@ -408,7 +425,7 @@ impl Forge {
             InputEvent::Submit => match key {
                 "install-path" => self.validate_install(cx),
                 "models-dir" => {
-                    let _ = self.s.settings.save();
+                    let _ = self.persist_settings();
                     self.discover_models(cx);
                 }
                 "picker-path" => self.picker_browse(value, cx),
@@ -434,6 +451,82 @@ impl Forge {
 
     pub fn clear_notice(&mut self) {
         self.s.notice = None;
+    }
+
+    fn reset_verify(&mut self) {
+        self.s.verify = None;
+        self.s.verify_serial = self.s.verify_serial.wrapping_add(1);
+    }
+
+    pub fn verify_profile(&mut self, cx: &mut Context<Self>) {
+        if self.s.active_run.is_some() {
+            self.notice("Stop the active run before checking a profile.", true);
+            return;
+        }
+        if self.s.verify.as_ref().is_some_and(|verify| verify.running) {
+            return;
+        }
+        let Some(res) = self.s.result.as_ref() else {
+            self.notice("Open a result before checking a profile.", true);
+            return;
+        };
+        let Some(config_path) = res.config_path.clone() else {
+            self.notice("This result has no saved profile to check.", true);
+            return;
+        };
+        if !config_path.is_file() {
+            self.notice(
+                format!(
+                    "The saved profile no longer exists: {}",
+                    config_path.display()
+                ),
+                true,
+            );
+            return;
+        }
+        let Some(request) = res.request.clone() else {
+            self.notice(
+                "The saved run request is missing, so the profile cannot be checked.",
+                true,
+            );
+            return;
+        };
+        if let Err(e) = install::check_resume_paths(
+            &request.root_path(),
+            &request.model_path(),
+            &request.python_override,
+        ) {
+            self.notice(e, true);
+            return;
+        }
+        let root = request.root_path();
+        let python = install::resolve_python(&root, &request.python_override);
+        let script = match builtin_optimizer::ensure_extracted() {
+            Ok(extracted) => builtin_optimizer::verify_script_path(&extracted),
+            Err(e) => {
+                self.notice(
+                    format!("Could not unpack the built-in profile check: {e}"),
+                    true,
+                );
+                return;
+            }
+        };
+        self.s.verify_serial = self.s.verify_serial.wrapping_add(1);
+        let serial = self.s.verify_serial;
+        self.s.verify = Some(VerifyState {
+            serial,
+            running: true,
+            report: None,
+            error: None,
+        });
+        self.clear_notice();
+        self.notice("Checking the saved profile with 3 short prompts…", false);
+        let sender = self.events.clone();
+        std::thread::spawn(move || {
+            let result = verify::run(&python, &script, &root, &config_path);
+            let _ = sender.send_blocking(AppEvent::Verified { serial, result });
+        });
+        cx.notify();
     }
 
     pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -572,7 +665,7 @@ impl Forge {
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if let Err(e) = self.s.settings.save() {
+        if let Err(e) = self.persist_settings() {
             self.notice(format!("Could not save settings: {e}"), true);
         } else {
             let name = canonical
@@ -602,7 +695,7 @@ impl Forge {
                         if valid {
                             self.s.settings.root = root_string.clone();
                             self.set_input("install-path", &root_string, cx);
-                            if let Err(e) = self.s.settings.save() {
+                            if let Err(e) = self.persist_settings() {
                                 self.notice(format!("Could not save settings: {e}"), true);
                             }
                             if was_setup {
@@ -698,6 +791,35 @@ impl Forge {
                         self.finish_run(code, cancelled, stdout, cx);
                     }
                 }
+            }
+            AppEvent::Verified { serial, result } => {
+                if self.s.verify.as_ref().map(|verify| verify.serial) != Some(serial) {
+                    return;
+                }
+                if let Some(verify) = self.s.verify.as_mut() {
+                    verify.running = false;
+                    match result {
+                        Ok(report) => {
+                            verify.report = Some(report);
+                            verify.error = None;
+                        }
+                        Err(e) => {
+                            verify.report = None;
+                            verify.error = Some(e);
+                        }
+                    }
+                }
+                let error = self
+                    .s
+                    .verify
+                    .as_ref()
+                    .and_then(|verify| verify.error.clone());
+                if let Some(error) = error {
+                    self.notice(format!("Profile check failed: {error}"), true);
+                } else {
+                    self.notice("Profile check finished.", false);
+                }
+                cx.notify();
             }
         }
     }
@@ -812,6 +934,7 @@ impl Forge {
         let result = artifacts::load_result(&run_dir, Some(updated));
         self.s.show_log = status != "done";
         self.s.selected_trial = None;
+        self.reset_verify();
         self.s.result = Some(result);
         self.s.page = Page::Result;
         if status == "done" {
@@ -832,6 +955,13 @@ impl Forge {
 
     pub fn request_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_notice();
+        if self.s.verify.as_ref().is_some_and(|verify| verify.running) {
+            self.notice(
+                "Wait for the profile check to finish before starting a run.",
+                true,
+            );
+            return;
+        }
         let root_ok = self.s.report.as_ref().is_some_and(|r| {
             install::report_matches(r, &self.s.settings.root, &self.s.settings.python)
         });
@@ -842,11 +972,10 @@ impl Forge {
             );
             return;
         }
-        let Some(model) = self.selected_model() else {
+        if self.selected_model().is_none() {
             self.notice("Choose a .basalt model pack first.", true);
             return;
-        };
-        let _ = model;
+        }
         if let Err(e) = optimizer::validate_options(&self.s.form) {
             self.notice(e, true);
             return;
@@ -984,6 +1113,7 @@ impl Forge {
         });
         self.s.result = None;
         self.s.selected_trial = None;
+        self.reset_verify();
         self.s.show_log = false;
         self.s.active_run = Some(ActiveRun {
             id: request.id.clone(),
@@ -1037,6 +1167,13 @@ impl Forge {
 
     pub fn resume_record(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_notice();
+        if self.s.verify.as_ref().is_some_and(|verify| verify.running) {
+            self.notice(
+                "Wait for the profile check to finish before resuming a run.",
+                true,
+            );
+            return;
+        }
         if self.s.active_run.is_some() {
             self.notice("Stop the current run before resuming another.", true);
             return;
@@ -1093,6 +1230,7 @@ impl Forge {
         let result = artifacts::load_result(Path::new(&dir), Some(record));
         self.s.show_log = result.status != "done";
         self.s.selected_trial = None;
+        self.reset_verify();
         self.s.result = Some(result);
         self.s.page = Page::Result;
         window.focus(&self.focus);
@@ -1111,26 +1249,6 @@ impl Forge {
                     p
                 } else {
                     picker::home_path()
-                }
-            }
-            PickerMode::Model => {
-                let configured = PathBuf::from(&self.s.settings.models_dir);
-                let last = PathBuf::from(&self.s.settings.last_model_dir);
-                if configured.is_dir() {
-                    configured
-                } else if last.is_dir() {
-                    last
-                } else {
-                    let models = PathBuf::from(&self.s.settings.root).join("models");
-                    if models.is_dir() {
-                        models
-                    } else if let Some(parent) = PathBuf::from(&self.s.settings.model_path).parent()
-                        && parent.is_dir()
-                    {
-                        parent.to_path_buf()
-                    } else {
-                        picker::home_path()
-                    }
                 }
             }
             PickerMode::ModelsFolder => {
@@ -1243,14 +1361,6 @@ impl Forge {
         });
         let selected = self.s.picker.selected_file.clone();
         let path = match mode {
-            PickerMode::Model => match selected {
-                Some(p) => p,
-                None => {
-                    self.s.picker.error = Some("Choose a .basalt file.".into());
-                    cx.notify();
-                    return;
-                }
-            },
             PickerMode::Install => selected.or(current).unwrap_or_default(),
             PickerMode::ModelsFolder | PickerMode::OutputFolder => current.unwrap_or_default(),
         };
@@ -1260,15 +1370,11 @@ impl Forge {
             return;
         }
         match mode {
-            PickerMode::Model => {
-                self.s.modal = None;
-                self.select_model(&path, window, cx);
-            }
             PickerMode::OutputFolder => {
                 self.s.settings.runs_dir = path.clone();
                 let _ = fs::create_dir_all(Path::new(&path));
-                match self.s.settings.save() {
-                    Ok(()) => self.notice(format!("Runs folder set to {path}"), false),
+                match self.persist_settings() {
+                    Ok(()) => self.notice(format!("Output folder set to {path}"), false),
                     Err(e) => self.notice(format!("Could not save settings: {e}"), true),
                 }
                 self.s.modal = None;
@@ -1278,7 +1384,7 @@ impl Forge {
             PickerMode::ModelsFolder => {
                 self.s.settings.models_dir = path.clone();
                 self.set_input("models-dir", &path, cx);
-                match self.s.settings.save() {
+                match self.persist_settings() {
                     Ok(()) => self.notice(format!("Models folder set to {path}"), false),
                     Err(e) => self.notice(format!("Could not save settings: {e}"), true),
                 }
@@ -1299,7 +1405,6 @@ impl Forge {
 
     pub fn picker_confirm_label(&self) -> &'static str {
         match self.s.picker.mode {
-            PickerMode::Model => "Use model",
             PickerMode::Install if self.s.picker.selected_file.is_some() => "Use this file",
             PickerMode::Install => "Use this folder",
             PickerMode::ModelsFolder | PickerMode::OutputFolder => "Use this folder",
@@ -1314,7 +1419,6 @@ impl Forge {
             .as_ref()
             .is_some_and(|l| l.error.is_none() && !l.path.is_empty());
         match self.s.picker.mode {
-            PickerMode::Model => self.s.picker.selected_file.is_some(),
             PickerMode::Install => listing_ok || self.s.picker.selected_file.is_some(),
             PickerMode::ModelsFolder | PickerMode::OutputFolder => listing_ok,
         }
@@ -1322,7 +1426,7 @@ impl Forge {
 
     pub fn save_settings(&mut self, cx: &mut Context<Self>) {
         let _ = fs::create_dir_all(Path::new(&self.s.settings.runs_dir));
-        match self.s.settings.save() {
+        match self.persist_settings() {
             Ok(()) => self.notice("Settings saved.", false),
             Err(e) => self.notice(format!("Could not save settings: {e}"), true),
         }
@@ -1376,6 +1480,13 @@ impl Forge {
             "noprune" => self.s.form.no_fit_prune = !self.s.form.no_fit_prune,
             "full" => self.s.form.full = !self.s.form.full,
             "advanced" => self.s.advanced_open = !self.s.advanced_open,
+            "install-details" => {
+                let open = self
+                    .s
+                    .install_details
+                    .unwrap_or_else(|| self.s.report.as_ref().is_some_and(|r| !r.valid));
+                self.s.install_details = Some(!open);
+            }
             _ => {}
         }
         cx.notify();
@@ -1386,14 +1497,14 @@ impl Render for Forge {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let window_width = window.viewport_size().width;
         let body = if self.s.page == Page::Setup {
-            self.setup_page(cx)
+            self.setup_page(window_width, cx)
         } else {
             let content = match self.s.page {
                 Page::Optimize => self.optimize_page(window_width, cx),
-                Page::Run => self.run_page(cx),
+                Page::Run => self.run_page(window_width, cx),
                 Page::Result => self.result_page(window_width, cx),
-                Page::Runs => self.runs_page(cx),
-                Page::Settings => self.settings_page(cx),
+                Page::Runs => self.runs_page(window_width, cx),
+                Page::Settings => self.settings_page(window_width, cx),
                 Page::Setup => unreachable!(),
             };
             row()
@@ -1441,11 +1552,11 @@ impl Render for Forge {
                     .px(px(14.))
                     .py(px(10.))
                     .rounded(px(8.))
-                    .bg(rgb(0x1c1e22))
+                    .bg(rgb(CARD))
                     .border_1()
-                    .border_color(rgb(color))
+                    .border_color(rgba((color << 8) | 0x59))
                     .occlude()
-                    .child(label(notice.text.clone(), 13.5, FG).flex_1())
+                    .child(label(notice.text.clone(), 13., SOFT).flex_1())
                     .child(action(
                         cx,
                         "notice-close",
@@ -1465,7 +1576,15 @@ impl Render for Forge {
 }
 
 pub fn content_padding(width: Pixels) -> Pixels {
-    if width < px(720.) { px(16.) } else { px(32.) }
+    if width < px(720.) {
+        px(16.)
+    } else if width < px(1100.) {
+        px(20.)
+    } else if width < px(1440.) {
+        px(28.)
+    } else {
+        px(32.)
+    }
 }
 
 pub fn window_is_narrow(width: Pixels) -> bool {
@@ -1485,7 +1604,7 @@ impl Forge {
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(1000.))
+                        .max_w(px(1440.))
                         .px(content_padding(width))
                         .py(px(24.))
                         .child(child),
@@ -1515,9 +1634,9 @@ impl Forge {
                             .font_family("BasaltSemibold")
                             .line_height(px(36.)),
                     )
-                    .child(label(detail, 14., SOFT)),
+                    .child(label(detail, 14., SOFT).w_full().min_w_0()),
             )
-            .when_some(right, |d, r| d.child(r))
+            .when_some(right, |d, r| d.child(div().flex_none().child(r)))
     }
 }
 
@@ -1705,8 +1824,9 @@ mod tests {
             }
         }
         let expected: BTreeSet<String> = [
-            "bolt", "bulb", "check", "clock", "file", "folder", "gear", "play", "search",
-            "sliders", "up", "x",
+            "bolt", "bulb", "check", "chevron", "clock", "copy", "corners", "down", "file",
+            "folder", "gear", "grid", "layers", "play", "search", "sliders", "sparkle", "stream",
+            "up", "users", "x",
         ]
         .into_iter()
         .map(String::from)

@@ -81,6 +81,13 @@ impl Settings {
     pub fn save_to(&self, path: &Path) -> Result<()> {
         write_json_atomic(path, self)
     }
+
+    pub fn form_matches(&self, other: &Settings) -> bool {
+        self.root == other.root
+            && self.python == other.python
+            && self.models_dir == other.models_dir
+            && self.runs_dir == other.runs_dir
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

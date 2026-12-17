@@ -6,7 +6,7 @@ use crate::theme::*;
 use gpui::prelude::*;
 use gpui::*;
 
-pub fn checklist(report: &InstallReport) -> Div {
+pub fn check_rows(report: &InstallReport) -> Div {
     let mut rows = col().w_full().gap(px(0.));
     for check in &report.checks {
         let color = status_color(check.status);
@@ -22,7 +22,7 @@ pub fn checklist(report: &InstallReport) -> Div {
                 .gap(px(10.))
                 .py(px(9.))
                 .border_b_1()
-                .border_color(rgba(0xffffff0a))
+                .border_color(rgba(DIVIDER))
                 .child(
                     icon(icon_name)
                         .size(px(15.))
@@ -35,12 +35,25 @@ pub fn checklist(report: &InstallReport) -> Div {
                         .min_w_0()
                         .gap(px(1.))
                         .child(label(check.label.clone(), 13.5, FG).font_family("BasaltMedium"))
-                        .child(label(check.detail.clone(), 12.5, SOFT)),
+                        .child(label(check.detail.clone(), 12.5, SOFT).w_full().min_w_0()),
                 ),
         );
     }
-    let mut card_box = panel();
-    card_box = card_box
+    if !report.errors.is_empty() {
+        rows = rows.child(
+            col().w_full().gap(px(5.)).pt(px(6.)).children(
+                report
+                    .errors
+                    .iter()
+                    .map(|err| label(err.clone(), 13., RED).line_height(px(19.))),
+            ),
+        );
+    }
+    rows
+}
+
+pub fn checklist(report: &InstallReport) -> Div {
+    panel()
         .child(
             row()
                 .w_full()
@@ -50,30 +63,16 @@ pub fn checklist(report: &InstallReport) -> Div {
                         .font_family("BasaltSemibold")
                         .flex_1(),
                 )
-                .when(report.valid, |d| {
-                    d.child(label("READY", 11.5, GREEN).font_family("BasaltMedium"))
-                })
+                .when(report.valid, |d| d.child(status_badge("READY", GREEN)))
                 .when(!report.valid, |d| {
-                    d.child(label("NEEDS ATTENTION", 11.5, RED).font_family("BasaltMedium"))
+                    d.child(status_badge("NEEDS ATTENTION", RED))
                 }),
         )
-        .child(rows);
-    if !report.errors.is_empty() {
-        card_box = card_box.child(
-            col().w_full().gap(px(5.)).pt(px(6.)).children(
-                report
-                    .errors
-                    .iter()
-                    .map(|err| label(err.clone(), 13., RED).line_height(px(19.))),
-            ),
-        );
-    }
-    card_box
+        .child(check_rows(report))
 }
 
 impl Forge {
-    pub fn setup_page(&self, cx: &Context<Self>) -> Div {
-        let width = px(1280.);
+    pub fn setup_page(&self, width: Pixels, cx: &Context<Self>) -> Div {
         let report = self.s.report.as_ref();
         let valid = report.is_some_and(|r| {
             crate::install::report_matches(r, &self.s.settings.root, &self.s.settings.python)
@@ -113,9 +112,9 @@ impl Forge {
         body = body
             .child(
                 row()
-                    .gap(px(9.))
-                    .child(icon("bolt").size(px(22.)).text_color(rgb(ACCENT)))
-                    .child(label("BASALT FORGE", 13., ACCENT).font_family("BasaltSemibold")),
+                    .gap(px(8.))
+                    .child(icon("bolt").size(px(20.)).text_color(rgb(FG)))
+                    .child(label("BASALT FORGE", 12., SECOND).font_family("BasaltSemibold")),
             )
             .child(
                 label("Choose your Basalt install.", 38., FG)
@@ -125,8 +124,8 @@ impl Forge {
             .child(
                 label(
                     "Select the Basalt folder, its tools folder, or the basalt binary. Forge uses that install's engine tools and its built-in optimizer to build a tuned profile for this machine.",
-                    16.5,
-                    0xaab3ba,
+                    16.,
+                    SECOND,
                 )
                 .max_w(px(760.)),
             );
@@ -188,7 +187,7 @@ impl Forge {
                     .child(
                         row()
                             .gap(px(10.))
-                            .child(icon("clock").size(px(18.)).text_color(rgb(ACCENT)))
+                            .child(icon("clock").size(px(16.)).text_color(rgb(SECOND)))
                             .child(label(
                                 "Checking the Basalt install and running its self-tests…",
                                 14.5,
@@ -206,10 +205,9 @@ impl Forge {
         if let Some(err) = &self.s.install_error {
             body = body.child(
                 panel()
-                    .border_color(rgb(0x6b3530))
-                    .child(
-                        label("Could not use this path", 15.5, RED).font_family("BasaltSemibold"),
-                    )
+                    .bg(rgba(0xef80740d))
+                    .border_color(rgba(0xef80744d))
+                    .child(label("Could not use this path", 15., RED).font_family("BasaltSemibold"))
                     .child(label(err.clone(), 13.5, SOFT)),
             );
         }
@@ -259,7 +257,7 @@ impl Forge {
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(920.))
+                        .max_w(px(1000.))
                         .px(content_padding(width).max(px(24.)))
                         .py(px(42.))
                         .child(body),

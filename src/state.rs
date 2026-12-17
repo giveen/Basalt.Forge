@@ -5,6 +5,8 @@ use crate::optimizer::{FormOptions, LiveTrial, RunRequest};
 use crate::picker::{Listing, PickerMode};
 use crate::process::{ChildControl, ProcessEvent};
 use crate::settings::{RunRecord, Settings};
+use crate::verify::VerifyReport;
+use gpui::ScrollHandle;
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Instant;
@@ -77,6 +79,14 @@ pub struct ActiveRun {
 }
 
 #[derive(Clone, Debug)]
+pub struct VerifyState {
+    pub serial: u64,
+    pub running: bool,
+    pub report: Option<VerifyReport>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
 pub struct Notice {
     pub text: String,
     pub error: bool,
@@ -101,11 +111,16 @@ pub enum AppEvent {
         run_id: String,
         event: ProcessEvent,
     },
+    Verified {
+        serial: u64,
+        result: Result<VerifyReport, String>,
+    },
 }
 
 pub struct ForgeState {
     pub page: Page,
     pub settings: Settings,
+    pub saved_settings: Settings,
     pub report: Option<InstallReport>,
     pub validating: bool,
     pub validate_serial: u64,
@@ -113,12 +128,16 @@ pub struct ForgeState {
     pub models: Vec<ModelPack>,
     pub models_serial: u64,
     pub models_root: String,
+    pub models_scroll: ScrollHandle,
     pub form: FormOptions,
     pub advanced_open: bool,
+    pub install_details: Option<bool>,
     pub recent: Vec<RunRecord>,
     pub active_run: Option<ActiveRun>,
     pub result: Option<ResultData>,
     pub selected_trial: Option<(String, Value)>,
+    pub verify: Option<VerifyState>,
+    pub verify_serial: u64,
     pub show_log: bool,
     pub notice: Option<Notice>,
     pub modal: Option<Modal>,
@@ -131,6 +150,7 @@ impl Default for ForgeState {
         Self {
             page: Page::Setup,
             settings: Settings::default(),
+            saved_settings: Settings::default(),
             report: None,
             validating: false,
             validate_serial: 0,
@@ -138,12 +158,16 @@ impl Default for ForgeState {
             models: Vec::new(),
             models_serial: 0,
             models_root: String::new(),
+            models_scroll: ScrollHandle::new(),
             form: FormOptions::default(),
             advanced_open: false,
+            install_details: None,
             recent: Vec::new(),
             active_run: None,
             result: None,
             selected_trial: None,
+            verify: None,
+            verify_serial: 0,
             show_log: false,
             notice: None,
             modal: None,

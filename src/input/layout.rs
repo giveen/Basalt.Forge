@@ -186,7 +186,7 @@ impl Layout {
             if input.read_only && pos.y + height >= self.bounds.top() {
                 let value: SharedString = (index + 1).to_string().into();
                 let mut run = window.text_style().to_run(value.len());
-                run.color = rgb(0x74777e).into();
+                run.color = rgb(0x858f98).into();
                 let number =
                     window
                         .text_system()
@@ -212,7 +212,7 @@ impl Layout {
                     pos + point(px(0.), px(1.)),
                     size(CARET, self.height - px(2.)),
                 ),
-                rgb(0xe9eaec),
+                rgb(0xf0f2f4),
             ));
         }
     }
@@ -241,7 +241,7 @@ impl DisplayText {
         };
         let mut run = window.text_style().to_run(value.len());
         if placeholder {
-            run.color = rgb(0x74777e).into();
+            run.color = rgb(0x858f98).into();
         }
         let mut runs = vec![];
         if let Some(marked) = &input.buffer.marked {

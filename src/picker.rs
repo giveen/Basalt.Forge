@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickerMode {
     Install,
-    Model,
     ModelsFolder,
     OutputFolder,
 }
@@ -70,7 +69,6 @@ pub fn list_dir(path: &Path, mode: PickerMode) -> Listing {
                 } else {
                     match mode {
                         PickerMode::Install => install_selectable(&name),
-                        PickerMode::Model => name.to_ascii_lowercase().ends_with(".basalt"),
                         PickerMode::ModelsFolder | PickerMode::OutputFolder => false,
                     }
                 };
@@ -189,20 +187,6 @@ mod tests {
         assert!(!install_names.contains("Pack.basalt"));
         assert!(!install_names.contains(".hidden-dir"));
 
-        let model = list_dir(root, PickerMode::Model);
-        let model_names = model
-            .entries
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(model_names, vec!["alpha", "Beta", "Pack.basalt"]);
-        let pack = model
-            .entries
-            .iter()
-            .find(|entry| entry.name == "Pack.basalt")
-            .unwrap();
-        assert_eq!(pack.size, 4);
-
         let output = list_dir(root, PickerMode::OutputFolder);
         let output_names = output
             .entries
@@ -218,18 +202,19 @@ mod tests {
             .map(|entry| entry.name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(models_folder_names, vec!["alpha", "Beta"]);
+        assert!(!models_folder_names.contains(&"Pack.basalt"));
     }
 
     #[test]
     fn picker_reports_missing_and_file_paths() {
         let temp = Temp::new("errors");
-        let missing = list_dir(&temp.path().join("nope"), PickerMode::Model);
+        let missing = list_dir(&temp.path().join("nope"), PickerMode::ModelsFolder);
         assert!(missing.error.unwrap().contains("Could not open"));
         assert!(missing.entries.is_empty());
 
         let file = temp.path().join("plain.txt");
         fs::write(&file, b"x").unwrap();
-        let listing = list_dir(&file, PickerMode::Model);
+        let listing = list_dir(&file, PickerMode::ModelsFolder);
         assert!(listing.error.unwrap().contains("is not a folder"));
         assert!(listing.parent.is_some());
     }

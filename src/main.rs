@@ -15,6 +15,7 @@ mod process;
 mod settings;
 mod state;
 mod theme;
+mod verify;
 #[cfg(target_os = "linux")]
 mod x11_position;
 

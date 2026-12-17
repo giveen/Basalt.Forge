@@ -84,6 +84,8 @@ def format_terminal_report(
         if metric_key == "agg_tps" and baseline.expected_decode_tps > 0:
             pct_str = f"  (single-stream ref: {baseline.expected_decode_tps:.1f} t/s)"
         extra = f"  agg={t['agg_tps']:.1f} t/s  min_stream={t['min_stream_tps']:.1f} t/s" if "agg_tps" in t else ""
+        if t.get("ttft_ms") is not None:
+            extra += f"  ttft={float(t['ttft_ms']):.1f} ms"
         lines.append(f"\n### {label}")
         lines.append(f"  tg={tg:.1f} t/s  pp={pp:.1f} t/s  ctx={ctx}{extra}{pct_str}")
         lines.append(f"  config: {json.dumps(cfg, sort_keys=True)}")
@@ -156,12 +158,15 @@ def write_html_report(
     rows_html = []
     for t in trials:
         cfg = html.escape(json.dumps(t.get("config") or {}, sort_keys=True))
+        ttft = t.get("ttft_ms")
+        ttft_html = f"{float(ttft):.1f}" if ttft is not None else "—"
         rows_html.append(
             f"<tr><td>{html.escape(str(t.get('trial_id', '')))}</td>"
             f"<td>{html.escape(str(t.get('status', '')))}</td>"
             f"<td>{float(t.get('tg_tps', 0) or 0):.1f}</td>"
             f"<td>{float(t.get('agg_tps', 0) or 0):.1f}</td>"
             f"<td>{float(t.get('pp_tps', 0) or 0):.1f}</td>"
+            f"<td>{ttft_html}</td>"
             f"<td>{int(t.get('context', 0) or 0)}</td>"
             f"<td><code>{cfg}</code></td></tr>"
         )
@@ -194,7 +199,7 @@ code {{ color: #a5f3fc; }}
 {effects_svg}
 <h2>All Trials ({len(trials)})</h2>
 <table>
-<thead><tr><th>Trial</th><th>Status</th><th>tg t/s</th><th>agg t/s</th><th>pp t/s</th><th>Context</th><th>Config</th></tr></thead>
+<thead><tr><th>Trial</th><th>Status</th><th>tg t/s</th><th>agg t/s</th><th>pp t/s</th><th>TTFT ms</th><th>Context</th><th>Config</th></tr></thead>
 <tbody>{"".join(rows_html)}</tbody>
 </table>
 </body>

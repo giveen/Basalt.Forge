@@ -1,27 +1,127 @@
 use crate::app::{Forge, window_is_narrow};
 use crate::optimizer::{Ceiling, Goal, KvFloor, Mode};
-use crate::picker::PickerMode;
 use crate::settings::format_size;
 use crate::state::Page;
 use crate::theme::*;
 use gpui::prelude::*;
 use gpui::*;
 
+const MODEL_ROW_H: f32 = 44.0;
+const MODEL_ROW_GAP: f32 = 2.0;
+const MODEL_LIST_PAD: f32 = 8.0;
+const MODEL_LIST_H: f32 = 236.0;
+
+fn model_content_height(count: usize) -> f32 {
+    if count == 0 {
+        0.0
+    } else {
+        count as f32 * MODEL_ROW_H + (count - 1) as f32 * MODEL_ROW_GAP + MODEL_LIST_PAD
+    }
+}
+
+fn goal_icon(goal: Goal) -> &'static str {
+    match goal {
+        Goal::Auto => "sparkle",
+        Goal::Single => "stream",
+        Goal::MaxContext => "corners",
+        Goal::Agents => "layers",
+        Goal::MultiUser => "users",
+        Goal::All => "grid",
+    }
+}
+
+fn hardware_badges(summary: &str) -> Vec<String> {
+    summary
+        .split('·')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut text = part
+                .rfind(" (")
+                .and_then(|open| {
+                    part[open + 2..]
+                        .strip_suffix(')')
+                        .map(|size| format!("{} · {}", part[..open].trim(), size.trim()))
+                })
+                .unwrap_or_else(|| part.to_string());
+            if let Some(rest) = text.strip_prefix("driver ") {
+                text = format!("Driver {rest}");
+            }
+            text
+        })
+        .collect()
+}
+
+fn tiny_icon_button(name: &'static str) -> Div {
+    row()
+        .size(px(22.))
+        .justify_center()
+        .rounded(px(5.))
+        .bg(rgb(WELL))
+        .border_1()
+        .border_color(rgba(BORDER_SUBTLE))
+        .hover(|d| d.bg(rgb(HOVER)))
+        .child(icon(name).size(px(12.)))
+}
+
 fn goal_chip(cx: &Context<Forge>, index: usize, goal: Goal, selected: bool) -> Stateful<Div> {
     let chip = col()
-        .w(px(160.))
-        .flex_none()
-        .gap(px(2.))
+        .flex_1()
+        .min_w_0()
+        .h(px(86.))
+        .gap(px(6.))
         .p(px(10.))
         .rounded(px(8.))
-        .bg(rgb(if selected { 0x2b211b } else { FIELD }))
+        .bg(if selected {
+            rgba(0xff7a3d10)
+        } else {
+            rgb(WELL)
+        })
         .border_1()
-        .border_color(rgb(if selected { ACCENT } else { 0x2d3036 }))
-        .hover(|d| d.border_color(rgb(if selected { ACCENT } else { 0x4a4d55 })))
+        .border_color(if selected {
+            rgba(0xff7a3d99)
+        } else {
+            rgba(BORDER)
+        })
+        .when(selected, |d| {
+            d.shadow(vec![BoxShadow {
+                color: rgba(0xff7a3d26).into(),
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(10.),
+                spread_radius: px(0.),
+            }])
+        })
+        .hover(|d| {
+            d.border_color(if selected {
+                rgb(ACCENT)
+            } else {
+                rgba(BORDER_STRONG)
+            })
+        })
         .child(
-            label(goal.label(), 13.5, if selected { FG } else { SOFT }).font_family("BasaltMedium"),
+            row()
+                .w_full()
+                .min_w_0()
+                .gap(px(8.))
+                .child(
+                    icon(goal_icon(goal))
+                        .size(px(15.))
+                        .text_color(rgb(if selected { ACCENT } else { MUTED })),
+                )
+                .child(
+                    label(goal.label(), 13., if selected { FG } else { SOFT })
+                        .font_family("BasaltMedium")
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                ),
         )
-        .child(label(goal.hint(), 11.5, MUTED).line_height(px(16.)));
+        .child(
+            label(goal.hint(), 11., MUTED)
+                .line_height(px(15.))
+                .w_full()
+                .min_w_0(),
+        );
     action(cx, ("goal", index), chip, move |ui, _, cx| {
         ui.set_form_goal(goal, cx);
     })
@@ -37,16 +137,26 @@ fn mode_chip(cx: &Context<Forge>, index: usize, mode: Mode, selected: bool) -> S
         .w(px(184.))
         .flex_none()
         .gap(px(3.))
-        .p(px(11.))
-        .rounded(px(8.))
-        .bg(rgb(if selected { 0x2b211b } else { FIELD }))
+        .p(px(10.))
+        .rounded(px(7.))
+        .bg(if selected {
+            rgba(0xff7a3d1a)
+        } else {
+            rgb(WELL)
+        })
         .border_1()
-        .border_color(rgb(if selected { ACCENT } else { 0x2d3036 }))
-        .hover(|d| d.border_color(rgb(if selected { ACCENT } else { 0x4a4d55 })))
+        .border_color(if selected { rgb(ACCENT) } else { rgba(BORDER) })
+        .hover(|d| {
+            d.border_color(if selected {
+                rgb(ACCENT)
+            } else {
+                rgba(BORDER_STRONG)
+            })
+        })
         .child(
-            label(mode.label(), 13.5, if selected { FG } else { SOFT }).font_family("BasaltMedium"),
+            label(mode.label(), 13., if selected { FG } else { SOFT }).font_family("BasaltMedium"),
         )
-        .child(label(hint, 11.5, MUTED).line_height(px(16.)));
+        .child(label(hint, 11., MUTED).line_height(px(16.)));
     action(cx, ("mode", index), chip, move |ui, _, cx| {
         ui.set_form_mode(mode, cx);
     })
@@ -60,14 +170,18 @@ fn choice_chip(
     handler: impl Fn(&mut Forge, &mut Context<Forge>) + 'static,
 ) -> Stateful<Div> {
     let chip = row()
-        .h(px(30.))
-        .px(px(10.))
-        .rounded(px(7.))
-        .bg(rgb(if selected { 0x2b211b } else { FIELD }))
+        .h(px(28.))
+        .px(px(9.))
+        .rounded(px(6.))
+        .bg(if selected {
+            rgba(0xff7a3d1a)
+        } else {
+            rgb(WELL)
+        })
         .border_1()
-        .border_color(rgb(if selected { ACCENT } else { 0x2d3036 }))
+        .border_color(if selected { rgb(ACCENT) } else { rgba(BORDER) })
         .text_color(rgb(if selected { FG } else { SOFT }))
-        .text_size(px(12.5))
+        .text_size(px(12.))
         .child(title);
     action(cx, id, chip, move |ui, _, cx| handler(ui, cx))
 }
@@ -88,9 +202,13 @@ fn checkbox_row(
                 .size(px(17.))
                 .justify_center()
                 .rounded(px(4.))
-                .bg(rgb(if checked { ACCENT } else { FIELD }))
+                .bg(rgb(if checked { ACCENT } else { WELL }))
                 .border_1()
-                .border_color(rgb(if checked { ACCENT } else { 0x3a3d44 }))
+                .border_color(if checked {
+                    rgb(ACCENT)
+                } else {
+                    rgba(BORDER_STRONG)
+                })
                 .when(checked, |d| {
                     d.child(icon("check").size(px(12.)).text_color(rgb(0x111111)))
                 }),
@@ -128,20 +246,38 @@ fn field_pair(
         )
 }
 
-fn summary_row(name: &'static str, value: impl Into<SharedString>, color: u32) -> Div {
-    row()
-        .items_start()
+fn summary_row(
+    name: &'static str,
+    value: impl Into<SharedString>,
+    color: u32,
+    monospace: bool,
+) -> Div {
+    let value = if monospace {
+        mono(value, 12., color)
+    } else {
+        label(value, 12.5, color)
+    };
+    col()
         .w_full()
-        .justify_between()
-        .gap(px(12.))
+        .min_w_0()
+        .gap(px(1.))
         .py(px(6.))
         .border_b_1()
-        .border_color(rgba(0xffffff0a))
-        .child(label(name, 12.5, MUTED).flex_none())
-        .child(label(value, 12.5, color).min_w_0().truncate().text_right())
+        .border_color(rgba(DIVIDER))
+        .child(label(name, 12., MUTED))
+        .child(value.w_full().min_w_0())
 }
 
 impl Forge {
+    fn scroll_models(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let content = model_content_height(self.s.models.len());
+        let max = (content - MODEL_LIST_H).max(0.0);
+        let current = -f32::from(self.s.models_scroll.offset().y);
+        let next = (current + delta).clamp(0.0, max);
+        self.s.models_scroll.set_offset(point(px(0.), px(-next)));
+        cx.notify();
+    }
+
     pub fn optimize_page(&self, width: Pixels, cx: &Context<Self>) -> Div {
         let s = &self.s;
         let form = &s.form;
@@ -150,24 +286,39 @@ impl Forge {
             .as_ref()
             .map(|m| format!("{} · {}", m.name, format_size(m.size)))
             .unwrap_or_else(|| "Choose a model pack and goal.".into());
-        let right = self
-            .s
-            .report
-            .as_ref()
-            .filter(|r| crate::install::report_matches(r, &s.settings.root, &s.settings.python))
-            .map(|r| {
-                status_pill(
-                    if r.live_ready {
-                        "INSTALL READY"
-                    } else {
-                        "NO BENCH TOOL"
-                    },
-                    if r.live_ready { GREEN } else { AMBER },
-                )
-                .into_any_element()
-            });
-        let header = self.page_header("Optimize a profile", model_title, right);
+        let header = self.page_header("Optimize a profile", model_title, None);
         let narrow = window_is_narrow(width);
+        let blocker = if s.report.as_ref().is_none_or(|r| {
+            !crate::install::report_matches(r, &s.settings.root, &s.settings.python)
+        }) {
+            Some("Check the Basalt install in Settings.".to_string())
+        } else if selected.is_none() {
+            Some("Choose a model pack.".to_string())
+        } else if let Err(err) = crate::optimizer::validate_options(form) {
+            Some(err)
+        } else if form.mode == Mode::Run && !s.report.as_ref().is_some_and(|r| r.live_ready) {
+            Some(
+                "Live runs need bin/basalt-bench. Use Instant profile or Preview plan.".to_string(),
+            )
+        } else {
+            None
+        };
+        let primary_label = match form.mode {
+            Mode::Instant => "Generate instant profile",
+            Mode::Plan => "Preview plan",
+            Mode::Run => "Run optimizer",
+        };
+        let start_control: AnyElement = if blocker.is_some() {
+            disabled_button(primary_label).into_any_element()
+        } else {
+            action(
+                cx,
+                "optimize-start",
+                primary_button(primary_label),
+                |ui, window, cx| ui.request_run(window, cx),
+            )
+            .into_any_element()
+        };
 
         // Model card
         let mut model_panel = panel();
@@ -178,18 +329,7 @@ impl Forge {
                     .gap(px(8.))
                     .w_full()
                     .flex_wrap()
-                    .child(action(
-                        cx,
-                        "model-browse",
-                        secondary_button("Browse for .basalt"),
-                        |ui, window, cx| ui.open_picker(PickerMode::Model, window, cx),
-                    ))
-                    .child(action(
-                        cx,
-                        "model-models-dir",
-                        secondary_button("Models folder"),
-                        |ui, window, cx| ui.open_picker(PickerMode::ModelsFolder, window, cx),
-                    ))
+                    .child(start_control)
                     .child(action(
                         cx,
                         "model-rescan",
@@ -199,106 +339,151 @@ impl Forge {
             );
         if !s.settings.models_dir.is_empty() {
             model_panel = model_panel.child(
-                label(
+                mono(
                     format!("Models folder: {}", s.settings.models_dir),
-                    11.5,
+                    11.,
                     MUTED,
                 )
-                .font_family("Geist Mono")
                 .truncate(),
             );
         }
-        if let Some(model) = &selected {
-            model_panel = model_panel.child(
-                row()
-                    .w_full()
-                    .gap(px(10.))
-                    .p(px(10.))
-                    .rounded(px(8.))
-                    .bg(rgb(0x1b2420))
-                    .border_1()
-                    .border_color(rgb(0x2d4a3b))
-                    .child(icon("check").size(px(16.)).text_color(rgb(GREEN)))
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(1.))
-                            .child(
-                                label(model.name.clone(), 13.5, FG)
-                                    .font_family("BasaltMedium")
-                                    .truncate(),
-                            )
-                            .child(
-                                label(model.path.clone(), 11.5, MUTED)
-                                    .font_family("Geist Mono")
-                                    .truncate(),
-                            ),
-                    )
-                    .child(label(format_size(model.size), 12., SOFT)),
-            );
-        } else {
-            model_panel = model_panel.child(label(
-                "No model pack selected yet. Pick one below or browse for a .basalt file.",
-                13.,
-                MUTED,
-            ));
-        }
         if !s.models.is_empty() {
+            let count = s.models.len();
+            let content_h = model_content_height(count);
+            let scroll_max = (content_h - MODEL_LIST_H).max(0.0);
+            let scroll_off = (-f32::from(s.models_scroll.offset().y)).clamp(0.0, scroll_max);
+            let thumb_h = if scroll_max > 0.0 {
+                (MODEL_LIST_H * MODEL_LIST_H / content_h).max(28.0)
+            } else {
+                MODEL_LIST_H
+            };
+            let thumb_top = if scroll_max > 0.0 {
+                scroll_off / scroll_max * (MODEL_LIST_H - thumb_h)
+            } else {
+                0.0
+            };
+            let header = row()
+                .w_full()
+                .min_w_0()
+                .justify_between()
+                .gap(px(8.))
+                .child(label(
+                    format!("Found for this install ({count})"),
+                    12.,
+                    MUTED,
+                ))
+                .when(scroll_max > 0.0, |d| {
+                    d.child(
+                        row()
+                            .flex_none()
+                            .gap(px(4.))
+                            .child(action(
+                                cx,
+                                "models-scroll-up",
+                                tiny_icon_button("up"),
+                                |ui, _, cx| {
+                                    ui.scroll_models(-4.0 * (MODEL_ROW_H + MODEL_ROW_GAP), cx)
+                                },
+                            ))
+                            .child(action(
+                                cx,
+                                "models-scroll-down",
+                                tiny_icon_button("down"),
+                                |ui, _, cx| {
+                                    ui.scroll_models(4.0 * (MODEL_ROW_H + MODEL_ROW_GAP), cx)
+                                },
+                            )),
+                    )
+                });
+            let list = col()
+                .id("models-list")
+                .flex_1()
+                .min_w_0()
+                .max_h(px(MODEL_LIST_H))
+                .overflow_y_scroll()
+                .track_scroll(&s.models_scroll)
+                .gap(px(MODEL_ROW_GAP))
+                .p(px(4.))
+                .rounded(px(8.))
+                .bg(rgb(WELL))
+                .border_1()
+                .border_color(rgba(BORDER_SUBTLE))
+                .children(s.models.iter().enumerate().map(|(i, model)| {
+                    let is_selected = s.settings.model_path == model.path;
+                    let path = model.path.clone();
+                    let face = row()
+                        .flex_none()
+                        .w_full()
+                        .gap(px(10.))
+                        .px(px(10.))
+                        .h(px(MODEL_ROW_H))
+                        .rounded(px(7.))
+                        .when(is_selected, |d| {
+                            d.bg(rgba(0xff7a3d12))
+                                .border_1()
+                                .border_color(rgba(0xff7a3d59))
+                        })
+                        .hover(|d| d.bg(rgb(HOVER)))
+                        .child(
+                            icon(if is_selected { "check" } else { "file" })
+                                .size(px(14.))
+                                .text_color(rgb(if is_selected { ACCENT } else { MUTED })),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(
+                                    label(model.name.clone(), 13.5, FG)
+                                        .font_family("BasaltMedium")
+                                        .truncate(),
+                                )
+                                .child(mono(model.dir.clone(), 10.5, MUTED).truncate()),
+                        )
+                        .child(
+                            mono(
+                                format_size(model.size),
+                                11.,
+                                if is_selected { FG } else { SECOND },
+                            )
+                            .flex_none(),
+                        );
+                    action(cx, ("model-pick", i), face, move |ui, window, cx| {
+                        ui.select_model(&path, window, cx);
+                    })
+                }));
+            let scrollbar = div()
+                .w(px(6.))
+                .h(px(MODEL_LIST_H))
+                .flex_none()
+                .relative()
+                .rounded(px(3.))
+                .bg(rgb(0x111418))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(thumb_top))
+                        .w_full()
+                        .h(px(thumb_h))
+                        .rounded(px(3.))
+                        .bg(rgb(0x3a4149)),
+                );
             model_panel = model_panel.child(
-                col()
-                    .gap(px(6.))
-                    .child(label(
-                        format!("Found for this install ({})", s.models.len()),
-                        12.,
-                        MUTED,
-                    ))
-                    .child(
-                        col()
-                            .id("models-list")
-                            .w_full()
-                            .max_h(px(184.))
-                            .overflow_y_scroll()
-                            .gap(px(2.))
-                            .children(s.models.iter().enumerate().map(|(i, model)| {
-                                let is_selected = s.settings.model_path == model.path;
-                                let path = model.path.clone();
-                                let face = row()
-                                    .flex_none()
-                                    .w_full()
-                                    .gap(px(9.))
-                                    .px(px(9.))
-                                    .h(px(38.))
-                                    .rounded(px(7.))
-                                    .when(is_selected, |d| d.bg(rgb(0x1b2420)))
-                                    .hover(|d| d.bg(rgb(HOVER)))
-                                    .child(
-                                        icon(if is_selected { "check" } else { "file" })
-                                            .size(px(15.))
-                                            .text_color(rgb(if is_selected {
-                                                GREEN
-                                            } else {
-                                                0x74777e
-                                            })),
-                                    )
-                                    .child(
-                                        col()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(label(model.name.clone(), 13.5, FG).truncate())
-                                            .child(label(model.dir.clone(), 11., MUTED).truncate()),
-                                    )
-                                    .child(label(format_size(model.size), 11.5, SOFT));
-                                action(cx, ("model-pick", i), face, move |ui, window, cx| {
-                                    ui.select_model(&path, window, cx);
-                                })
-                            })),
-                    ),
+                col().w_full().gap(px(6.)).child(header).child(
+                    row()
+                        .w_full()
+                        .items_start()
+                        .gap(px(6.))
+                        .child(list)
+                        .when(scroll_max > 0.0, |d| d.child(scrollbar)),
+                ),
             );
         } else {
             model_panel = model_panel.child(label(
                 format!(
-                    "No .basalt packs found in {}. Set a models folder in Settings, put a pack in a models folder, or browse for one.",
+                    "No .basalt packs found in {}. Set a models folder in Settings or put a pack in a models folder.",
                     if s.settings.root.is_empty() { "the install" } else { &s.settings.root }
                 ),
                 12.5,
@@ -307,16 +492,21 @@ impl Forge {
         }
 
         // Goal card
+        let goal_grid = col()
+            .w_full()
+            .gap(px(8.))
+            .children(Goal::ALL.chunks(3).enumerate().map(|(row_index, chunk)| {
+                row()
+                    .w_full()
+                    .items_start()
+                    .gap(px(8.))
+                    .children(chunk.iter().enumerate().map(|(col_index, goal)| {
+                        goal_chip(cx, row_index * 3 + col_index, *goal, form.goal == *goal)
+                    }))
+            }));
         let goal_panel = panel()
             .child(section_title("Goal", "What the profile should be best at."))
-            .child(
-                row().w_full().flex_wrap().gap(px(8.)).children(
-                    Goal::ALL
-                        .iter()
-                        .enumerate()
-                        .map(|(i, goal)| goal_chip(cx, i, *goal, form.goal == *goal)),
-                ),
-            );
+            .child(goal_grid);
 
         // Mode and depth
         let mode_panel = panel()
@@ -383,8 +573,8 @@ impl Forge {
                 )
                 .child(label(
                     if s.advanced_open { "Hide" } else { "Show" },
-                    12.5,
-                    ACCENT,
+                    12.,
+                    SECOND,
                 )),
             |ui, _, cx| ui.toggle_bool("advanced", cx),
         ));
@@ -553,53 +743,7 @@ impl Forge {
             advanced = advanced.child(inner);
         }
 
-        // Output folder
-        let output_panel = panel()
-            .child(section_title(
-                "Output folder",
-                "Each run gets its own folder with the config, report and logs.",
-            ))
-            .child(
-                row()
-                    .gap(px(8.))
-                    .w_full()
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            mono(s.settings.runs_dir.clone(), 12., SOFT)
-                                .min_w_0()
-                                .truncate(),
-                        ),
-                    )
-                    .child(action(
-                        cx,
-                        "output-browse",
-                        secondary_button("Browse"),
-                        |ui, window, cx| ui.open_picker(PickerMode::OutputFolder, window, cx),
-                    )),
-            );
-        let _ = output_panel;
-
         // Summary card with validation
-        let blocker = if s.report.as_ref().is_none_or(|r| {
-            !crate::install::report_matches(r, &s.settings.root, &s.settings.python)
-        }) {
-            Some("Check the Basalt install in Settings.".to_string())
-        } else if selected.is_none() {
-            Some("Choose a model pack.".to_string())
-        } else if let Err(err) = crate::optimizer::validate_options(form) {
-            Some(err)
-        } else if form.mode == Mode::Run && !s.report.as_ref().is_some_and(|r| r.live_ready) {
-            Some(
-                "Live runs need bin/basalt-bench. Use Instant profile or Preview plan.".to_string(),
-            )
-        } else {
-            None
-        };
-        let primary_label = match form.mode {
-            Mode::Instant => "Generate instant profile",
-            Mode::Plan => "Preview plan",
-            Mode::Run => "Run optimizer",
-        };
         let install_line = s
             .report
             .as_ref()
@@ -621,26 +765,80 @@ impl Forge {
             .map(|r| r.doctor_summary.clone())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "Not checked".into());
-        let mut summary = panel();
-        summary = summary
-            .child(label("Run summary", 15.5, FG).font_family("BasaltSemibold"))
+        let install_ready = s.report.as_ref().is_some_and(|r| {
+            crate::install::report_matches(r, &s.settings.root, &s.settings.python)
+        });
+        let install_row = col()
+            .w_full()
+            .min_w_0()
+            .gap(px(3.))
+            .py(px(6.))
+            .border_b_1()
+            .border_color(rgba(DIVIDER))
+            .child(
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(label("Install", 12., MUTED))
+                    .child(status_badge(
+                        if install_ready {
+                            "READY"
+                        } else {
+                            "NOT CHECKED"
+                        },
+                        if install_ready { GREEN } else { AMBER },
+                    )),
+            )
+            .child(mono(install_line, 12., FG).w_full().min_w_0());
+        let machine_badges = hardware_badges(&hardware_line);
+        let machine_row = col()
+            .w_full()
+            .min_w_0()
+            .gap(px(6.))
+            .py(px(8.))
+            .child(label("Machine", 12., MUTED))
+            .child(
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(machine_badges.into_iter().map(spec_badge)),
+            );
+        let description = match form.mode {
+            Mode::Instant => "Uses the hardware probe and fit check. No benchmarks run.",
+            Mode::Plan => "Runs the system probe and builds the plan. No benchmarks run.",
+            Mode::Run => "Runs benchmarks on the GPU. This can take a long time.",
+        };
+        let summary_note = col()
+            .w_full()
+            .min_w_0()
+            .gap(px(6.))
+            .child(label(description, 12.5, MUTED).w_full().min_w_0())
+            .when_some(blocker, |d, blocker| {
+                d.child(label(blocker, 12.5, RED).w_full().min_w_0())
+            });
+        let summary = panel()
+            .gap(px(14.))
+            .child(
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(label("Run summary", 14., FG).font_family("BasaltSemibold"))
+                    .child(mono("TELEMETRY", 9., MUTED)),
+            )
             .child(
                 col()
                     .w_full()
-                    .child(summary_row(
-                        "Install",
-                        install_line,
-                        if s.report.as_ref().is_some_and(|r| {
-                            crate::install::report_matches(r, &s.settings.root, &s.settings.python)
-                        }) {
-                            GREEN
-                        } else {
-                            AMBER
-                        },
-                    ))
-                    .child(summary_row("Model", model_line, FG))
-                    .child(summary_row("Goal", form.goal.label(), FG))
-                    .child(summary_row("Mode", form.mode.label(), FG))
+                    .min_w_0()
+                    .child(install_row)
+                    .child(summary_row("Model", model_line, FG, true))
+                    .child(summary_row("Goal", form.goal.label(), FG, false))
+                    .child(summary_row("Mode", form.mode.label(), FG, false))
                     .child(summary_row(
                         "Depth",
                         if form.mode == Mode::Run {
@@ -649,54 +847,30 @@ impl Forge {
                             "—"
                         },
                         FG,
+                        false,
                     ))
-                    .child(
-                        col()
-                            .w_full()
-                            .gap(px(2.))
-                            .py(px(6.))
-                            .border_b_1()
-                            .border_color(rgba(0xffffff0a))
-                            .child(label("Machine", 12.5, MUTED))
-                            .child(label(hardware_line, 12., SOFT).w_full().min_w_0()),
-                    ),
+                    .child(machine_row),
             )
-            .child(col().gap(px(4.)).child(label(
-                match form.mode {
-                    Mode::Instant => "Uses the hardware probe and fit check. No benchmarks run.",
-                    Mode::Plan => "Runs the system probe and builds the plan. No benchmarks run.",
-                    Mode::Run => "Runs benchmarks on the GPU. This can take a long time.",
-                },
-                12.5,
-                MUTED,
-            )));
-        if let Some(blocker) = blocker {
-            summary = summary
-                .child(label(blocker, 12.5, RED))
-                .child(disabled_button(primary_label));
-        } else {
-            summary = summary.child(action(
-                cx,
-                "optimize-start",
-                primary_button(primary_label).w_full(),
-                |ui, window, cx| ui.request_run(window, cx),
-            ));
-        }
-        summary = summary.child(
-            row()
-                .w_full()
-                .justify_between()
-                .gap(px(8.))
-                .child(action(
-                    cx,
-                    "summary-settings",
-                    label("Install settings", 12.5, SECOND)
-                        .border_b_1()
-                        .border_color(rgb(0x343e48)),
-                    |ui, window, cx| ui.navigate(Page::Settings, window, cx),
-                ))
-                .child(label("built-in optimizer · PR #2756", 11.5, MUTED)),
-        );
+            .child(div().w_full().h(px(1.)).bg(rgba(DIVIDER)))
+            .child(summary_note)
+            .child(div().w_full().h(px(1.)).bg(rgba(DIVIDER)))
+            .child(
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(action(
+                        cx,
+                        "summary-settings",
+                        label("Install settings", 12., SECOND)
+                            .border_b_1()
+                            .border_color(rgba(BORDER_STRONG)),
+                        |ui, window, cx| ui.navigate(Page::Settings, window, cx),
+                    ))
+                    .child(mono("built-in optimizer · PR #2756", 10.5, MUTED)),
+            );
 
         let main_col = col()
             .flex_1()
@@ -705,9 +879,13 @@ impl Forge {
             .child(model_panel)
             .child(goal_panel)
             .child(mode_panel)
-            .child(advanced)
-            .child(output_panel);
-        let side_col = col().w(px(300.)).flex_none().gap(px(12.)).child(summary);
+            .child(advanced);
+        let side_width = if width < px(1320.) {
+            px(270.)
+        } else {
+            px(300.)
+        };
+        let side_col = col().w(side_width).flex_none().gap(px(12.)).child(summary);
         let content = if narrow {
             col()
                 .w_full()
