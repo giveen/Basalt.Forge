@@ -6,17 +6,22 @@ on:
 
 jobs:
   rust:
-    name: Rust checks and build
-    runs-on: ubuntu-latest
+    name: Forge on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libxcb1-dev libxkbcommon-dev libxkbcommon-x11-0
+          sudo apt-get install -y build-essential libxcb1-dev libxkbcommon-dev libxkbcommon-x11-0 squashfs-tools
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all --check
@@ -25,11 +30,22 @@ jobs:
       - name: Run Rust tests
         run: cargo test
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release --locked
+      - name: Package Linux AppImage
+        if: runner.os == 'Linux'
+        run: bash packaging/appimage.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Basalt-Forge-${{ runner.os }}-x64
+          if-no-files-found: error
+          path: ${{ runner.os == 'Linux' && 'target/Basalt-Forge-x86_64.AppImage' || 'target/release/basalt-forge.exe' }}
 
   optimizer:
     name: Optimizer tests
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
