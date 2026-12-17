@@ -21,6 +21,20 @@ from .probe import ProbeResult, get_largest_context
 
 MAX_PLAUSIBLE_TG_TPS = 2500.0
 MAX_PLAUSIBLE_PP_TPS = 60000.0
+PREFILL_CONTEXT_MARGIN = 2048
+MIN_PREFILL_DEPTH = 512
+
+
+def clamped_prefill_depths(use_case: UseCaseSpec, eff_ctx: int) -> list[int]:
+    """Fit requested prefill depths inside the trial context.
+
+    basalt-bench builds a chat prompt whose token count is higher than the
+    requested depth because of the template overhead, and it also needs room
+    for the generated token. Keep at least 2048 tokens of headroom so depths
+    at or near max_context do not fail with context_overflow.
+    """
+    max_depth = max(MIN_PREFILL_DEPTH, eff_ctx - PREFILL_CONTEXT_MARGIN)
+    return sorted({min(d, max_depth) for d in use_case.prefill_depths})
 
 
 def validate_measurements(
@@ -80,10 +94,7 @@ def run_bench_trial(
 ) -> dict[str, Any]:
     engine_flags = config_to_engine_flags(cfg, probe)
     eff_ctx = int(cfg.get("max_context") or probe.gpu_plan.get("max_context") or 16384)
-    clamped_depths = sorted({
-        min(d, max(2048, eff_ctx - (512 if d >= eff_ctx else 2048)))
-        for d in use_case.prefill_depths
-    })
+    clamped_depths = clamped_prefill_depths(use_case, eff_ctx)
     depths_str = ",".join(str(d) for d in clamped_depths)
     cmd = [
         bench_bin,
