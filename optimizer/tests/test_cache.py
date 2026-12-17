@@ -67,6 +67,8 @@ class MeasurementCacheTests(unittest.TestCase):
             code, doc = run("third")
             self.assertEqual(code, 1)
             self.assertEqual(doc["trials"][0]["status"], "SKIP_PRED")
+            self.assertIn("no free memory", doc["error"])
+            self.assertTrue(doc["trials"][0]["config"])
             self.assertEqual(fit.call_count, 3)
             bench.assert_called_once()
 

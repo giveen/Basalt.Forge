@@ -184,7 +184,8 @@ def resolve_model_max_context(probe: ProbeResult, max_ctx_cap: int = 0) -> int:
 
 def _vram_share_ratio(probe: ProbeResult, gpu_list: str) -> str:
     ids = [int(x) for x in gpu_list.split(",") if x.strip().isdigit()]
-    vrams = [max(1, round(probe.hardware.gpus[i].vram_mib / 1024)) for i in ids if i < len(probe.hardware.gpus)]
+    cards = {gpu.index: gpu for gpu in probe.hardware.gpus}
+    vrams = [max(1, round(cards[i].vram_mib / 1024)) for i in ids if i in cards]
     if len(vrams) < 2:
         return "1,1"
     g = vrams[0]
@@ -240,7 +241,7 @@ def build_factor_space(
     # 1. GPU topology & share
     topo_levels = ["single"]
     slow_pcie_peer = len(probe.hardware.gpus) >= 2 and any(
-        0.0 < g.h2d_gbps < 10.0 for i, g in enumerate(probe.hardware.gpus) if i != prof.main_gpu
+        0.0 < g.h2d_gbps < 10.0 for g in probe.hardware.gpus if g.index != prof.main_gpu
     )
     mode_order = ("peer", "pool", "split") if use_case.driver == "server" else ("peer", "split", "pool")
     ordered_modes = [m for m in mode_order if m in probe.valid_modes] + [m for m in probe.valid_modes if m not in mode_order]
@@ -767,7 +768,7 @@ def recommend_instant_config(
 
     # Topology: keep single when the model already fits on the main GPU; use peer/split only when needed
     slow_pcie_peer = len(probe.hardware.gpus) >= 2 and any(
-        0.0 < g.h2d_gbps < 10.0 for i, g in enumerate(probe.hardware.gpus) if i != prof.main_gpu
+        0.0 < g.h2d_gbps < 10.0 for g in probe.hardware.gpus if g.index != prof.main_gpu
     )
     topo = "single"
     if verdict != "fits":

@@ -161,9 +161,13 @@ def classify_hardware(hw: HardwareInfo) -> HardwareProfile:
     bw_gpus = [g for g in gpus if g.arch.startswith("12.")]
     if not bw_gpus:
         bw_gpus = list(gpus)
-    main = max(bw_gpus, key=lambda g: (g.vram_mib, g.h2d_gbps, -g.index))
+    # Measured transfer rates fluctuate between probes. Use the device index
+    # to break VRAM ties consistently across goals, previews and resumed runs.
+    def placement_order(g: GpuInfo) -> tuple[int, int]:
+        return -g.vram_mib, g.index
 
-    others_all = sorted([g for g in gpus if g.index != main.index], key=lambda g: (-g.vram_mib, -g.h2d_gbps, g.index))
+    main = min(bw_gpus, key=placement_order)
+    others_all = sorted((g for g in gpus if g.index != main.index), key=placement_order)
     others_bw = [g for g in others_all if g in bw_gpus]
     peer_gpus = ",".join(str(g.index) for g in [main, *others_all])
     split_gpus = ",".join(str(g.index) for g in [main, *others_bw])
