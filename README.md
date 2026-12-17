@@ -11,6 +11,8 @@ Forge is a GUI with the optimizer built in. It uses the selected Basalt install 
 3. Select the folder containing your existing Basalt installation and check it. Forge uses its Python environment and engine. Choose a models folder if your packs are stored elsewhere.
 4. Pick a model and goal. Use **Preview plan** to inspect the search before using the GPU, or **Run optimizer** to benchmark. Your active configuration stays unchanged.
 
+If Linux blocks FUSE mounts, use the portable Linux artifact or run `./Basalt-Forge-x86_64.AppImage --appimage-extract-and-run`.
+
 ![Basalt Forge Optimize screen](docs/screenshots/02-optimize.png)
 
 ## Screenshots

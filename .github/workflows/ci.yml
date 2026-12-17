@@ -35,6 +35,12 @@ jobs:
         if: runner.os == 'Linux'
         run: bash packaging/appimage.sh
       - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: Basalt-Forge-Linux-x64-portable
+          path: target/release/basalt-forge
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
         with:
           name: Basalt-Forge-${{ runner.os }}-x64
           if-no-files-found: error
