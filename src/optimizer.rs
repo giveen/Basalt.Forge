@@ -173,6 +173,7 @@ pub struct FormOptions {
     pub screen: bool,
     pub confirm: bool,
     pub exhaustive: bool,
+    pub reuse_measurements: bool,
     pub include_experimental: bool,
     pub allow_lossy: bool,
     pub no_fit_prune: bool,
@@ -203,6 +204,7 @@ impl Default for FormOptions {
             screen: false,
             confirm: false,
             exhaustive: false,
+            reuse_measurements: false,
             include_experimental: false,
             allow_lossy: false,
             no_fit_prune: false,
@@ -439,6 +441,9 @@ pub fn make_args(
         }
         Mode::Run => {
             push_flag(&mut args, "--run");
+            if opts.reuse_measurements {
+                push_flag(&mut args, "--reuse-measurements");
+            }
             if resume {
                 push_value(&mut args, "--resume", paths.run_dir.display());
             } else {
@@ -879,6 +884,7 @@ mod tests {
         assert!(!instant.contains(&"--quick".to_string()));
 
         let plan = make_args(temp.path(), &opts, &model, Mode::Plan, &paths, false).unwrap();
+        assert!(!plan.contains(&"--reuse-measurements".to_string()));
         assert_eq!(
             plan,
             vec![
@@ -1036,6 +1042,7 @@ mod tests {
             "--confirm",
             "--probe-ceiling",
             "--no-probe-ceiling",
+            "--reuse-measurements",
             "--exhaustive",
             "--include-experimental",
             "--allow-lossy",
@@ -1053,10 +1060,13 @@ mod tests {
         let model = write_model(&temp);
         let paths = run_paths(&temp);
         type CheckboxCase = (&'static str, fn(&mut FormOptions));
-        let cases: [CheckboxCase; 6] = [
+        let cases: [CheckboxCase; 7] = [
             ("--screen", |opts| opts.screen = true),
             ("--confirm", |opts| opts.confirm = true),
             ("--exhaustive", |opts| opts.exhaustive = true),
+            ("--reuse-measurements", |opts| {
+                opts.reuse_measurements = true
+            }),
             ("--include-experimental", |opts| {
                 opts.include_experimental = true;
             }),
@@ -1103,6 +1113,7 @@ mod tests {
             screen: true,
             confirm: true,
             exhaustive: true,
+            reuse_measurements: true,
             include_experimental: true,
             allow_lossy: true,
             no_fit_prune: true,
@@ -1111,6 +1122,7 @@ mod tests {
             factors: "spec=6,10".into(),
         };
         let plan = make_args(temp.path(), &opts, &model, Mode::Plan, &paths, false).unwrap();
+        assert!(!plan.contains(&"--reuse-measurements".to_string()));
         for (flag, value) in [
             ("--max-ctx", "65536"),
             ("--parallel", "4"),
@@ -1158,6 +1170,7 @@ mod tests {
             false,
         )
         .unwrap();
+        assert!(!instant.contains(&"--reuse-measurements".to_string()));
         for (flag, value) in [
             ("--max-ctx", "65536"),
             ("--parallel", "4"),
@@ -1225,6 +1238,7 @@ mod tests {
             screen: true,
             confirm: true,
             exhaustive: true,
+            reuse_measurements: true,
             include_experimental: true,
             allow_lossy: true,
             no_fit_prune: true,

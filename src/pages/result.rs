@@ -214,6 +214,88 @@ fn fact_card(title: &'static str, detail: &'static str, lines: Vec<String>) -> D
     card
 }
 
+#[derive(serde::Deserialize)]
+struct Recommendation<'a> {
+    reason: &'a str,
+    confidence: &'a str,
+    #[serde(borrow, default)]
+    anomalies: Vec<&'a str>,
+    cached: bool,
+    resident_context: Option<u64>,
+    startup_context: Option<u64>,
+    selected_context: u64,
+}
+
+fn recommendation(res: &crate::artifacts::ResultData) -> Option<Recommendation<'_>> {
+    [&res.outcome, &res.summary]
+        .into_iter()
+        .find_map(|source| serde::Deserialize::deserialize(source.get("recommendation")?).ok())
+}
+
+fn context_value(tokens: Option<u64>) -> String {
+    tokens
+        .map(|n| format!("{n} tokens"))
+        .unwrap_or_else(|| "Not measured".to_string())
+}
+
+fn recommendation_panel(info: Recommendation<'_>) -> Div {
+    let color = match info.confidence {
+        "High" => GREEN,
+        "Low" => AMBER,
+        _ => SOFT,
+    };
+    let provenance = if info.cached {
+        "Selected profile uses a cached measurement"
+    } else {
+        "Selected profile uses a local measurement"
+    };
+    panel()
+        .gap(px(8.))
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(px(10.))
+                .child(section_title("Why this profile", "").flex_1())
+                .child(status_pill(
+                    format!("{} confidence", info.confidence),
+                    color,
+                )),
+        )
+        .child(label(info.reason.to_owned(), 14., FG).w_full())
+        .child(label(provenance, 12.5, SOFT))
+        .child(
+            row().w_full().flex_wrap().gap(px(8.)).children(
+                [
+                    ("Selected context", Some(info.selected_context)),
+                    ("Resident context", info.resident_context),
+                    ("Startup context", info.startup_context),
+                ]
+                .into_iter()
+                .map(|(name, tokens)| {
+                    col()
+                        .flex_1()
+                        .min_w(px(158.))
+                        .gap(px(3.))
+                        .p(px(10.))
+                        .rounded(px(7.))
+                        .bg(rgb(WELL))
+                        .child(label(name, 12., SOFT))
+                        .child(mono(context_value(tokens), 13., FG))
+                }),
+            ),
+        )
+        .child(label("Resident context fits in memory without spilling. Startup context is the limit at model load.", 12., MUTED))
+        .when(!info.anomalies.is_empty(), |d| {
+            d.child(label("Things to check", 13., AMBER).font_family("BasaltMedium"))
+                .children(
+                    info.anomalies
+                        .into_iter()
+                        .map(|warning| label(warning.to_owned(), 13., SOFT).w_full()),
+                )
+        })
+}
+
 fn verify_panel(verify: &crate::state::VerifyState) -> Div {
     let mut card = panel().child(section_title(
         "Profile check",
@@ -716,6 +798,12 @@ impl Forge {
                     }
                 }
 
+                if res.status == "done"
+                    && let Some(info) = recommendation(res)
+                {
+                    body = body.child(recommendation_panel(info));
+                }
+
                 // Saved profile
                 let mut profile = panel().child(section_title(
                     "Saved profile",
@@ -821,8 +909,16 @@ impl Forge {
                 if let Some((uc, trials)) = groups.last() {
                     let metric = metric_key(uc);
                     let picks = select_picks(trials, metric);
-                    let saved = saved_pick(trials, metric).map(|(key, _)| key);
-                    let note = if goal == "all" {
+                    let saved = res.config_path.as_ref().and_then(|_| {
+                        [&res.outcome, &res.summary]
+                            .into_iter()
+                            .find_map(|doc| doc["recommendation"]["pick"].as_str())
+                            .map(str::to_owned)
+                            .or_else(|| saved_pick(trials, metric).map(|(key, _)| key))
+                    });
+                    let note = if res.config_path.is_none() {
+                        "These trial results have no saved profile."
+                    } else if goal == "all" {
                         "The saved config matches the last goal in this run. Picks are shown for that goal."
                     } else {
                         "Picks are calculated from the trials for this goal."
@@ -1051,16 +1147,13 @@ impl Forge {
             Mode::Instant => {
                 let doc = &res.outcome;
                 let valid = doc["valid"].as_bool();
-                let config_path =
-                    doc["config_path"]
-                        .as_str()
-                        .map(|s| s.to_string())
-                        .or_else(|| {
-                            res.config_path
-                                .as_ref()
-                                .map(|p| p.to_string_lossy().into_owned())
-                        });
-                let config = if !res.config.is_null() {
+                let config_path = res
+                    .config_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned());
+                let config = if valid == Some(false) {
+                    Value::Null
+                } else if !res.config.is_null() {
                     res.config.clone()
                 } else {
                     doc.get("config").cloned().unwrap_or(Value::Null)
@@ -1183,5 +1276,40 @@ impl Forge {
         }
 
         self.page_scroll("result-scroll", width, body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{context_value, recommendation};
+    use crate::artifacts::ResultData;
+    use serde_json::json;
+
+    #[test]
+    fn recommendation_uses_live_result_or_saved_summary_and_preserves_unknown_limits() {
+        let mut res = ResultData::default();
+        assert!(recommendation(&res).is_none());
+        res.summary = json!({"recommendation": {
+            "reason": "Best sustained throughput",
+            "confidence": "Medium",
+            "anomalies": ["Performance varied"],
+            "cached": true,
+            "resident_context": null,
+            "startup_context": 65536,
+            "selected_context": 32768
+        }});
+        res.outcome = json!({"recommendation": {}});
+        let info = recommendation(&res).unwrap();
+        assert!(info.cached);
+        assert_eq!(info.confidence, "Medium");
+        assert_eq!(info.reason, "Best sustained throughput");
+        assert_eq!(info.anomalies, ["Performance varied"]);
+        assert_eq!(context_value(info.resident_context), "Not measured");
+        assert_eq!(context_value(info.startup_context), "65536 tokens");
+        assert_eq!(info.selected_context, 32768);
+
+        res.outcome = res.summary.clone();
+        res.outcome["recommendation"]["cached"] = json!(false);
+        assert!(!recommendation(&res).unwrap().cached);
     }
 }

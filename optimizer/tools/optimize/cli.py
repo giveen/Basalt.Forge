@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -36,9 +36,9 @@ from .factors import (
     recommend_instant_config,
     resolve_model_max_context,
 )
-from .probe import get_largest_context, probe_system, probe_system_summary
-from .report import format_terminal_report, select_picks, write_basalt_config, write_html_report
-from .state import TrialLedger
+from .probe import context_limits, get_largest_context, mode_plan, probe_system, probe_system_summary
+from .report import describe_selection, format_terminal_report, select_picks, write_basalt_config, write_html_report
+from .state import MeasurementCache, TrialLedger
 
 
 def _parse_kv_pairs(items: list[str]) -> dict[str, list[Any]]:
@@ -160,7 +160,8 @@ def _pick_model_interactive(models: list[Path]) -> Path:
 
 def _validate_config(engine_bin: str, cfg_path: Path) -> bool:
     try:
-        p = subprocess.run([engine_bin, "config", "check", str(cfg_path)], capture_output=True, text=True, timeout=30)
+        p = subprocess.run([engine_bin, "config", "check", str(cfg_path), "--python", sys.executable],
+                           capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"warning: config check failed for {cfg_path}: {exc}", file=sys.stderr)
         return False
@@ -168,6 +169,22 @@ def _validate_config(engine_bin: str, cfg_path: Path) -> bool:
         print(f"warning: config check failed for {cfg_path}: {p.stderr.strip() or p.stdout.strip()}", file=sys.stderr)
         return False
     return True
+
+
+def _publish_config(engine_bin, destination, cfg, model_path, probe):
+    """Keep any previous profile intact until Basalt accepts its replacement."""
+    target = Path(destination)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".json", delete=False) as f:
+        staged = Path(f.name)
+    try:
+        write_basalt_config(staged, cfg, model_path, probe)
+        if not _validate_config(engine_bin, staged):
+            return None
+        staged.replace(target)
+        return target
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def _build_anchor(
@@ -196,7 +213,7 @@ def _build_anchor(
                 anchor[f.name] = f.levels[0]
     if uc.name == "max-context":
         model_max = resolve_model_max_context(probe, max_ctx_cap)
-        largest = get_largest_context(probe.gpu_plan)
+        largest = get_largest_context(mode_plan(probe, pins.get("gpu_topology", anchor.get("gpu_topology", "single"))))
         kv_f = next((f for f in factors if f.name == "kv"), None)
         if kv_f and "kv" not in pins:
             best_kv = max(kv_f.levels, key=lambda k: int((largest.get(str(k)) or {}).get("starts", 0) or 0))
@@ -222,15 +239,18 @@ def _quick_candidates(anchor, configs, probe, uc):
     """
     flags = config_to_server_flags if uc.driver == "server" else config_to_engine_flags
     seen = {tuple(flags(anchor, probe))}
-    largest = get_largest_context(probe.gpu_plan)
-
     def priority(cfg):
         ctx = int(cfg.get("max_context") or 0)
-        limit = int((largest.get(cfg.get("kv")) or {}).get("starts") or ctx)
+        plan = mode_plan(probe, cfg.get("gpu_topology", "single"))
+        limits = context_limits(probe, cfg)
+        feasible = not plan.get("error") and ("starts" not in limits or 0 < ctx <= limits["starts"])
+        resident = ctx > 0 and ctx <= limits.get("fits", 0)
         return (
-            ctx <= limit,
+            feasible,
+            (ctx, resident) if uc.name == "max-context" else (),
             cfg.get("gpu_topology") == anchor.get("gpu_topology"),
             ctx,
+            resident,
             # When increasing context, retain the model's recommended draft
             # strategy so we don't confound capacity and speculative speed.
             cfg.get("drafter") == anchor.get("drafter"),
@@ -253,7 +273,10 @@ def _auto_reference(candidate, baseline, probe):
     if not baseline.top_matches or candidate.get("max_context") != resolve_model_max_context(probe):
         return None
     match = baseline.top_matches[0]
-    if (match.similarity >= 90 and match.kv == candidate.get("kv")
+    limits = context_limits(probe, candidate)
+    if "starts" in limits and candidate["max_context"] > limits["starts"]:
+        return None
+    if (match.early_stop_eligible and match.similarity >= 90 and match.kv == candidate.get("kv")
             and match.gpu_mode == candidate.get("gpu_topology")
             and match.decode_conv_tps > 0 and match.prefill_16k_tps > 0):
         return match
@@ -262,13 +285,14 @@ def _auto_reference(candidate, baseline, probe):
 
 def _meets_reference(trial, reference):
     # Allow a 15% margin for the longer context allocation and machine variation.
-    return (trial.get("status") == "OK" and trial.get("fixtures") == "conv"
+    return (trial.get("status") == "OK" and not trial.get("anomalies") and trial.get("fixtures") == "conv"
             and trial.get("tg_tps", 0) >= 0.85 * reference.decode_conv_tps
             and trial.get("pp_by_depth", {}).get("16384", 0) >= 0.85 * reference.prefill_16k_tps)
 
 
 def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="basalt-optimize", description="DoE-driven parameter optimizer for Basalt")
+    ap.add_argument("--reuse-measurements", action="store_true", help="Reuse recent matching benchmark results")
     ap.add_argument("model_pos", nargs="?", help="Path to .basalt model file")
     ap.add_argument("--model", dest="model_flag", default="", help="Path to .basalt model file")
     ap.add_argument("--auto", action="store_true", help="Autonomous one-command tune (single + ceiling probe + save config & report)")
@@ -383,11 +407,11 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"error: {exc}", file=sys.stderr)
             return 2 if isinstance(exc, ValueError) else 1
-        out_p = write_basalt_config(a.instant_config, inst_cfg, str(Path(model_path).resolve()), probe)
-        valid = _validate_config(engine_bin, out_p)
+        out_p = _publish_config(engine_bin, a.instant_config, inst_cfg, str(Path(model_path).resolve()), probe)
+        valid = out_p is not None
         if a.json:
-            print(json.dumps({"config_path": str(out_p), "config": inst_cfg, "valid": valid}, indent=2))
-        else:
+            print(json.dumps({"config_path": str(out_p) if valid else None, "config": inst_cfg, "valid": valid}, indent=2))
+        elif valid:
             print(probe_system_summary(probe))
             print(f"\nInstant config written to {out_p}")
             print(f"Start serving with:\n  {engine_bin} serve --config {out_p}")
@@ -426,10 +450,11 @@ def main(argv: list[str] | None = None) -> int:
         print("  [5] Save instant config only and exit")
         g = input("Goal [1-5] (Enter = 1): ").strip() or "1"
         if g == "5":
-            out_p = write_basalt_config(a.config_out or "basalt_config.json", inst_cfg, str(Path(model_path).resolve()), probe)
-            valid = _validate_config(engine_bin, out_p)
+            out_p = _publish_config(engine_bin, a.config_out or "basalt_config.json", inst_cfg, str(Path(model_path).resolve()), probe)
+            if not out_p:
+                return 1
             print(f"Saved {out_p}. Start with:\n  {engine_bin} serve --config {out_p}")
-            return 0 if valid else 1
+            return 0
         a.use_case = {"1": "auto", "2": "max-context", "3": "agents", "4": "all"}.get(g, "auto")
         d = input("Depth: [1] Quick (default)  [2] Full (Enter = 1): ").strip() or "1"
         if d == "2":
@@ -532,6 +557,16 @@ def main(argv: list[str] | None = None) -> int:
 
     resolved_model = str(Path(model_path).resolve())
     fit_cache = None if a.no_fit_prune else FitCache(engine_bin, resolved_model, probe)
+    cache = MeasurementCache(out_dir.resolve().parent / ".forge-cache", repo_root,
+                             engine_bin, bench_bin, resolved_model, probe,
+                             enabled=a.reuse_measurements and fit_cache is not None)
+    if a.reuse_measurements and not cache.enabled:
+        print("Measurement reuse unavailable: missing identity or fit checks disabled.", file=sys.stderr)
+    # Without a complete machine and model identity only deduplicate this invocation.
+    fingerprint = cache.fingerprint or str(time.time_ns())
+    previous = ledger.all_results()
+    offset = max((int(t["trial_id"][1:]) for t in previous
+                  if re.fullmatch(r"t[0-9]+", str(t.get("trial_id", "")))), default=0)
     all_trials: list[dict[str, Any]] = []
     trials_by_uc: dict[str, list[dict[str, Any]]] = {}
     effects_by_uc: dict[str, list[Any]] = {}
@@ -540,15 +575,16 @@ def main(argv: list[str] | None = None) -> int:
     ceiling_info = None
     trial_counter = 0
 
-    def execute_cfg(cfg: dict[str, Any], uc: Any, context: dict[str, Any]) -> dict[str, Any]:
+    def execute_cfg(cfg: dict[str, Any], uc: Any, context: dict[str, Any], *, confirm=False) -> dict[str, Any]:
         nonlocal trial_counter
         ckey = config_key({"config": cfg, "context": context})
         existing = ledger.get(ckey)
-        if existing is not None:
+        if (not confirm and existing is not None and existing.get("status") == "OK"
+                and not existing.get("anomalies")):
             return existing
 
         trial_counter += 1
-        tid = f"t{trial_counter:03d}"
+        tid = f"t{offset + trial_counter:03d}"
         if fit_cache is not None:
             fv = fit_cache.check(cfg)
             if not fv.ok:
@@ -567,7 +603,10 @@ def main(argv: list[str] | None = None) -> int:
                 return rec
 
         ledger.record_pending(tid, ckey, cfg)
-        if uc.driver == "server":
+        res = None if confirm else cache.get(ckey, uc)
+        if res is not None:
+            print(f"Reusing a matching measurement for {tid}.", file=sys.stderr)
+        elif uc.driver == "server":
             res = run_server_trial(
                 engine_bin, resolved_model, cfg, probe, uc,
                 parallel=a.parallel or None, reps=reps, timeout_s=a.timeout, min_tgs=a.min_tgs,
@@ -577,6 +616,8 @@ def main(argv: list[str] | None = None) -> int:
                 bench_bin, resolved_model, cfg, probe, uc,
                 reps=reps, timeout_s=a.timeout, min_tgs=a.min_tgs,
             )
+        if not res.get("cached") and not res.get("anomalies"):
+            cache.put(ckey, uc, res)
         rec = {"trial_id": tid, "config_key": ckey, "config": cfg, "use_case": uc.name, **res}
         ledger.record_result(rec)
         ttft_txt = f" ttft={rec['ttft_ms']:.1f}ms" if rec.get("ttft_ms") is not None else ""
@@ -610,6 +651,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         anchor = _build_anchor(factors, pins, baseline, inst_seed, probe, uc, a.max_ctx)
         context = {
+            "fingerprint": fingerprint,
+            "workload": asdict(uc),
             "model": resolved_model,
             "use_case": uc.name,
             "driver": uc.driver,
@@ -717,7 +760,7 @@ def main(argv: list[str] | None = None) -> int:
             uc_effects, predicted = taguchi_main_effects(cur_factors, uc_trials, metric_key=metric_key)
             oob = detect_out_of_bounds(cur_factors, uc_trials)
             if a.confirm or a.full:
-                confirm_res = execute_cfg(predicted, uc, context)
+                confirm_res = execute_cfg(predicted, uc, context, confirm=True)
                 uc_trials.append(confirm_res)
                 all_trials.append(confirm_res)
             cur_factors = narrow_factors(cur_factors, uc_effects, oob)
@@ -749,30 +792,43 @@ def main(argv: list[str] | None = None) -> int:
         engine_bin=engine_bin, model_path=resolved_model,
         metric_key=uc_final.objective, ceiling_info=ceiling_info,
     )
-    ledger.save_json(
-        "summary.json",
-        {"trials": all_trials, "use_cases": {name: trials_by_uc[name] for name in uc_names if name in trials_by_uc}, "ceiling": ceiling_info},
-    )
-
-    html_path = Path(a.html) if a.html else (out_dir / "report.html")
-    write_html_report(html_path, probe, baseline, final_trials, effects_last, metric_key=uc_final.objective)
-
     picks = select_picks(final_trials, metric_key=uc_final.objective)
     best = picks.get("balanced") or picks.get("fastest")
+    reason = "Highest measured throughput among eligible profiles."
     mc_pick = picks.get("max_context")
-    if best and mc_pick and float(mc_pick.get(uc_final.objective, 0) or 0) >= float(best.get(uc_final.objective, 0) or 0) * 0.97:
+    if mc_pick and uc_final.name == "max-context":
+        best = mc_pick
+        reason = "Largest successful measured context, using throughput to break ties."
+    elif best and mc_pick and float(mc_pick.get(uc_final.objective, 0) or 0) >= float(best.get(uc_final.objective, 0) or 0) * 0.97:
+        if mc_pick is not best:
+            reason = "Largest measured context within 3% of the balanced profile's throughput."
         best = mc_pick
     cfg_path: Path | None = None
+    recommendation = None
     if best:
-        cfg_path = write_basalt_config(a.config_out or (out_dir / "basalt_config.json"), best["config"], str(Path(model_path).resolve()), probe)
-        _validate_config(engine_bin, cfg_path)
+        cfg_path = _publish_config(engine_bin, a.config_out or (out_dir / "basalt_config.json"),
+                                   best["config"], resolved_model, probe)
+        if cfg_path:
+            recommendation = describe_selection(best, probe, baseline, reason)
+            recommendation["pick"] = "max_context" if best is mc_pick else "balanced"
+    html_path = Path(a.html) if a.html else (out_dir / "report.html")
+    write_html_report(html_path, probe, baseline, final_trials, effects_last,
+                      metric_key=uc_final.objective, recommendation=recommendation)
+    outcome = {"trials": all_trials, "ceiling": ceiling_info, "recommendation": recommendation,
+               "valid": bool(cfg_path), "config_path": str(cfg_path) if cfg_path else None,
+               "html_path": str(html_path)}
+    if not cfg_path:
+        outcome["error"] = "Profile validation failed." if best else "No successful benchmark trials."
+        print(outcome["error"], file=sys.stderr)
+    ledger.save_json("summary.json", {**outcome, "use_cases": trials_by_uc})
 
     if a.json:
-        print(json.dumps({"trials": all_trials, "ceiling": ceiling_info, "config_path": str(cfg_path) if cfg_path else None, "html_path": str(html_path)}, indent=2))
+        print(json.dumps(outcome, indent=2))
     else:
         print(report_txt)
         if cfg_path:
+            print(recommendation["reason"], "Confidence:", recommendation["confidence"])
             print(f"Saved config: {cfg_path}")
             print(f"Saved report: {html_path}")
             print(f"Start serving with:\n  {engine_bin} serve --config {cfg_path}")
-    return 0
+    return 0 if cfg_path else 1

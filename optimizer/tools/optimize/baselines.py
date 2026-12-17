@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import asdict, dataclass, field
+from datetime import date
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 from .probe import ProbeResult
@@ -26,6 +29,12 @@ class BaselineMatch:
     ram_gib: float = 0.0
     file_path: str = ""
     decode_conv_tps: float = 0.0
+    run_date: str = ""
+    engine_version: str = ""
+    confidence: str = "low"
+    early_stop_eligible: bool = False
+    eligibility_reasons: list[str] = field(default_factory=list)
+    independent_sources: int = 0
 
 
 @dataclass
@@ -85,12 +94,85 @@ def load_community_runs(community_dir: str | Path) -> list[dict[str, Any]]:
     for p in sorted(runs_dir.rglob("*.json")):
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(d, dict):
+            if isinstance(d, dict) and isinstance(d.get("gpus", []), list) and all(
+                isinstance(gpu, dict) for gpu in d.get("gpus", [])
+            ):
                 d["_file_path"] = str(p)
                 rows.append(d)
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             continue
     return rows
+
+
+def _number(value: Any) -> float:
+    try:
+        number = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return 0.0
+    return number if not isinstance(value, bool) and math.isfinite(number) and number > 0 else 0.0
+
+
+def _version(value: str) -> tuple[int, int] | None:
+    match = re.fullmatch(r"v?(\d{1,4})\.(\d{1,4})(?:\.\d+)?(?:[-+].*)?", (value or "").strip())
+    return (int(match[1]), int(match[2])) if match else None
+
+
+def _assess(match: BaselineMatch, row: dict[str, Any], probe: ProbeResult, today: date) -> None:
+    """Keep approximate matches as hints, but require comparable data to skip a trial."""
+    reasons = match.eligibility_reasons
+    hw = probe.hardware
+    if match.similarity < 90:
+        reasons.append("similarity below 90")
+    if row.get("preset") != "community-1" or not match.submitter:
+        reasons.append("unverified benchmark source")
+    if not match.quant or match.quant.casefold() != probe.pack.quant.casefold():
+        reasons.append("different or unknown quantization")
+    if not match.kv or not (match.decode_tps and match.decode_conv_tps and match.prefill_16k_tps):
+        reasons.append("missing or invalid workload measurements")
+    parsed = _parse_engine_args(match.engine_args)
+    supported = (probe.gpu_plan.get("kv") or {}).get("supported")
+    if supported and match.kv not in supported:
+        reasons.append("KV format unsupported by this installation")
+    if parsed.get("--kv", match.kv) != match.kv:
+        reasons.append("KV format disagrees with engine arguments")
+    if not hw.os_name or str(row.get("os", "")).casefold() != hw.os_name.casefold():
+        reasons.append("different or unknown operating system")
+    try:
+        age = (today - date.fromisoformat(match.run_date)).days
+    except ValueError:
+        age = -1
+    if not 0 <= age <= 90:
+        reasons.append("run date missing or outside the last 90 days")
+    local = _version(hw.engine_version)
+    remote = _version(match.engine_version)
+    if not local or not remote or local[0] != remote[0] or abs(local[1] - remote[1]) > 1:
+        reasons.append("unknown or incompatible engine version")
+
+    # Only compare the cards that would actually execute the workload.
+    if match.gpu_mode == "single":
+        indices = [probe.profile.main_gpu]
+    elif match.gpu_mode in {"peer", "split"}:
+        indices = [int(i) for i in getattr(probe.profile, match.gpu_mode + "_gpus").split(",") if i.isdecimal()]
+    else:
+        indices = []
+    cards = {gpu.index: gpu for gpu in hw.gpus}
+    gpus = row.get("gpus") or []
+    if not indices or len(gpus) != len(indices) or (
+        "--gpu" in parsed and len(parsed["--gpu"].split(",")) != len(gpus)
+    ):
+        reasons.append("different or unknown GPU layout")
+    for index, card in zip(indices, gpus):
+        gpu = cards.get(index)
+        capacity = _number(card.get("vram_gib"))
+        power = _number(card.get("power_w"))
+        if (not gpu or not gpu.name or _norm_slug(gpu.name) != _norm_slug(str(card.get("name", "")))
+                or not capacity or not math.isclose(gpu.vram_mib / 1024, capacity, rel_tol=0.1)):
+            reasons.append("different GPU model or memory size")
+            break
+        if power and gpu.power_limit_w and not math.isclose(power, gpu.power_limit_w, rel_tol=0.2):
+            reasons.append("different GPU power limits")
+            break
+    match.early_stop_eligible = not reasons
 
 
 def _score_row(row: dict[str, Any], probe: ProbeResult) -> tuple[float, BaselineMatch]:
@@ -98,7 +180,7 @@ def _score_row(row: dict[str, Any], probe: ProbeResult) -> tuple[float, Baseline
     gpus = row.get("gpus") or []
     r_gpu0 = gpus[0] if gpus else {}
     r_gpu_name = str(r_gpu0.get("name", ""))
-    r_vram = float(r_gpu0.get("vram_gib", 0) or 0)
+    r_vram = _number(r_gpu0.get("vram_gib"))
     r_ngpu = len(gpus)
 
     parsed = _parse_engine_args(str(row.get("engine_args", "")))
@@ -106,10 +188,10 @@ def _score_row(row: dict[str, Any], probe: ProbeResult) -> tuple[float, Baseline
 
     score = 0.0
     if hw.gpus:
-        main_gpu = hw.gpus[probe.profile.main_gpu] if probe.profile.main_gpu < len(hw.gpus) else hw.gpus[0]
+        main_gpu = next((gpu for gpu in hw.gpus if gpu.index == probe.profile.main_gpu), hw.gpus[0])
         my_name = main_gpu.name.lower()
         rn_low = r_gpu_name.lower()
-        if my_name and my_name == rn_low:
+        if my_name and _norm_slug(my_name) == _norm_slug(rn_low):
             score += 35.0
         elif my_name and any(tok in rn_low for tok in ("5050", "5060 ti", "5060", "5070 ti", "5070", "5080", "5090", "1000", "2000", "4000", "4500", "5000", "6000", "gb10") if tok in my_name):
             score += 18.0
@@ -118,7 +200,7 @@ def _score_row(row: dict[str, Any], probe: ProbeResult) -> tuple[float, Baseline
             score += 12.0 * (min(my_vram_gib, r_vram) / max(my_vram_gib, r_vram))
 
     # Total VRAM across all GPUs & GPU count
-    r_total_vram = sum(float(g.get("vram_gib", 0) or 0) for g in gpus)
+    r_total_vram = sum(_number(g.get("vram_gib")) for g in gpus)
     my_total_vram = probe.profile.total_vram_gib or (sum(g.vram_mib for g in hw.gpus) / 1024.0)
     if r_total_vram > 0 and my_total_vram > 0:
         score += 15.0 * (min(my_total_vram, r_total_vram) / max(my_total_vram, r_total_vram))
@@ -135,11 +217,11 @@ def _score_row(row: dict[str, Any], probe: ProbeResult) -> tuple[float, Baseline
         score += 7.0
 
     # RAM capacity & bandwidth
-    r_ram_gib = float(row.get("ram_gib", 0) or 0)
+    r_ram_gib = _number(row.get("ram_gib"))
     my_ram_gib = hw.ram_total_mib / 1024.0
     if my_ram_gib > 0 and r_ram_gib > 0:
         score += 8.0 * (min(my_ram_gib, r_ram_gib) / max(my_ram_gib, r_ram_gib))
-    r_ram_gbps = float(row.get("ram_gbps", 0) or 0)
+    r_ram_gbps = _number(row.get("ram_gbps"))
     if hw.ram_gbps > 0 and r_ram_gbps > 0:
         score += 8.0 * (min(hw.ram_gbps, r_ram_gbps) / max(hw.ram_gbps, r_ram_gbps))
 
@@ -147,43 +229,92 @@ def _score_row(row: dict[str, Any], probe: ProbeResult) -> tuple[float, Baseline
     if str(row.get("os", "")).lower() == hw.os_name.lower():
         score += 4.0
 
+    score = min(100.0, score)
     gpu_summary = f"{r_ngpu}x {r_gpu_name}".strip()
     match = BaselineMatch(
         similarity=round(score, 1),
-        submitter=str(row.get("submitter", "")),
+        submitter=str(row.get("submitter") or "").strip(),
         model=str(row.get("model", "")),
         quant=r_quant,
-        kv=str(row.get("kv", "")),
+        kv=str(row.get("kv") or ""),
         gpu_summary=gpu_summary,
         gpu_mode=r_mode,
-        decode_tps=float(row.get("decode_tps", 0) or 0),
-        decode_conv_tps=float(row.get("decode_conv_tps", 0) or 0),
-        prefill_16k_tps=float(row.get("prefill_16k_tps", 0) or 0),
+        decode_tps=_number(row.get("decode_tps")),
+        decode_conv_tps=_number(row.get("decode_conv_tps")),
+        prefill_16k_tps=_number(row.get("prefill_16k_tps")),
         engine_args=str(row.get("engine_args", "")),
         ram_gbps=r_ram_gbps,
         ram_gib=r_ram_gib,
         file_path=str(row.get("_file_path", "")),
+        run_date=str(row.get("date") or ""),
+        engine_version=str(row.get("engine_version") or ""),
     )
     return score, match
 
 
-def match_baseline(probe: ProbeResult, community_dir: str | Path, *, gpu_mode_filter: str = "") -> BaselineSummary:
+def _rank_matches(matches: list[BaselineMatch]) -> list[BaselineMatch]:
+    # One vote per submitter for a given workload. Prefer close, recent runs
+    # instead of choosing whichever repeated submission happened to run fastest.
+    matches.sort(key=lambda m: (m.early_stop_eligible, m.similarity, m.run_date), reverse=True)
+    unique: dict[tuple[str, ...], BaselineMatch] = {}
+    cohorts: dict[tuple[str, ...], list[BaselineMatch]] = {}
+    for match in matches:
+        workload = (match.gpu_mode, match.kv, match.quant.casefold())
+        key = (*workload, match.submitter.casefold() or match.file_path)
+        if key in unique:
+            continue
+        unique[key] = match
+        if match.early_stop_eligible:
+            cohorts.setdefault(workload, []).append(match)
+    for cohort in cohorts.values():
+        # A single unusually slow or fast result must not set the target.
+        # Require a majority within 25% of both medians. With just two
+        # submitters require them to agree directly.
+        conv = median(m.decode_conv_tps for m in cohort)
+        pp = median(m.prefill_16k_tps for m in cohort)
+        consistent = [
+            m for m in cohort if abs(m.decode_conv_tps - conv) <= conv * 0.25
+            and abs(m.prefill_16k_tps - pp) <= pp * 0.25
+        ]
+        if len(cohort) == 2:
+            a, b = cohort
+            if not (math.isclose(a.decode_conv_tps, b.decode_conv_tps, rel_tol=0.25)
+                    and math.isclose(a.prefill_16k_tps, b.prefill_16k_tps, rel_tol=0.25)):
+                consistent = []
+        for match in cohort:
+            match.independent_sources = len(cohort)
+            if len(consistent) <= len(cohort) / 2 or match not in consistent:
+                match.early_stop_eligible = False
+                match.eligibility_reasons.append("independent measurements disagree")
+            else:
+                match.confidence = "high" if len(cohort) > 1 else "medium"
+    return sorted(unique.values(), key=lambda m: (
+        m.early_stop_eligible, m.confidence == "high", m.similarity, m.run_date
+    ), reverse=True)
+
+
+def match_baseline(probe: ProbeResult, community_dir: str | Path, *, gpu_mode_filter: str = "",
+                   today: date | None = None) -> BaselineSummary:
     rows = load_community_runs(community_dir)
     target_slug = _norm_slug(probe.pack.model or probe.gpu_plan.get("model", ""))
     matched_rows = [r for r in rows if _norm_slug(str(r.get("model", ""))) == target_slug] if target_slug else []
 
-    scored = [_score_row(r, probe) for r in matched_rows]
+    scored = []
+    today = today or date.today()
+    for row in matched_rows:
+        _, match = _score_row(row, probe)
+        _assess(match, row, probe, today)
+        scored.append(match)
     if gpu_mode_filter:
-        scored = [x for x in scored if x[1].gpu_mode == gpu_mode_filter]
+        scored = [m for m in scored if m.gpu_mode == gpu_mode_filter]
     else:
         verdict = str((probe.gpu_plan.get("memory") or {}).get("verdict", "fits"))
         if verdict == "fits":
-            scored = [x for x in scored if x[1].gpu_mode == "single"]
+            scored = [m for m in scored if m.gpu_mode == "single"]
         elif probe.valid_modes:
             allowed = set(probe.valid_modes)
-            scored = [x for x in scored if x[1].gpu_mode in allowed]
-    scored.sort(key=lambda x: (-x[0], -x[1].decode_tps))
-    top = [m for _, m in scored[:5]]
+            scored = [m for m in scored if m.gpu_mode in allowed]
+    top = _rank_matches(scored)[:5]
 
     summary = BaselineSummary(
         model=probe.pack.model or str(probe.gpu_plan.get("model", "unknown")),

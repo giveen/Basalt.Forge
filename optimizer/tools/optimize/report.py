@@ -10,7 +10,7 @@ from typing import Any
 from .baselines import BaselineSummary, compare_to_baseline
 from .doe import MainEffect, MorrisEffect, pareto_frontier
 from .factors import config_to_basalt_config, config_to_server_flags
-from .probe import ProbeResult
+from .probe import ProbeResult, context_limits
 
 
 def _serve_cmd(engine_bin: str, model_path: str, cfg: dict[str, Any], probe: ProbeResult) -> str:
@@ -32,6 +32,32 @@ def select_picks(
     balanced = max(bal_pool, key=lambda t: float(t.get(metric_key, 0) or 0)) if bal_pool else fastest
     max_ctx = max(ok, key=lambda t: (int(t.get("context", 0) or 0), float(t.get(metric_key, 0) or 0)))
     return {"fastest": fastest, "balanced": balanced, "max_context": max_ctx}
+
+
+def describe_selection(best, probe, baseline, reason):
+    cfg = best["config"]
+    limits = context_limits(probe, cfg)
+    selected = best["context"]
+    resident, startup = limits.get("fits"), limits.get("starts")
+    issues = list(best.get("anomalies", []))
+    if resident is not None and selected > resident:
+        issues.append("The selected context may move experts into system RAM as it fills.")
+    if startup is not None and selected > startup:
+        issues.append("The measured configuration exceeds the default topology's startup estimate.")
+    if best.get("community_target_met"):
+        reason = "Native context reached at least 85% of matching community conversation and 16K prefill speeds."
+    confidence = "Medium"
+    if issues:
+        confidence = "Low"
+    elif best.get("valid_reps", 0) >= 3 or (best.get("community_target_met") and baseline.top_matches
+                                          and baseline.top_matches[0].confidence == "high"):
+        confidence = "High"
+    if best.get("cached"):
+        reason += " Reused a recent matching measurement."
+    topology = cfg.get("gpu_topology", "single")
+    return dict(reason=f"{best['trial_id']} · {topology} GPU · {cfg.get('kv', 'default')} KV. {reason}",
+                confidence=confidence, anomalies=issues, cached=bool(best.get("cached")),
+                resident_context=resident, startup_context=startup, selected_context=selected)
 
 
 def format_terminal_report(
@@ -143,6 +169,7 @@ def write_html_report(
     effects: list[MainEffect],
     *,
     metric_key: str = "tg_tps",
+    recommendation: dict[str, Any] | None = None,
 ) -> Path:
     p = Path(out_path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -170,6 +197,8 @@ def write_html_report(
         rows_html.append(
             f"<tr><td>{html.escape(str(t.get('trial_id', '')))}</td>"
             f"<td>{html.escape(str(t.get('status', '')))}</td>"
+            f"<td>{'Cached' if t.get('cached') else 'Skipped' if t.get('status') == 'SKIP_PRED' else 'Local'}</td>"
+            f"<td>{html.escape(' '.join(t.get('anomalies', [])))}</td>"
             f"<td>{html.escape(str(t.get('fixtures', '—')))}</td>"
             f"<td>{float(t.get('tg_tps', 0) or 0):.1f}</td>"
             f"<td>{float(t.get('agg_tps', 0) or 0):.1f}</td>"
@@ -184,6 +213,15 @@ def write_html_report(
         for t in frontier
     )
 
+    selection = "<p>No validated profile was saved.</p>"
+    if recommendation:
+        r = recommendation
+        selection = f"<p>{html.escape(r['reason'])} Confidence: {r['confidence']}.</p>"
+        selection += "<p>" + " · ".join(
+            f"{label}: {r[key]:,}" if r[key] is not None else f"{label}: unknown"
+            for label, key in [("Selected", "selected_context"), ("GPU resident estimate", "resident_context"),
+                               ("Startup estimate", "startup_context")]) + "</p>"
+        selection += "".join(f"<p>{html.escape(note)}</p>" for note in r["anomalies"])
     doc = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -201,14 +239,14 @@ code {{ color: #a5f3fc; }}
 <body>
 <h1>basalt-optimize: {html.escape(probe.pack.model or probe.pack.arch)} ({html.escape(probe.pack.quant)})</h1>
 <p>CPU: {html.escape(probe.hardware.cpu_name)} | RAM: {probe.hardware.ram_total_mib // 1024} GiB ({probe.hardware.ram_gbps:.1f} GB/s) | Baseline rows: {baseline.total_rows_for_model}</p>
-{"<p>Auto stopped at native context. Conversation and 16K prefill each reached at least 85% of the nearest community run.</p>" if any(t.get("community_target_met") for t in trials) else ""}
+{selection}
 <h2>Pareto Frontier</h2>
 <ul>{pareto_rows or "<li>No passing trials</li>"}</ul>
 <h2>Taguchi Main Effects</h2>
 {effects_svg}
 <h2>All Trials ({len(trials)})</h2>
 <table>
-<thead><tr><th>Trial</th><th>Status</th><th>Fixtures</th><th>tg t/s</th><th>agg t/s</th><th>pp t/s</th><th>TTFT ms</th><th>Context</th><th>Config</th></tr></thead>
+<thead><tr><th>Trial</th><th>Status</th><th>Source</th><th>Warnings</th><th>Fixtures</th><th>tg t/s</th><th>agg t/s</th><th>pp t/s</th><th>TTFT ms</th><th>Context</th><th>Config</th></tr></thead>
 <tbody>{"".join(rows_html)}</tbody>
 </table>
 </body>

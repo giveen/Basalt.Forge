@@ -853,9 +853,14 @@ impl Forge {
         if let Some(value) = &parsed {
             let _ = crate::artifacts::save_result_json(&run_dir, value);
         }
+        let parsed_invalid = parsed
+            .as_ref()
+            .and_then(|v| v.get("valid"))
+            .and_then(|v| v.as_bool())
+            == Some(false);
         let status = if cancelled {
             "cancelled"
-        } else if code == Some(0) {
+        } else if code == Some(0) && !parsed_invalid {
             "done"
         } else {
             "failed"
@@ -874,11 +879,6 @@ impl Forge {
                 .and_then(|v| v.get("error"))
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            let parsed_invalid = parsed
-                .as_ref()
-                .and_then(|v| v.get("valid"))
-                .and_then(|v| v.as_bool())
-                == Some(false);
             let tail = active
                 .log
                 .iter()
@@ -891,7 +891,9 @@ impl Forge {
                 .rev()
                 .collect::<Vec<_>>()
                 .join(" · ");
-            let mut message = if let Some(code) = code {
+            let mut message = if code == Some(0) && parsed_invalid {
+                "Profile rejected.".to_string()
+            } else if let Some(code) = code {
                 format!("Optimizer exited with code {code}.")
             } else {
                 "The optimizer stopped before it finished.".to_string()
@@ -1494,6 +1496,9 @@ impl Forge {
         match key {
             "screen" => self.s.form.screen = !self.s.form.screen,
             "confirm" => self.s.form.confirm = !self.s.form.confirm,
+            "reuse-measurements" => {
+                self.s.form.reuse_measurements = !self.s.form.reuse_measurements
+            }
             "exhaustive" => self.s.form.exhaustive = !self.s.form.exhaustive,
             "experimental" => self.s.form.include_experimental = !self.s.form.include_experimental,
             "lossy" => self.s.form.allow_lossy = !self.s.form.allow_lossy,

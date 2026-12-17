@@ -155,9 +155,59 @@ def trial(
 
 
 class QuickComparisonTests(unittest.TestCase):
+    def test_replay_recorded_quick_placements_and_targets(self):
+        # Sanitized subset of actual probe, baseline and summary JSON at 62b8f75.
+        data = json.loads((Path(__file__).parent / "fixtures/quick_auto_62b8f75.json").read_text())
+        for model, record in data.items():
+            with self.subTest(model=model):
+                p = make_probe(1048576)
+                p.mode_plans = {key: {"memory": {"largest_context": {"int8": limits}}}
+                                for key, limits in record["plans"].items()}
+                trial = record["trial"]
+                ref = BaselineMatch(model=model, submitter="recorded", quant="NVFP4",
+                                    gpu_summary="RTX 5090", decode_tps=0, engine_args="",
+                                    **record["reference"])
+                self.assertTrue(cli._meets_reference(trial, ref))
+                recommendation = cli.describe_selection(trial, p, BaselineSummary(model, 0), "")
+                self.assertEqual(recommendation["startup_context"], 1048576)
+                self.assertLess(recommendation["resident_context"], 1048576)
+                self.assertIn("system RAM", recommendation["anomalies"][0])
+                anchor = dict(trial["config"], max_context=16384)
+                peer = dict(trial["config"], gpu_topology="peer")
+                self.assertEqual(probe.context_limits(p, peer)["fits"], record["plans"]["peer"]["fits"])
+                shorter = dict(anchor, max_context=65536)
+                ranked = cli._quick_candidates(anchor, [shorter, peer], p, USE_CASES["max-context"])
+                self.assertEqual(ranked[0], peer if record["plans"]["peer"]["starts"] else shorter)
+
+    def test_rejected_config_preserves_existing_profile(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(cli, "_validate_config", return_value=False):
+            path = Path(temp) / "existing.json"
+            path.write_text("previous")
+            self.assertIsNone(cli._publish_config("engine", path, {}, "model", make_probe()))
+            self.assertEqual(path.read_text(), "previous")
+            self.assertEqual(list(Path(temp).iterdir()), [path])
+
+    def test_live_validation_failure_is_not_success(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(cli, "probe_system", return_value=make_probe()),
+            patch.object(cli, "run_bench_trial", return_value=dict(status="OK", tg_tps=100, context=16384)),
+            patch.object(cli, "_validate_config", return_value=False) as validate,
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            code = cli.main(["test.basalt", "--json", "--run", "--quick", "--use-case", "single",
+                             "--no-fit-prune", "--out", tmp, "--community-dir", tmp])
+            validate.assert_called_once()
+            self.assertNotEqual(code, 0)
+            for doc in [json.loads(output.getvalue()), json.loads((Path(tmp) / "summary.json").read_text())]:
+                self.assertFalse(doc["valid"])
+                self.assertIsNone(doc["config_path"])
+                self.assertIsNone(doc["recommendation"])
+
     def test_auto_reference_requires_matching_hardware_and_workload(self):
         match = BaselineMatch(96, "test", "Test", "Q4", "int8", "1x GPU", "single",
-                              500, 10000, "", decode_conv_tps=200)
+                              500, 10000, "", decode_conv_tps=200, early_stop_eligible=True)
         baseline = BaselineSummary("Test", 1, top_matches=[match])
         candidate = dict(gpu_topology="single", max_context=262144, kv="int8")
         self.assertIs(cli._auto_reference(candidate, baseline, make_probe()), match)
@@ -165,6 +215,7 @@ class QuickComparisonTests(unittest.TestCase):
             self.assertIsNone(cli._auto_reference(candidate | change, baseline, make_probe()))
         trial = dict(status="OK", fixtures="conv", tg_tps=180, pp_by_depth={"16384": 9000})
         self.assertTrue(cli._meets_reference(trial, match))
+        self.assertFalse(cli._meets_reference(trial | {"anomalies": ["clock variation"]}, match))
         for change in [dict(status="OOM"), dict(fixtures="prose"), dict(tg_tps=120),
                        dict(pp_by_depth={"14336": 15000}), dict(pp_by_depth={"16384": 6000})]:
             self.assertFalse(cli._meets_reference(trial | change, match))
@@ -305,6 +356,7 @@ class PrefillClampTests(unittest.TestCase):
                 timeout_s=10,
             )
             self.assertEqual(result["status"], "OK")
+            self.assertTrue(any("63488" in note for note in result["anomalies"]))
             args = run.call_args.args[0]
             self.assertEqual(args[args.index("-p") + 1], "16384,63488")
             self.assertIn("--max-context", args)

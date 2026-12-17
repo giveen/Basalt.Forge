@@ -41,6 +41,7 @@ class HardwareInfo:
     os_name: str = "Linux"
     unified_memory: bool = False
     gpus: list[GpuInfo] = field(default_factory=list)
+    engine_version: str = ""
 
 
 @dataclass
@@ -118,6 +119,17 @@ def get_largest_context(gpu_plan: dict[str, Any]) -> dict[str, dict[str, int]]:
         return mem["largest_context"]
     top = gpu_plan.get("largest_context")
     return top if isinstance(top, dict) else {}
+
+
+def mode_plan(probe: ProbeResult, topology: str) -> dict[str, Any]:
+    """Missing multi-card estimates are unknown, never a single-card estimate."""
+    return probe.mode_plans.get(topology) or (probe.gpu_plan if topology == "single" else {})
+
+
+def context_limits(probe: ProbeResult, cfg: dict[str, Any]) -> dict[str, int]:
+    plan = mode_plan(probe, str(cfg.get("gpu_topology", "single")))
+    kv = cfg.get("kv") or (plan.get("memory") or {}).get("kv")
+    return get_largest_context(plan).get(kv) or {}
 
 
 def _detect_os_name() -> str:
@@ -337,6 +349,9 @@ def parse_nvidia_smi_csv(text: str, hw: HardwareInfo) -> None:
 
 def _probe_hardware(engine_bin: str, bench_bin: str, device_bin: str) -> HardwareInfo:
     hw = HardwareInfo()
+    rc, version, _ = _run_cmd([engine_bin, "--version"], timeout=5)
+    if rc == 0:
+        hw.engine_version = version.strip().lstrip("v")
     rc, out, _ = _run_cmd([engine_bin, "doctor", "--json"], timeout=30)
     if out.strip():
         try:

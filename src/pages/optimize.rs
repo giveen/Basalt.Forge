@@ -745,7 +745,16 @@ impl Forge {
                             "Skip fit pruning",
                             form.no_fit_prune,
                             |ui, cx| ui.toggle_bool("noprune", cx),
-                        )),
+                        ))
+                        .when(form.mode == Mode::Run, |d| {
+                            d.child(checkbox_row(
+                                cx,
+                                6,
+                                "Reuse matching measurements from earlier runs",
+                                form.reuse_measurements,
+                                |ui, cx| ui.toggle_bool("reuse-measurements", cx),
+                            ))
+                        }),
                 )
                 .child(
                     col()

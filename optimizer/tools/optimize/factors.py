@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .baselines import BaselineSummary
-from .probe import ProbeResult, get_largest_context
+from .probe import ProbeResult, get_largest_context, mode_plan
 
 
 @dataclass(frozen=True)
@@ -244,8 +244,13 @@ def build_factor_space(
         factors.append(Factor("kv", kv_levels, footprint_relevant=True, description="KV cache precision"))
 
     # 3. Context capacity
-    largest_ctx = get_largest_context(probe.gpu_plan)
-    kv_starts = [int((largest_ctx.get(k) or {}).get("starts", 0) or 0) for k in kv_levels]
+    modes = [pins["gpu_topology"]] if pins and "gpu_topology" in pins else topo_levels
+    kv_starts = [
+        int((limits.get(k) or {}).get("starts", 0) or 0)
+        for mode in modes
+        for limits in [get_largest_context(mode_plan(probe, mode))]
+        for k in kv_levels
+    ]
     max_starts = max(kv_starts, default=0)
     ceiling = min(model_max, max_starts) if max_starts > 0 else model_max
     ceiling = (ceiling // 1024) * 1024 if ceiling >= 1024 else ceiling
@@ -715,7 +720,6 @@ def recommend_instant_config(
     prof = probe.profile
     mem = probe.gpu_plan.get("memory") or {}
     verdict = str(mem.get("verdict", "fits"))
-    largest = get_largest_context(probe.gpu_plan)
     model_max = resolve_model_max_context(probe, max_ctx_cap)
 
     # Topology: keep single when the model already fits on the main GPU; use peer/split only when needed
@@ -732,6 +736,7 @@ def recommend_instant_config(
             topo = "peer"
 
     # KV: pick near-lossless by default, or compact on tight VRAM / high-ctx concurrent server
+    largest = get_largest_context(mode_plan(probe, topo))
     kv_levels = _filter_kv_levels(probe, min_kv, False, use_case_name=use_case.name, model_max=model_max)
     kv = baseline.recommended_kv if baseline.recommended_kv in kv_levels else (kv_levels[0] if kv_levels else "fp16")
     if prof.vram_tier in ("tight", "mid") and "int8" in kv_levels:

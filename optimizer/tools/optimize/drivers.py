@@ -17,7 +17,7 @@ import time
 from typing import Any
 
 from .factors import UseCaseSpec, config_to_engine_flags, config_to_server_flags, resolve_model_max_context
-from .probe import ProbeResult, get_largest_context
+from .probe import ProbeResult, context_limits
 
 MAX_PLAUSIBLE_TG_TPS = 2500.0
 MAX_PLAUSIBLE_PP_TPS = 60000.0
@@ -152,6 +152,7 @@ def run_bench_trial(
 
     results = doc.get("results") or []
     by_rep_tg: dict[int, tuple[float, float]] = {}
+    measured_fixtures: dict[int, set[str]] = {}
     pp_by_depth: dict[int, list[dict[str, float]]] = {}
     acc_vals: list[float] = []
     ms_win_vals: list[float] = []
@@ -161,7 +162,7 @@ def run_bench_trial(
         rep = int(r.get("repetition", 1))
         test = str(r.get("test", ""))
         sm_val = r.get("sm_mhz") or r.get("sm_mhz_after")
-        if sm_val:
+        if sm_val and int(sm_val) > 0:
             sm_clocks.append(int(sm_val))
         if test.startswith("pp"):
             m_depth = re.search(r"(\d+)", test)
@@ -172,6 +173,7 @@ def run_bench_trial(
                 "wall_s": float(r.get("wall_s", 0.0) or 0.0),
             })
         elif test.startswith("tg "):
+            measured_fixtures.setdefault(rep, set()).add(test[3:])
             toks = float(r.get("tokens", 0.0) or 0.0)
             ms = float(r.get("decode_ms", 0.0) or 0.0)
             prev_toks, prev_ms = by_rep_tg.get(rep, (0.0, 0.0))
@@ -190,8 +192,20 @@ def run_bench_trial(
         return {"status": "IMPLAUSIBLE", "tg_tps": 0.0, "pp_tps": 0.0, "elapsed_s": elapsed, "error": tg_reason}
 
     pp_by_depth_med: dict[str, float] = {}
-    for depth in sorted(pp_by_depth):
-        med_depth, _, _, _ = validate_measurements(pp_by_depth[depth], max_ceiling=MAX_PLAUSIBLE_PP_TPS)
+    anomalies = []
+    if tg_rej or len(by_rep_tg) < reps:
+        anomalies.append("Some decode repetitions were missing or rejected.")
+    if any(tests != set(fixtures.split(",")) for tests in measured_fixtures.values()):
+        anomalies.append("The returned decode fixtures differ from the requested workload.")
+    if tg_spread > 15:
+        anomalies.append(f"Decode throughput varied by {tg_spread:.1f}% across repetitions.")
+    if sm_clocks and min(sm_clocks) < max(sm_clocks) * 0.8:
+        anomalies.append("GPU clock varied by more than 20% across tests.")
+    for depth in clamped_depths:
+        samples = pp_by_depth.get(depth, [])
+        med_depth, spread, rejected, _ = validate_measurements(samples, max_ceiling=MAX_PLAUSIBLE_PP_TPS)
+        if rejected or len(samples) < reps or spread > 15:
+            anomalies.append(f"Missing, rejected or inconsistent prefill measurements at {depth} tokens.")
         if med_depth > 0:
             pp_by_depth_med[str(depth)] = med_depth
     pp_med = pp_by_depth_med.get("16384", next(iter(pp_by_depth_med.values()), 0.0))
@@ -204,6 +218,8 @@ def run_bench_trial(
         "pp_tps": pp_med,
         "pp_by_depth": pp_by_depth_med,
         "fixtures": fixtures,
+        "anomalies": anomalies,
+        "valid_reps": len(tg_samples) - tg_rej,
         "spread_pct": tg_spread,
         "rejected_reps": tg_rej,
         "acceptance_pct": round(statistics.mean(acc_vals), 1) if acc_vals else 0.0,
@@ -507,7 +523,7 @@ def run_server_trial(
             tot_cached = sum(int(r.get("cached_tokens", 0) or 0) for r in ok_streams)
             wave_hits.append(100.0 * tot_cached / tot_prompt if tot_prompt > 0 else 0.0)
 
-        agg_med, _, agg_rej, agg_reason = validate_measurements(
+        agg_med, agg_spread, agg_rej, agg_reason = validate_measurements(
             wave_samples, max_ceiling=MAX_PLAUSIBLE_TG_TPS * max(1, n_streams)
         )
         if agg_med <= 0 or agg_rej > 0:
@@ -534,6 +550,9 @@ def run_server_trial(
             "status": "OK",
             "tg_tps": med_s,
             "agg_tps": agg_tps,
+            "valid_reps": len(wave_samples),
+            "spread_pct": agg_spread,
+            "anomalies": [f"Aggregate throughput varied by {agg_spread:.1f}% across repetitions."] if agg_spread > 15 else [],
             "min_stream_tps": min_s,
             "ttft_ms": ttft_ms,
             "ttft_min_ms": ttft_min_ms,
@@ -565,7 +584,7 @@ def probe_context_ceiling(
 ) -> dict[str, Any]:
     """Test model-native max context first, then binary-search if it fails."""
     kv = str(base_cfg.get("kv") or (probe.gpu_plan.get("kv") or {}).get("default") or "fp16")
-    largest = get_largest_context(probe.gpu_plan).get(kv) or {}
+    largest = context_limits(probe, dict(base_cfg, kv=kv))
     model_max = resolve_model_max_context(probe, max_ctx_cap)
     hi = (min(model_max, int(largest.get("starts") or model_max)) // 1024) * 1024
     lo = int(base_cfg.get("max_context") or use_case.ctx_floor or 16384)

@@ -1,0 +1,89 @@
+{
+  "Qwen4-35B-A3B": {
+    "plans": {
+      "single": {
+        "starts": 1048576,
+        "fits": 729088
+      },
+      "peer": {
+        "starts": 1048576,
+        "fits": 1048576
+      },
+      "split": {
+        "starts": 1048576,
+        "fits": 1048576
+      }
+    },
+    "trial": {
+      "trial_id": "t001",
+      "config": {
+        "ple_io": "ram",
+        "gpu_topology": "single",
+        "gpu_share": "auto",
+        "kv": "int8",
+        "max_context": 1048576,
+        "spec": 8,
+        "drafter": "dflash2",
+        "suffix_draft": 5,
+        "no_prompt_split": true
+      },
+      "status": "OK",
+      "tg_tps": 703.75,
+      "pp_by_depth": {
+        "16384": 39145.5
+      },
+      "fixtures": "conv",
+      "context": 1048576,
+      "community_target_met": true
+    },
+    "reference": {
+      "similarity": 97.8,
+      "decode_conv_tps": 544.3,
+      "prefill_16k_tps": 29307.6,
+      "kv": "int8",
+      "gpu_mode": "single"
+    }
+  },
+  "Inkling-2-Mini": {
+    "plans": {
+      "single": {
+        "starts": 1048576,
+        "fits": 485376
+      },
+      "peer": {
+        "starts": 0,
+        "fits": 0
+      },
+      "split": {
+        "starts": 773120,
+        "fits": 773120
+      }
+    },
+    "trial": {
+      "trial_id": "t001",
+      "config": {
+        "gpu_topology": "single",
+        "gpu_share": "1,1",
+        "kv": "int8",
+        "max_context": 1048576,
+        "spec": 16,
+        "suffix_draft": 0
+      },
+      "status": "OK",
+      "tg_tps": 351.92,
+      "pp_by_depth": {
+        "16384": 16520.4
+      },
+      "fixtures": "conv",
+      "context": 1048576,
+      "community_target_met": true
+    },
+    "reference": {
+      "similarity": 96.9,
+      "decode_conv_tps": 377.7,
+      "prefill_16k_tps": 18469.6,
+      "kv": "int8",
+      "gpu_mode": "single"
+    }
+  }
+}
