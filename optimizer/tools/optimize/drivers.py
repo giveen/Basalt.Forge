@@ -150,6 +150,11 @@ def run_bench_trial(
     except json.JSONDecodeError as e:
         return {"status": "PARSE_FAIL", "tg_tps": 0.0, "pp_tps": 0.0, "elapsed_s": elapsed, "error": str(e)}
 
+    info = doc.get("engine_info")
+    if not isinstance(info, dict):
+        info = {}
+    placement = {key: int(str(info[key])) for key in ("spill_bytes", "spill_experts", "ram_experts_mib")
+                 if str(info.get(key, "")).isascii() and str(info.get(key, "")).isdigit()}
     results = doc.get("results") or []
     by_rep_tg: dict[int, tuple[float, float]] = {}
     measured_fixtures: dict[int, set[str]] = {}
@@ -214,6 +219,7 @@ def run_bench_trial(
 
     return {
         "status": "OK",
+        **placement,
         "tg_tps": tg_med,
         "pp_tps": pp_med,
         "pp_by_depth": pp_by_depth_med,

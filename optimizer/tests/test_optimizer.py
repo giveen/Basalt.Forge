@@ -181,6 +181,7 @@ class QuickComparisonTests(unittest.TestCase):
         self.assertEqual(reserve.levels, [12000])
         cfg = {"ram_reserve_mib": reserve.levels[0]}
         self.assertIn("--ram-reserve-mib", config_to_engine_flags(cfg, machine))
+        self.assertEqual(cli.FitCache.footprint_flags_for(cfg, machine)[-2:], ["--ram-reserve-mib", "12000"])
         self.assertEqual(config_to_basalt_config(cfg, "/tmp/test.basalt", machine)["engine"]["ram-reserve-mib"], 12000)
 
     def test_mixed_quant_prefers_ud_filename_and_marks_unknown_mix(self):
@@ -357,6 +358,35 @@ class QuickComparisonTests(unittest.TestCase):
                 self.assertTrue(Path(doc["config_path"]).is_file())
             return calls, doc
 
+    def test_saved_profile_comparison_matches_preview_and_preserves_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "saved.json"
+            source = json.dumps({"version": 2, "models": [{"model": str(Path("test.basalt").resolve()),
+                                "gpu": "0,1", "gpu-mode": "peer", "gpu-share": "4,1",
+                                "max-context": 1048576, "kv": "int8"}],
+                                "engine": {"ram-reserve-mib": 12288, "vram-reserve-mib": 500}})
+            path.write_text(source)
+            options = ["--compare-config", str(path), "--max-ctx", "4096", "--reps", "3"]
+            _, preview = self.run_cli(*options, plan=True)
+            calls, doc = self.run_cli(*options, "--config-out", str(Path(tmp) / "winner.json"))
+            self.assertEqual(preview["candidates"], calls)
+            self.assertEqual([c["max_context"] for c in calls], [4096, 4096])
+            self.assertEqual([c["ram_reserve_mib"] for c in calls], [12288, 12288])
+            self.assertIn("Saved profile selected", doc["recommendation"]["reason"])
+            self.assertIn("repetitions per profile: 3", doc["recommendation"]["reason"])
+            self.assertEqual(json.loads(Path(doc["config_path"]).read_text())["engine"]["vram-reserve-mib"], 500)
+            self.assertEqual(path.read_text(), source)
+            with self.assertRaisesRegex(ValueError, "selected model"):
+                cli._comparison_candidate(path, "another.basalt", calls[0], make_probe(), {})
+            with self.assertRaises(SystemExit):
+                self.run_cli(*options, "--config-out", str(path))
+            self.assertEqual(path.read_text(), source)
+            invalid = json.loads(source)
+            invalid["engine"]["unknown-setting"] = 3
+            path.write_text(json.dumps(invalid))
+            with self.assertRaisesRegex(ValueError, "cannot reproduce"):
+                cli._comparison_candidate(path, "test.basalt", calls[0], make_probe(), {})
+
     def test_plan_matches_quick_pair_and_failed_anchor_retries(self):
         _, plan = self.run_cli(plan=True)
         calls, doc = self.run_cli()
@@ -423,7 +453,8 @@ class PrefillClampTests(unittest.TestCase):
                     self.assertLessEqual(depth + 2048, ctx)
 
     def test_bench_command_uses_clamped_depths(self) -> None:
-        stdout = json.dumps({"results": [
+        stdout = json.dumps({"engine_info": {"spill_bytes": "52409671680", "spill_experts": "4720"},
+                             "results": [
             {"repetition": 1, "test": "pp16384", "engine_tok_s": 1000.0,
              "prompt_tokens": 16000, "wall_s": 16.0},
             {"repetition": 1, "test": "tg conv", "tokens": 100, "decode_ms": 1000.0},
@@ -453,6 +484,8 @@ class PrefillClampTests(unittest.TestCase):
                 timeout_s=10,
             )
             self.assertEqual(result["status"], "OK")
+            self.assertEqual(result["spill_bytes"], 52409671680)
+            self.assertEqual(result["spill_experts"], 4720)
             self.assertTrue(any("63488" in note for note in result["anomalies"]))
             args = run.call_args.args[0]
             self.assertEqual(args[args.index("-p") + 1], "16384,63488")

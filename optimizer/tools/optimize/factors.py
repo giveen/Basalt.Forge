@@ -858,7 +858,7 @@ class FitCache:
         footprint_value_flags = {
             "--gpu", "--gpu-mode", "--gpu-share", "--kv", "--max-context", "--kv-resident",
             "--draft-experts", "--ple-io", "--max-running", "--kv-pool",
-            "--vram-reserve-mib", "--peer-reserve-mib", "--resident-budget-gib",
+            "--vram-reserve-mib", "--peer-reserve-mib", "--resident-budget-gib", "--ram-reserve-mib",
         }
         footprint_switches = {"--peer-exclusive"}
         out: list[str] = []

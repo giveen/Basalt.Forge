@@ -54,6 +54,8 @@ def describe_selection(best, probe, baseline, reason):
         confidence = "High"
     if best.get("cached"):
         reason += " Reused a recent matching measurement."
+    if best.get("spill_bytes"):
+        reason += f" Basalt placed {best['spill_bytes'] / 1024**3:.1f} GiB of experts on disk. Disk reads may limit speed."
     topology = cfg.get("gpu_topology", "single")
     return dict(reason=f"{best['trial_id']} · {topology} GPU · {cfg.get('kv', 'default')} KV. {reason}",
                 confidence=confidence, anomalies=issues, cached=bool(best.get("cached")),
@@ -193,19 +195,25 @@ def write_html_report(
     for t in trials:
         cfg = html.escape(json.dumps(t.get("config") or {}, sort_keys=True))
         ttft = t.get("ttft_ms")
+        spill = f"{t['spill_bytes'] / 1024**3:.1f}" if "spill_bytes" in t else "—"
+        notes = [*t.get("anomalies", [])]
+        if t.get("error"):
+            notes.append(str(t["error"]))
+        source = "Cached" if t.get("cached") else "Skipped" if t.get("status") == "SKIP_PRED" else "Local"
+        if (t.get("config") or {}).get("source") == "saved":
+            source = "Saved settings"
         ttft_html = f"{float(ttft):.1f}" if ttft is not None else "—"
         rows_html.append(
             f"<tr><td>{html.escape(str(t.get('trial_id', '')))}</td>"
             f"<td>{html.escape(str(t.get('status', '')))}</td>"
-            f"<td>{'Cached' if t.get('cached') else 'Skipped' if t.get('status') == 'SKIP_PRED' else 'Local'}</td>"
-            f"<td>{html.escape(' '.join(t.get('anomalies', [])))}</td>"
+            f"<td>{source}</td><td>{html.escape(' '.join(notes))}</td>"
             f"<td>{html.escape(str(t.get('fixtures', '—')))}</td>"
             f"<td>{float(t.get('tg_tps', 0) or 0):.1f}</td>"
             f"<td>{float(t.get('agg_tps', 0) or 0):.1f}</td>"
             f"<td>{float(t.get('pp_tps', 0) or 0):.1f}</td>"
             f"<td>{ttft_html}</td>"
             f"<td>{int(t.get('context', 0) or 0)}</td>"
-            f"<td><code>{cfg}</code></td></tr>"
+            f"<td>{spill}</td><td><details><summary>Settings</summary><code>{cfg}</code></details></td></tr>"
         )
 
     pareto_rows = "".join(
@@ -246,7 +254,7 @@ code {{ color: #a5f3fc; }}
 {effects_svg}
 <h2>All Trials ({len(trials)})</h2>
 <table>
-<thead><tr><th>Trial</th><th>Status</th><th>Source</th><th>Warnings</th><th>Fixtures</th><th>tg t/s</th><th>agg t/s</th><th>pp t/s</th><th>TTFT ms</th><th>Context</th><th>Config</th></tr></thead>
+<thead><tr><th>Trial</th><th>Status</th><th>Source</th><th>Warnings</th><th>Fixtures</th><th>tg t/s</th><th>agg t/s</th><th>pp t/s</th><th>TTFT ms</th><th>Context</th><th>Experts on disk (GiB)</th><th>Config</th></tr></thead>
 <tbody>{"".join(rows_html)}</tbody>
 </table>
 </body>

@@ -631,6 +631,9 @@ impl Forge {
                     SOFT,
                 ))
                 .child(self.field("serve-port"))
+                .child(label("Compare with a saved profile", 12.5, SOFT))
+                .child(self.field("compare-config"))
+                .child(label("Quick compares both profiles at the same context and RAM reserve. Choose Auto or Single stream. Set Repetitions to repeat the workload. Forge saves the winner separately.", 12., MUTED).w_full())
                 .child(field_pair(
                     "Max context cap",
                     "max-ctx",

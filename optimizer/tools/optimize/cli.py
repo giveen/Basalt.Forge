@@ -32,6 +32,7 @@ from .factors import (
     FitCache,
     build_factor_space,
     config_key,
+    config_to_basalt_config,
     config_to_engine_flags,
     config_to_server_flags,
     recommend_instant_config,
@@ -362,11 +363,66 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--device-bin", default="")
     ap.add_argument("--community-dir", default="")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--compare-config", help="Compare a saved single-stream profile against Quick at the same context and RAM reserve")
     return ap
+
+
+def _host_memory_failed(trials):
+    return any(re.search(r"ram (critical|ran out)", str(t.get("error", "")), re.I) for t in trials)
+
+
+def _comparison_candidate(path, model, anchor, probe, pins):
+    """Import only settings Forge can preserve through a config round trip."""
+    try:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Cannot read comparison profile: {exc}") from exc
+    if (not isinstance(doc, dict) or doc.get("version") != 2
+            or not isinstance(doc.get("models"), list) or len(doc["models"]) != 1
+            or not isinstance(doc["models"][0], dict) or not isinstance(doc.get("engine", {}), dict)):
+        raise ValueError("Comparison requires a version 2 profile with one model.")
+    entry = doc["models"][0]
+    if not isinstance(entry.get("model"), str) or Path(entry["model"]).resolve() != Path(model).resolve():
+        raise ValueError("The comparison profile must use the selected model pack.")
+    if entry.get("max-running", 1) != 1 or entry.get("kv-pool"):
+        raise ValueError("Choose a single-stream comparison profile.")
+    engine = doc.get("engine", {})
+    cfg = {k.replace("-", "_"): v for k, v in {**entry, **engine}.items()
+           if k not in ("gpu", "model", "gpu-mode")}
+    cfg["gpu_topology"] = entry.get("gpu-mode", "single")
+    try:
+        emitted = config_to_basalt_config(cfg, entry["model"], probe)
+        if emitted["models"][0] != entry or emitted.get("engine", {}) != engine:
+            raise ValueError("The profile contains settings or GPU placement Forge cannot reproduce.")
+        config_to_engine_flags(cfg, probe)
+    except (TypeError, OverflowError) as exc:
+        raise ValueError("Invalid comparison profile settings.") from exc
+    ctx = int(anchor["max_context"])
+    if ctx > int(entry.get("max-context", ctx)):
+        raise ValueError("Set Max context cap at or below the comparison profile's context.")
+    cfg["max_context"] = ctx
+    reserve = max(int(cfg.get("ram_reserve_mib", 0)), int(anchor.get("ram_reserve_mib", 0)))
+    if reserve:
+        cfg["ram_reserve_mib"] = reserve
+    for key, value in pins.items():
+        if cfg.get(key) != value:
+            raise ValueError(f"Comparison profile conflicts with pin {key}.")
+    first = dict(anchor)
+    if reserve:
+        if "--ram-reserve-mib" not in config_to_engine_flags(cfg, probe):
+            raise ValueError("This engine cannot apply the comparison RAM reserve.")
+        first["ram_reserve_mib"] = reserve
+    return first, {**cfg, "source": "saved"}
 
 
 def _quick_plan(anchor, design, probe, uc, baseline, args):
     """Preview and execution must prioritize the same first two candidates."""
+    if args.compare_config:
+        first, saved = _comparison_candidate(args.compare_config, args.model_flag or args.model_pos,
+                                             anchor, probe, _parse_pins(args.pin))
+        if not args.allow_lossy and (saved.get("relaxed_drafting") or saved.get("route_tail_skip")):
+            raise ValueError("The saved profile uses lossy settings. Enable Allow lossy to compare it.")
+        return first, [saved], None
     choices = _quick_candidates(anchor, design, probe, uc)
     reference = None
     if args.use_case == "auto" and not args.max_runs and choices:
@@ -416,6 +472,12 @@ def main(argv: list[str] | None = None) -> int:
             ap.error(msg + "\nPass MODEL.basalt or --model FILE.basalt.")
 
     pins = _parse_pins(a.pin)
+    if a.compare_config:
+        a.model_flag = model_path
+        if a.instant_config or a.use_case not in ("auto", "single") or a.max_runs == 1 or a.min_kv != "auto":
+            ap.error("Compare requires Auto or Single stream, automatic KV floor and room for two trials.")
+        if a.config_out and Path(a.config_out).resolve() == Path(a.compare_config).resolve():
+            ap.error("Choose a different output path to preserve the comparison profile.")
     factor_overrides = _parse_kv_pairs(a.factor)
     probe = probe_system(model_path, engine_bin, bench_bin, device_bin, repo_root)
     baseline = match_baseline(probe, community_dir, gpu_mode_filter=str(pins.get("gpu_topology", "")))
@@ -527,8 +589,11 @@ def main(argv: list[str] | None = None) -> int:
     has_targets = any([a.target_tps > 0, a.target_pp_tps > 0, a.target_ctx > 0, a.min_stream_tps > 0])
     quick_pair = a.quick and not any((
         a.full, a.exhaustive, a.screen, a.confirm, a.iterate > 1,
-        a.levels, a.reps, factor_overrides, has_targets,
+        a.levels, a.reps and not a.compare_config, factor_overrides, has_targets,
     ))
+
+    if a.compare_config and not quick_pair:
+        ap.error("Compare requires Quick without advanced sweep options or targets.")
 
     def workload(name):
         spec = USE_CASES[name]
@@ -562,9 +627,12 @@ def main(argv: list[str] | None = None) -> int:
         planned = len(cfgs)
         preview_candidates = []
         if quick_pair:
-            anchor, choices, reference = _quick_plan(anchor, cfgs, probe, uc, baseline, a)
+            try:
+                anchor, choices, reference = _quick_plan(anchor, cfgs, probe, uc, baseline, a)
+            except ValueError as exc:
+                ap.error(str(exc))
             planned = min(a.max_runs if a.max_runs > 0 else 2, 2, 1 + len(choices))
-            oa_name = "Quick comparison"
+            oa_name = "Forge vs saved profile · matched context and RAM reserve" if a.compare_config else "Quick comparison"
             if reference:
                 oa_name = "Auto · native context first, second profile if below community target"
             preview_candidates = [anchor, *choices[:max(0, planned - 1)]]
@@ -606,6 +674,16 @@ def main(argv: list[str] | None = None) -> int:
     else:
         slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", Path(model_path).stem).strip("-")
         out_dir = Path.cwd() / "basalt-optimize-runs" / f"{slug}-{time.strftime('%Y%m%d-%H%M%S')}"
+    if a.compare_config:
+        source = Path(a.compare_config).resolve()
+        outputs = [out_dir / name for name in ("probe.json", "baseline.json", "summary.json",
+                                                "trials.jsonl", "basalt_config.json", "report.html")]
+        if a.html:
+            outputs.append(Path(a.html))
+        if any(source == target.resolve() for target in outputs):
+            ap.error("Choose a new run folder to preserve the comparison profile.")
+        if not _validate_config(engine_bin, source):
+            ap.error("The comparison profile failed Basalt's config check.")
     ledger = TrialLedger(out_dir)
     ledger.save_json("probe.json", probe.to_dict())
     ledger.save_json("baseline.json", baseline.to_dict())
@@ -636,7 +714,7 @@ def main(argv: list[str] | None = None) -> int:
             cfg = {"media_cache": True, **cfg, "vision": "dynamic"}
         ckey = config_key({"config": cfg, "context": context})
         existing = ledger.get(ckey)
-        if (not confirm and existing is not None and existing.get("status") == "OK"
+        if (not a.compare_config and not confirm and existing is not None and existing.get("status") == "OK"
                 and not existing.get("anomalies")):
             return existing
 
@@ -662,7 +740,7 @@ def main(argv: list[str] | None = None) -> int:
                 return rec
 
         ledger.record_pending(tid, ckey, cfg)
-        res = None if confirm else cache.get(ckey, uc)
+        res = None if confirm or a.compare_config else cache.get(ckey, uc)
         if res is not None:
             print(f"Reusing a matching measurement for {tid}.", file=sys.stderr)
         elif uc.driver == "server":
@@ -742,7 +820,10 @@ def main(argv: list[str] | None = None) -> int:
         first = anchor
         if quick_pair:
             _, design = select_orthogonal_array(factors, max_levels=max_levels, defaults=anchor)
-            first, quick_choices, reference = _quick_plan(anchor, design, probe, uc, baseline, a)
+            try:
+                first, quick_choices, reference = _quick_plan(anchor, design, probe, uc, baseline, a)
+            except ValueError as exc:
+                ap.error(str(exc))
         anchor_res = execute_cfg(first, uc, context)
         uc_trials.append(anchor_res)
         all_trials.append(anchor_res)
@@ -801,11 +882,7 @@ def main(argv: list[str] | None = None) -> int:
             for c in cfgs:
                 if quick_pair and sum(t["status"] == "OK" for t in uc_trials) >= 2:
                     break
-                if quick_pair and (len(uc_trials) >= 4 or any(
-                    "ram critical" in str(t.get("error", "")).lower()
-                    or "ram ran out" in str(t.get("error", "")).lower()
-                    for t in uc_trials
-                )):
+                if quick_pair and (len(uc_trials) >= 4 or _host_memory_failed(uc_trials)):
                     print("Stopping Quick after a host memory failure or four attempts.", file=sys.stderr)
                     break
                 if a.max_runs > 0 and trial_counter >= a.max_runs:
@@ -830,7 +907,7 @@ def main(argv: list[str] | None = None) -> int:
             cur_factors = narrow_factors(cur_factors, uc_effects, oob)
 
         do_ceil = a.probe_ceiling if a.probe_ceiling is not None else (uc.probe_ceiling and not a.no_probe_ceiling)
-        if do_ceil:
+        if do_ceil and not _host_memory_failed(uc_trials):
             picks = select_picks(uc_trials, metric_key=metric_key)
             if picks.get("max_context"):
                 ceiling_info = probe_context_ceiling(
@@ -867,6 +944,12 @@ def main(argv: list[str] | None = None) -> int:
         if mc_pick is not best:
             reason = "Largest measured context within 3% of the balanced profile's throughput."
         best = mc_pick
+    if a.compare_config and best:
+        other = next((t for t in final_trials if t is not best and t["status"] == "OK"), None)
+        name = "Saved profile" if best["config"].get("source") == "saved" else "Forge"
+        reason = (f"{name} selected at {best['tg_tps']:.2f} vs {other['tg_tps']:.2f} t/s "
+                  f"at {best['context']} tokens. Requested repetitions per profile: {reps}."
+                  if other else f"{name} was the only successful trial. No speed comparison is available.")
     cfg_path: Path | None = None
     recommendation = None
     publish_errors = []

@@ -28,6 +28,7 @@ fn config_brief(trial: &Value) -> String {
         return String::new();
     };
     let keys = [
+        "source",
         "kv",
         "max_context",
         "gpu_topology",
@@ -511,6 +512,10 @@ impl Forge {
             let ctx = context_of(trial);
             let elapsed = trial["elapsed_s"].as_f64().unwrap_or(0.0);
             let brief = config_brief(trial);
+            let brief = match trial["spill_bytes"].as_u64() {
+                Some(bytes) => format!("{:.1} GiB on disk · {brief}", bytes as f64 / 1073741824.),
+                None => brief,
+            };
             let selected = self
                 .s
                 .selected_trial
@@ -1084,7 +1089,14 @@ impl Forge {
                         panel()
                             .child(section_title(
                                 format!("Selected trial {id} · {status} · {uc}"),
-                                "Full configuration for this trial.",
+                                match trial["spill_bytes"].as_u64() {
+                                    Some(bytes) => format!(
+                                        "{:.1} GiB of experts on disk · {} experts",
+                                        bytes as f64 / 1073741824.,
+                                        compact_value(&trial["spill_experts"])
+                                    ),
+                                    None => "Full configuration for this trial.".to_string(),
+                                },
                             ))
                             .when(!failure.is_empty(), |d| {
                                 let text = failure.clone();
@@ -1160,7 +1172,13 @@ impl Forge {
                                     format!(
                                         "Candidate {}{}",
                                         i + 1,
-                                        if i > 0 { " · may be skipped" } else { "" }
+                                        if candidate["source"] == "saved" {
+                                            " · saved settings"
+                                        } else if i > 0 {
+                                            " · may be skipped"
+                                        } else {
+                                            ""
+                                        }
                                     ),
                                     12.5,
                                     SOFT,

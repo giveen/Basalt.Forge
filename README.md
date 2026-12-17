@@ -175,6 +175,12 @@ Auto can test native context first when a community run scores at least 90% simi
 
 ### Reading the recommendation
 
+To compare your own profile, choose **Quick** with **Auto** or **Single stream**. In **Advanced options**, enter the absolute path to a trusted single-model Basalt v2 JSON file under **Compare with a saved profile**. Preview shows both candidates. Forge checks the pack and GPU placement and rejects settings it cannot reproduce. It uses the model and engine settings from the file and creates its own local server settings.
+
+Forge measures its first candidate and the saved settings with the same context, seed, conversation workload and prefill depths. Both use the larger RAM reserve. Set **Max context cap** if you want a smaller limit. These measurements bypass cache reuse and community early stopping. A RAM failure stops the comparison. Forge writes the winning settings to the run folder. A single run can vary with disk and memory pressure. Increase **Repetitions** to repeat the workload within each model load.
+
+The optimizer CLI accepts `--quick --use-case single --compare-config /path/to/profile.json`. The reported disk size describes expert placement at startup. It does not measure how many bytes were read during decoding.
+
 **Saved context** sets the serving limit in `basalt_config.json`. **Resident estimate** shows how many tokens may fit while keeping routed experts on the GPUs. **Startup estimate** shows how much context may load if some experts move to system RAM. These estimates depend on GPU placement and KV format. They do not measure sustained speed at maximum context.
 
 **Longest tested** compares successful benchmark trials. A single trial can also win Fastest and Balanced. Forge shows that trial once. For a longer serving context, choose the Max context goal and check the saved limit after benchmarking.
