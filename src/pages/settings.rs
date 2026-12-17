@@ -212,7 +212,7 @@ impl Forge {
                 ));
         }
         install_panel = install_panel.child(label(
-            "The optimizer is built into Forge from Basalt PR #2756. Forge never changes the Basalt install.",
+            "Forge saves each profile separately and leaves your current Basalt configuration unchanged.",
             12.5,
             MUTED,
         ));
@@ -225,7 +225,7 @@ impl Forge {
             ))
             .child(field_shell(self.field_inline("python"), Vec::new()))
             .child(label(
-                "Used as the Python interpreter for the built-in optimizer when set. The install needs numpy and the rest of Basalt's tools to pass the self-test.",
+                "If you choose another interpreter, it must have NumPy installed.",
                 12.5,
                 MUTED,
             ));
@@ -311,9 +311,9 @@ impl Forge {
                 .gap(px(10.))
                 .child(header)
                 .child(install_panel)
-                .child(python_panel)
                 .child(models_panel)
                 .child(runs_panel)
+                .child(python_panel)
                 .child(about_panel),
         )
     }

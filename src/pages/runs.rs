@@ -1,4 +1,5 @@
 use crate::app::Forge;
+use crate::optimizer::Goal;
 use crate::state::Page;
 use crate::theme::*;
 use gpui::prelude::*;
@@ -104,6 +105,11 @@ impl Forge {
                     .border_1()
                     .border_color(rgba(BORDER_SUBTLE))
                     .child(icon(mode_icon_name).size(px(14.)));
+                let goal = Goal::ALL
+                    .into_iter()
+                    .find(|goal| goal.value() == record.goal)
+                    .map(|goal| goal.label().to_string())
+                    .unwrap_or_else(|| record.goal.clone());
                 let meta_row = row()
                     .w_full()
                     .min_w_0()
@@ -113,7 +119,7 @@ impl Forge {
                     .gap_y(px(2.))
                     .child(label(mode_title, 12., SOFT))
                     .child(meta_dot())
-                    .child(label(record.goal.clone(), 12., SOFT))
+                    .child(label(goal, 12., SOFT))
                     .child(meta_dot())
                     .child(mono(short_time(&record.created), 10.5, MUTED));
                 let mut info_col = col()
@@ -146,7 +152,10 @@ impl Forge {
                     .px(px(10.))
                     .text_size(px(12.));
                 let mut actions = row().flex_none().gap(px(6.));
-                if !record.config_path.is_empty() {
+                if record.status == "done"
+                    && record.mode != "plan"
+                    && !record.config_path.is_empty()
+                {
                     let tip_text = record.config_path.clone();
                     let copy_path = record.config_path.clone();
                     let chip = action(
@@ -162,7 +171,7 @@ impl Forge {
                             .border_color(rgba(BORDER_SUBTLE))
                             .hover(|d| d.bg(rgb(HOVER)).border_color(rgba(BORDER_STRONG)))
                             .child(icon("copy").size(px(11.)).text_color(rgb(MUTED)))
-                            .child(mono("basalt_config.json", 10.5, MUTED)),
+                            .child(label("Copy config path", 12., SOFT)),
                         move |ui, _, cx| ui.copy_text(copy_path.clone(), "Config path copied.", cx),
                     )
                     .tooltip(move |_, cx| {
