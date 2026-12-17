@@ -25,14 +25,19 @@ pub fn discover(root: &Path, extra_dirs: &[String]) -> Vec<ModelPack> {
             dirs.push(PathBuf::from(extra_dir));
         }
     }
-    let part_re = Regex::new(r"(?i)-(\d+)\.basalt$").unwrap();
+    static PART: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"(?i)-(\d+)\.basalt$").unwrap());
     let mut found = Vec::new();
     let mut seen = HashSet::new();
+    let mut roots = HashSet::new();
     for dir in dirs {
-        if !dir.is_dir() {
+        // Entries below the root exclude symlinks. Resolve the root once,
+        // including aliases from the previously selected pack's folder.
+        let dir = fs::canonicalize(&dir).unwrap_or(dir);
+        if !roots.insert(dir.clone()) {
             continue;
         }
-        let mut stack = vec![(dir.clone(), 0usize)];
+        let mut stack = vec![(dir, 0usize)];
         while let Some((folder, depth)) = stack.pop() {
             if depth > 3 {
                 continue;
@@ -53,10 +58,13 @@ pub fn discover(root: &Path, extra_dirs: &[String]) -> Vec<ModelPack> {
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if !name.to_ascii_lowercase().ends_with(".basalt") {
+                if !path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("basalt"))
+                {
                     continue;
                 }
-                if let Some(caps) = part_re.captures(&name)
+                if let Some(caps) = PART.captures(&name)
                     && caps
                         .get(1)
                         .and_then(|m| m.as_str().parse::<u32>().ok())
@@ -64,9 +72,7 @@ pub fn discover(root: &Path, extra_dirs: &[String]) -> Vec<ModelPack> {
                 {
                     continue;
                 }
-                let canonical = fs::canonicalize(&path).unwrap_or(path.clone());
-                let key = canonical.to_string_lossy().into_owned();
-                if !seen.insert(key) {
+                if !seen.insert(path.clone()) {
                     continue;
                 }
                 let meta = entry.metadata().ok();
@@ -77,18 +83,10 @@ pub fn discover(root: &Path, extra_dirs: &[String]) -> Vec<ModelPack> {
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                let dir = canonical
-                    .parent()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let name = canonical
-                    .file_name()
-                    .map(|v| v.to_string_lossy().into_owned())
-                    .unwrap_or(name);
                 found.push(ModelPack {
-                    path: canonical.to_string_lossy().into_owned(),
+                    path: path.to_string_lossy().into_owned(),
                     name,
-                    dir,
+                    dir: folder.to_string_lossy().into_owned(),
                     size,
                     modified,
                 });
@@ -101,9 +99,6 @@ pub fn discover(root: &Path, extra_dirs: &[String]) -> Vec<ModelPack> {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.path.cmp(&b.path))
     });
-    if found.len() > 300 {
-        found.truncate(300);
-    }
     found
 }
 
@@ -215,6 +210,17 @@ mod tests {
     }
 
     #[test]
+    fn large_libraries_include_older_packs_once() {
+        let temp = Temp::new("library");
+        let models = temp.path().join("models");
+        for i in 0..320 {
+            write(&models.join(format!("pack{i}.basalt")));
+        }
+        let found = discover(temp.path(), &[models.to_string_lossy().into_owned()]);
+        assert_eq!(found.len(), 320);
+    }
+
+    #[test]
     fn discovery_keeps_more_than_part_one_only_when_not_numbered() {
         let temp = Temp::new("parts");
         let root = temp.path().join("install");
@@ -225,7 +231,7 @@ mod tests {
         write(&models.join("model-1.basalt"));
         write(&models.join("model-2.basalt"));
         write(&models.join("model-002.basalt"));
-        write(&models.join("model-01.BASALT"));
+        write(&models.join("upper-01.BASALT"));
         let found = discover(&root, &[]);
         let names = found
             .iter()
@@ -234,7 +240,7 @@ mod tests {
         assert!(names.contains("model-name.basalt"));
         assert!(names.contains("model-01.basalt"));
         assert!(names.contains("model-1.basalt"));
-        assert!(names.contains("model-01.BASALT"));
+        assert!(names.contains("upper-01.BASALT"));
         assert!(!names.contains("model-02.basalt"));
         assert!(!names.contains("model-2.basalt"));
         assert!(!names.contains("model-002.basalt"));
