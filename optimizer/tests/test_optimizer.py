@@ -20,7 +20,7 @@ from pathlib import Path
 OPTIMIZER_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(OPTIMIZER_ROOT))
 
-from tools.optimize import cli  # noqa: E402
+from tools.optimize import cli, probe  # noqa: E402
 from tools.optimize.baselines import (  # noqa: E402
     BaselineSummary,
     _norm_slug,
@@ -525,6 +525,20 @@ class ReportAndSelectionTests(unittest.TestCase):
 
 
 class ProbeAndLedgerTests(unittest.TestCase):
+    def test_pool_checks_reuse_the_primary_plan(self):
+        sample = make_probe()
+        with (
+            patch.object(probe, "_probe_hardware", return_value=sample.hardware),
+            patch.object(probe, "_probe_pack", return_value=sample.pack),
+            patch.object(probe, "_run_cmd", return_value=(0, "--spec", "")),
+            patch.object(probe, "_run_gpu_plan", return_value=sample.gpu_plan) as plan,
+        ):
+            result = probe.probe_system("test.basalt", "engine", "bench", "device", ".")
+        self.assertTrue(result.pool_eligible)
+        self.assertEqual(result.supported_flags, ["--spec"])
+        self.assertEqual(plan.call_count, 4)
+        self.assertEqual(sum(c.args[2] == ["--gpu", "0"] for c in plan.call_args_list), 1)
+
     def test_probe_context_helpers(self) -> None:
         probe = make_probe()
         plan = {

@@ -8,6 +8,7 @@ import re
 import subprocess
 import tomllib
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -636,12 +637,16 @@ def probe_system(
     model_p = Path(model_path).resolve()
     root_p = Path(repo_root).resolve()
 
-    hw = _probe_hardware(engine_bin, bench_bin, device_bin)
+    # Overlap metadata I/O with device discovery, keeping GPU work serialized
+    # so two simultaneous CUDA contexts cannot distort the free VRAM readings.
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        hardware = executor.submit(_probe_hardware, engine_bin, bench_bin, device_bin)
+        rc_f, out_f, _ = _run_cmd([engine_bin, "--list-flags"], timeout=15)
+        supported_flags = [ln.strip() for ln in out_f.splitlines() if ln.strip().startswith("--")] if rc_f == 0 else []
+        flag_specs = _load_flag_specs(root_p)
+        pack = _probe_pack(model_p)
+        hw = hardware.result()
     profile = classify_hardware(hw)
-    rc_f, out_f, _ = _run_cmd([engine_bin, "--list-flags"], timeout=15)
-    supported_flags = [ln.strip() for ln in out_f.splitlines() if ln.strip().startswith("--")] if rc_f == 0 else []
-    flag_specs = _load_flag_specs(root_p)
-    pack = _probe_pack(model_p)
 
     primary_plan = _run_gpu_plan(engine_bin, model_p, ["--gpu", str(profile.main_gpu)])
     if primary_plan.get("model"):
@@ -680,7 +685,7 @@ def probe_system(
 
         all_fit = True
         for cid in split_cards:
-            p = _run_gpu_plan(engine_bin, model_p, ["--gpu", cid])
+            p = primary_plan if cid == str(profile.main_gpu) else _run_gpu_plan(engine_bin, model_p, ["--gpu", cid])
             mem = p.get("memory") or {}
             if p.get("error") or mem.get("verdict") == "no":
                 all_fit = False
