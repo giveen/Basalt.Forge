@@ -97,6 +97,8 @@ pub struct RunRecord {
     pub dir: String,
     pub created: String,
     pub updated: String,
+    /// Wall time for the latest optimizer invocation, excluding time paused.
+    pub elapsed_secs: Option<u64>,
     pub model: String,
     pub model_name: String,
     pub mode: String,

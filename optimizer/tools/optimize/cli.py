@@ -25,7 +25,7 @@ from .doe import (
     taguchi_main_effects,
     verify_orthogonality,
 )
-from .drivers import probe_context_ceiling, run_bench_trial, run_server_trial, validate_measurements
+from .drivers import HOST_MEMORY_ERROR, probe_context_ceiling, run_bench_trial, run_server_trial, validate_measurements
 from .factors import (
     USE_CASES,
     Factor,
@@ -378,7 +378,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _host_memory_failed(trials):
-    return any(re.search(r"ram (critical|ran out)", str(t.get("error", "")), re.I) for t in trials)
+    return any(HOST_MEMORY_ERROR.search(str(t.get("error", ""))) for t in trials)
 
 
 def _comparison_candidate(path, model, anchor, probe, pins):
@@ -990,7 +990,15 @@ def main(argv: list[str] | None = None) -> int:
                "valid": bool(cfg_path), "config_path": str(cfg_path) if cfg_path else None,
                "html_path": str(html_path)}
     if not cfg_path:
-        outcome["error"] = publish_errors[0] if publish_errors else ("Profile validation failed." if best else "No successful benchmark trials.")
+        if best:
+            outcome["error"] = publish_errors[0] if publish_errors else "Profile validation failed."
+        else:
+            failures = [t for t in reversed(final_trials) if t.get("error")]
+            cause = next((t for t in failures if t["status"] != "SKIP_PRED"), None)
+            cause = cause or next(iter(failures), None)
+            outcome["error"] = "No successful benchmark trials."
+            if cause:
+                outcome["error"] += f" [{cause['trial_id']}] {cause['error']}"
         print(outcome["error"], file=sys.stderr)
     ledger.save_json("summary.json", {**outcome, "use_cases": trials_by_uc})
 

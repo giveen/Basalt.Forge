@@ -1,6 +1,6 @@
 [package]
 name = "basalt-forge"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -32,6 +32,8 @@ windows-sys = { version = "0.61", features = [
 
 # xattr 0.2.3 uses libc::ENOATTR, which libc no longer defines on Linux. See third_party/xattr-0.2.3/BASALT.md.
 [patch.crates-io]
+# Keep grid >= 1.0.1 in Cargo.lock (GHSA-38c5-483c-4qqp).
+taffy = { path = "third_party/taffy-compat" }
 xattr = { path = "third_party/xattr-0.2.3" }
 
 [profile.release]

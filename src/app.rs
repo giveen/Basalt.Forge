@@ -891,6 +891,7 @@ impl Forge {
         let Some(active) = self.s.active_run.take() else {
             return;
         };
+        let elapsed_secs = Some(active.started.elapsed().as_secs());
         let run_dir = PathBuf::from(&active.request.run_dir);
         let parsed: Option<Value> = serde_json::from_str(stdout.trim()).ok();
         if let Some(value) = &parsed {
@@ -968,6 +969,7 @@ impl Forge {
             record.status = status.to_string();
             record.detail = detail.clone();
             record.updated = now.clone();
+            record.elapsed_secs = elapsed_secs;
             record.clone()
         } else {
             let model_name = active
@@ -980,6 +982,7 @@ impl Forge {
                 id: active.id.clone(),
                 dir: active.request.run_dir.clone(),
                 created: active.request.created.clone(),
+                elapsed_secs,
                 updated: now.clone(),
                 model: active.request.model.clone(),
                 model_name,
@@ -1114,6 +1117,7 @@ impl Forge {
             id: request.id.clone(),
             dir: request.run_dir.clone(),
             created: request.created.clone(),
+            elapsed_secs: None,
             updated: now,
             model: request.model.clone(),
             model_name: model.name.clone(),
@@ -1285,6 +1289,7 @@ impl Forge {
         if let Some(slot) = self.s.recent.iter_mut().find(|r| r.id == id) {
             slot.status = "running".into();
             slot.detail = "Resuming…".into();
+            slot.elapsed_secs = Some(0);
             slot.updated = now;
         }
         settings::save_recent(&self.s.recent).ok();

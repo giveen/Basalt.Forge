@@ -52,6 +52,7 @@ from tools.optimize.drivers import (  # noqa: E402
 from tools.optimize.factors import (  # noqa: E402
     USE_CASES,
     _filter_kv_levels,
+    _vram_share_ratio,
     config_key,
     config_to_basalt_config,
     config_to_engine_flags,
@@ -219,6 +220,32 @@ class QuickComparisonTests(unittest.TestCase):
         self.assertNotEqual(cli.FitCache("engine", "model", p).cache_key(first),
                             cli.FitCache("engine", "model", p).cache_key(control))
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux cgroup v2")
+    def test_large_pack_reserve_uses_cgroup_headroom(self):
+        doctor = json.dumps({"ram": {"total_mib": 256 * 1024, "available_mib": 220 * 1024}})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            membership = root / "membership"
+            membership.write_text("0::/forge.slice\n")
+            group = root / "forge.slice"
+            group.mkdir()
+            (group / "memory.max").write_text(str(110 * 1024**3))
+            (group / "memory.current").write_text(str(10 * 1024**3))
+            limits = probe._cgroup_memory_limits(membership, root)
+            with (patch.object(probe, "_cgroup_memory_limits", return_value=limits),
+                  patch.object(probe, "_run_cmd", side_effect=lambda args, **kw:
+                               (0, doctor, "") if "doctor" in args else (1, "", ""))):
+                hw = probe._probe_hardware("engine", "", "")
+        self.assertEqual(hw.ram_total_mib, 110 * 1024)
+        self.assertEqual(hw.ram_available_mib, 100 * 1024)
+        machine = make_probe()
+        machine.hardware = hw
+        machine.profile = probe.classify_hardware(hw)
+        machine.pack.total_bytes = 160 * 1024**3
+        factors = cli.build_factor_space(machine, BaselineSummary("", 0), USE_CASES["single"])
+        reserve = next(f for f in factors if f.name == "ram_reserve_mib")
+        self.assertEqual(reserve.levels, [10240])
+
     def test_large_pack_reserve_is_measured_and_saved(self):
         machine = make_probe()
         machine.pack.total_bytes = 240 * 1024**3
@@ -235,28 +262,76 @@ class QuickComparisonTests(unittest.TestCase):
         self.assertEqual(probe._detect_quant(None, {}, Path("DeepSeek-UD-IQ1_M.basalt"), entries), "IQ1_M")
         self.assertEqual(probe._detect_quant(None, {}, Path("unnamed.basalt"), entries), "MIXED")
 
+    def test_deepseek_mixed_layout_with_empty_metadata_name(self):
+        files = {"meta": b'{"name":"","gguf_kv":{"general.architecture":"deepseek41"}}',
+                 "experts.layout": b"e 0 0 16 19 17 100\ne 1 0 22 19 17 100\n"}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(probe, "ModelFile") as model:
+            path = Path(tmp) / "DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt"
+            path.touch()
+            model.return_value.names.return_value = list(files)
+            model.return_value.read.side_effect = files.__getitem__
+            pack = probe._probe_pack(path)
+            self.assertEqual(pack.expert_types, [16, 17, 19, 22])
+            self.assertEqual(pack.quant, "IQ1_M")
+
+    def test_gpu_order_survives_bandwidth_noise_and_enumeration_order(self):
+        machine = make_probe()
+        cards = machine.hardware.gpus
+        for card in cards:
+            card.arch = "12.0"
+            card.name = "RTX 5060 Ti"
+            card.vram_mib = 16384
+        cards[1].h2d_gbps += 0.1
+        cards.reverse()
+        machine.profile = probe.classify_hardware(machine.hardware)
+        for mode in ("peer", "split"):
+            cfg = {"gpu_topology": mode}
+            flags = config_to_engine_flags(cfg, machine)
+            self.assertEqual(flags[flags.index("--gpu") + 1], "0,1")
+            doc = config_to_basalt_config(cfg, "test.basalt", machine)
+            self.assertEqual(doc["models"][0]["gpu"], "0,1")
+        machine.gpu_plan["memory"]["verdict"] = "ram"
+        for goal in USE_CASES.values():
+            with self.subTest(goal=goal.name):
+                cfg = cli.recommend_instant_config(machine, BaselineSummary("", 0), goal)
+                doc = config_to_basalt_config(cfg, "test.basalt", machine)
+                self.assertEqual(doc["models"][0]["gpu"], "0,1")
+        cards[0].vram_mib *= 2
+        profile = probe.classify_hardware(machine.hardware)
+        self.assertEqual(profile.main_gpu, 1)
+        self.assertEqual(_vram_share_ratio(machine, profile.peer_gpus), "2,1")
+
     def test_explicit_busy_port_fails_before_probe(self):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen()
             port = listener.getsockname()[1]
-            with patch.object(cli, "probe_system") as machine, contextlib.redirect_stdout(io.StringIO()) as output:
-                result = cli.main(["model.basalt", "--run", "--json", "--serve-port", str(port)])
-            self.assertEqual(result, 1)
-            self.assertIn("Cannot use serving port", json.loads(output.getvalue())["error"])
-            machine.assert_not_called()
+            for mode in (["--run"], ["--instant-config", "unused.json"]):
+                with (self.subTest(mode=mode), patch.object(cli, "probe_system") as machine,
+                      contextlib.redirect_stdout(io.StringIO()) as output):
+                    result = cli.main(["model.basalt", *mode, "--json", "--serve-port", str(port)])
+                    self.assertEqual(result, 1)
+                    self.assertIn(f"Cannot use serving port {port}", json.loads(output.getvalue())["error"])
+                    machine.assert_not_called()
 
     def test_quick_stops_after_host_ram_error(self):
+        message = "RAM critical (1022 MiB free)"
+        with patch("tools.optimize.drivers.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 1, "", message + "\nshutdown complete")
+            failure = run_bench_trial("bench", "model", {}, make_probe(), USE_CASES["single"], reps=1)
+        self.assertEqual(failure["error"], message)
+        self.assertFalse(cli._host_memory_failed([{"error": "VRAM critical"}]))
         calls = []
         def fail(*args, **kwargs):
             calls.append(args)
-            return {"status": "ERROR", "error": "RAM critical (1022 MiB free)", "tg_tps": 0.0}
+            return failure
         with (tempfile.TemporaryDirectory() as tmp, patch.object(cli, "probe_system", return_value=make_probe()),
               patch.object(cli, "run_bench_trial", side_effect=fail),
-              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+              contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO())):
             cli.main(["test.basalt", "--json", "--run", "--quick", "--no-fit-prune",
                       "--community-dir", tmp, "--out", tmp, "--no-probe-ceiling"])
         self.assertEqual(len(calls), 1)
+        self.assertIn(message, json.loads(output.getvalue())["error"])
 
     def test_replay_recorded_quick_placements_and_targets(self):
         # Sanitized subset of actual probe, baseline and summary JSON at 62b8f75.

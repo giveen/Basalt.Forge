@@ -869,7 +869,7 @@ impl Forge {
             Mode::Plan => "Runs the system probe and builds the plan. No benchmarks run.",
             Mode::Run if form.full => "Full benchmarks a wider range of settings on your GPU.",
             Mode::Run => {
-                "Quick normally compares two profiles. Auto can finish after one strong community match."
+                "Default Quick tries up to four configurations to compare two profiles. Auto can finish after one strong community match."
             }
         };
         let summary_note = col()

@@ -84,6 +84,21 @@ def decode_rate(tokens: int, ttft_s: float, wall_s: float) -> tuple[float, float
     return tps, decode_s
 
 
+HOST_MEMORY_ERROR = re.compile(r"\bRAM (?:critical|ran out)\b", re.I)
+
+
+def failure_detail(stderr: str, fallback: str) -> str:
+    """Keep actionable failures even when shutdown messages follow them."""
+    lines = stderr.strip().splitlines()
+    for line in reversed(lines):
+        if HOST_MEMORY_ERROR.search(line):
+            return line.strip()
+    for line in reversed(lines):
+        if re.search(r"\b(?:error|fatal|out of memory|does not fit)\b", line, re.I):
+            return line.strip()
+    return lines[-1] if lines else fallback
+
+
 def _classify_failure(rc: int, stderr: str) -> str:
     low = stderr.lower()
     if "out of memory" in low or "cuda error" in low and "memory" in low or "does not fit" in low:
@@ -198,7 +213,7 @@ def run_bench_trial(
             "tg_tps": 0.0,
             "pp_tps": 0.0,
             "elapsed_s": elapsed,
-            "error": (p.stderr.strip().splitlines()[-1] if p.stderr.strip() else f"exit {p.returncode}"),
+            "error": failure_detail(p.stderr, f"exit {p.returncode}"),
         }
 
     try:
@@ -439,7 +454,7 @@ def run_server_trial(
                     "agg_tps": 0.0,
                     "pp_tps": 0.0,
                     "elapsed_s": round(time.monotonic() - t0, 1),
-                    "error": err_txt.strip().splitlines()[-1] if err_txt.strip() else f"server exited {proc.returncode}",
+                    "error": failure_detail(err_txt, f"server exited {proc.returncode}"),
                 }
             try:
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)

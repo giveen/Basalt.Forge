@@ -175,6 +175,13 @@ fn baseline_lines(baseline: &Value) -> Vec<String> {
 
 fn elapsed_text(res: &crate::artifacts::ResultData) -> Option<String> {
     let record = res.record.as_ref()?;
+    if matches!(record.status.as_str(), "running" | "interrupted") {
+        return None;
+    }
+    if let Some(secs) = record.elapsed_secs {
+        return Some(crate::pages::run::fmt_duration(secs));
+    }
+    // Older run records only have timestamps.
     let start = chrono::DateTime::parse_from_rfc3339(&record.created).ok()?;
     let end = chrono::DateTime::parse_from_rfc3339(&record.updated).ok()?;
     let secs = (end - start).num_seconds().max(0) as u64;
@@ -1425,7 +1432,25 @@ impl Forge {
 
 #[cfg(test)]
 mod tests {
-    use super::{context_value, recommendation};
+    use super::{context_value, elapsed_text, recommendation};
+
+    #[test]
+    fn resumed_run_uses_latest_session_duration() {
+        let mut result = crate::artifacts::ResultData {
+            record: Some(crate::settings::RunRecord {
+                created: "2026-12-17T09:43:00Z".into(),
+                updated: "2026-12-17T10:34:21Z".into(),
+                elapsed_secs: Some(81),
+                status: "done".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(elapsed_text(&result).as_deref(), Some("1:21"));
+        result.record.as_mut().unwrap().elapsed_secs = None;
+        assert_eq!(elapsed_text(&result).as_deref(), Some("51:21"));
+    }
+
     #[test]
     fn tied_picks_keep_one_saved_card() {
         let trial = json!({"status":"OK","context":16384,"tg_tps":232.7});
