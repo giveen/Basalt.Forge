@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  rust:
+    name: Rust checks and build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libxcb1-dev libxkbcommon-dev libxkbcommon-x11-0
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run Rust tests
+        run: cargo test
+      - name: Build release binary
+        run: cargo build --release
+
+  optimizer:
+    name: Optimizer tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install optimizer test dependency
+        run: python -m pip install --upgrade pip numpy
+      - name: Run optimizer unit tests
+        run: python -m unittest discover -s optimizer/tests -v
+      - name: Run optimizer self-test
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python optimizer/run_optimizer.py --selftest

@@ -1,0 +1,495 @@
+"""Unit tests for the bundled basalt-optimize package.
+
+These tests do not need a GPU or a Basalt install. They cover the pure
+optimizer logic, command construction, the trial ledger, and the regression
+for prefill depths near max_context.
+"""
+from __future__ import annotations
+
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+OPTIMIZER_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(OPTIMIZER_ROOT))
+
+from tools.optimize.baselines import (  # noqa: E402
+    BaselineSummary,
+    _norm_slug,
+    _parse_engine_args,
+    _quant_tier,
+    compare_to_baseline,
+)
+from tools.optimize.doe import (  # noqa: E402
+    ARRAYS,
+    Factor,
+    detect_out_of_bounds,
+    meets_targets,
+    pareto_frontier,
+    select_orthogonal_array,
+    taguchi_main_effects,
+    verify_mapped_orthogonality,
+    verify_orthogonality,
+)
+from tools.optimize.drivers import (  # noqa: E402
+    _build_messages,
+    _classify_failure,
+    clamped_prefill_depths,
+    run_bench_trial,
+    validate_measurements,
+)
+from tools.optimize.factors import (  # noqa: E402
+    USE_CASES,
+    _filter_kv_levels,
+    config_key,
+    config_to_basalt_config,
+    config_to_engine_flags,
+    config_to_server_flags,
+    resolve_model_max_context,
+)
+from tools.optimize.probe import (  # noqa: E402
+    GpuInfo,
+    HardwareInfo,
+    HardwareProfile,
+    PackInfo,
+    ProbeResult,
+    get_largest_context,
+    parse_nvidia_smi_csv,
+)
+from tools.optimize.report import select_picks  # noqa: E402
+from tools.optimize.state import TrialLedger  # noqa: E402
+
+
+def make_probe(context_length: int = 262144) -> ProbeResult:
+    hardware = HardwareInfo(
+        cpu_name="Test CPU",
+        cpu_cores=8,
+        ram_total_mib=131072,
+        ram_available_mib=120000,
+        ram_gbps=80.0,
+        os_name="Linux",
+        gpus=[
+            GpuInfo(
+                index=0,
+                name="Test GPU 0",
+                arch="qwen35moe",
+                vram_mib=32768,
+                h2d_gbps=25.0,
+            ),
+            GpuInfo(
+                index=1,
+                name="Test GPU 1",
+                arch="qwen35moe",
+                vram_mib=32768,
+                h2d_gbps=25.0,
+            ),
+        ],
+    )
+    pack = PackInfo(
+        path="/tmp/test.basalt",
+        arch="qwen35moe",
+        model="Test Model",
+        quant="Q6_K_XL",
+        context_length=context_length,
+        has_ple=True,
+    )
+    profile = HardwareProfile(
+        main_gpu=0,
+        peer_gpus="0,1",
+        split_gpus="0,1",
+        vram_tier="high",
+        total_vram_gib=64.0,
+        ram_tier="high",
+    )
+    gpu_plan = {
+        "memory": {
+            "verdict": "fits",
+            "largest_context": {
+                "fp16": {"starts": 262144, "fits": 0},
+                "int8": {"starts": 524288, "fits": 0},
+            },
+        },
+        "spec": 4,
+        "max_context": 262144,
+        "kv": {"default": "fp16", "supported": ["fp16", "int8"]},
+    }
+    return ProbeResult(
+        hardware=hardware,
+        pack=pack,
+        supported_flags=[],
+        flag_specs={},
+        gpu_plan=gpu_plan,
+        valid_modes=["peer", "split"],
+        pool_eligible=False,
+        profile=profile,
+    )
+
+
+def trial(
+    trial_id: str,
+    *,
+    status: str = "OK",
+    tg: float = 100.0,
+    pp: float = 1000.0,
+    ctx: int = 65536,
+    config: dict | None = None,
+) -> dict:
+    return {
+        "trial_id": trial_id,
+        "status": status,
+        "tg_tps": tg,
+        "pp_tps": pp,
+        "context": ctx,
+        "config": config or {},
+    }
+
+
+class PrefillClampTests(unittest.TestCase):
+    def test_max_context_trial_reserves_prompt_headroom(self) -> None:
+        # Regression: 65,536 context previously asked for a 65,024-token
+        # prefill, and the bench prompt template pushed it past the slot.
+        self.assertEqual(
+            clamped_prefill_depths(USE_CASES["max-context"], 65536),
+            [16384, 63488],
+        )
+        self.assertEqual(
+            clamped_prefill_depths(USE_CASES["max-context"], 262144),
+            [16384, 65536],
+        )
+        self.assertEqual(clamped_prefill_depths(USE_CASES["single"], 16384), [14336])
+
+    def test_clamped_depths_always_leave_context_margin(self) -> None:
+        for use_case in USE_CASES.values():
+            for ctx in (4096, 16384, 65536, 131072, 262144):
+                for depth in clamped_prefill_depths(use_case, ctx):
+                    self.assertGreaterEqual(depth, 512)
+                    self.assertLessEqual(depth + 2048, ctx)
+
+    def test_bench_command_uses_clamped_depths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args_file = root / "args.txt"
+            bench = root / "fake-bench"
+            bench.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$@\" > '{args_file}'\n"
+                "cat <<'JSON'\n"
+                '{"results":['
+                '{"repetition":1,"test":"pp16384","engine_tok_s":1000.0,'
+                '"prompt_tokens":16000,"wall_s":16.0},'
+                '{"repetition":1,"test":"tg conv","tokens":100,'
+                '"decode_ms":1000.0}'
+                "]}\n"
+                "JSON\n",
+                encoding="utf-8",
+            )
+            bench.chmod(bench.stat().st_mode | stat.S_IXUSR)
+            cfg = {
+                "gpu_topology": "single",
+                "kv": "fp16",
+                "max_context": 65536,
+                "spec": 4,
+                "suffix_draft": 0,
+                "vram_reserve_mib": 300,
+                "ple_io": "ram",
+                "prefill_cpu_share": 0.0,
+                "prefill": "auto",
+                "pool_affinity": "auto",
+                "adapt_every": 4,
+                "adapt_swaps": 96,
+            }
+            result = run_bench_trial(
+                str(bench),
+                "/tmp/test.basalt",
+                cfg,
+                make_probe(),
+                USE_CASES["max-context"],
+                timeout_s=10,
+            )
+            self.assertEqual(result["status"], "OK")
+            args = args_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(args[args.index("-p") + 1], "16384,63488")
+            self.assertIn("--max-context", args)
+            self.assertEqual(args[args.index("--max-context") + 1], "65536")
+
+
+class MeasurementTests(unittest.TestCase):
+    def test_validate_measurements_returns_median_and_spread(self) -> None:
+        median, spread, rejected, reason = validate_measurements(
+            [
+                {"tps": 100.0, "tokens": 100.0, "wall_s": 1.0},
+                {"tps": 110.0, "tokens": 110.0, "wall_s": 1.1},
+                {"tps": 105.0, "tokens": 105.0, "wall_s": 1.05},
+            ]
+        )
+        self.assertEqual(median, 105.0)
+        self.assertEqual(spread, 9.5)
+        self.assertEqual(rejected, 0)
+        self.assertEqual(reason, "")
+
+    def test_validate_measurements_rejects_implausible_samples(self) -> None:
+        median, spread, rejected, reason = validate_measurements(
+            [
+                {"tps": 0.0, "tokens": 0.0, "wall_s": 1.0},
+                {"tps": 3000.0, "tokens": 3000.0, "wall_s": 1.0},
+                {"tps": 500.0, "tokens": 1.0, "wall_s": 1.0},
+            ]
+        )
+        self.assertEqual(median, 0.0)
+        self.assertEqual(spread, 0.0)
+        self.assertEqual(rejected, 3)
+        self.assertIn("wall-clock", reason)
+
+    def test_failure_classification(self) -> None:
+        self.assertEqual(_classify_failure(1, "CUDA error: out of memory"), "OOM")
+        self.assertEqual(_classify_failure(1, "model does not fit"), "OOM")
+        self.assertEqual(_classify_failure(-9, "killed"), "SIGNAL")
+        self.assertEqual(_classify_failure(2, "context overflow"), "ERROR")
+
+    def test_build_messages_uses_shared_prefix_for_agents(self) -> None:
+        messages = _build_messages(4096, 0.75, 2)
+        self.assertEqual([m["role"] for m in messages], ["system", "user"])
+        self.assertIn("Stream 2", messages[1]["content"])
+        plain = _build_messages(1024, 0.0, 0)
+        self.assertEqual([m["role"] for m in plain], ["user"])
+
+
+class FactorTests(unittest.TestCase):
+    def test_engine_flags_and_basalt_config_match_config(self) -> None:
+        probe = make_probe()
+        cfg = {
+            "gpu_topology": "single",
+            "gpu_share": "1,1",
+            "kv": "fp16",
+            "max_context": 65536,
+            "spec": 4,
+            "suffix_draft": 0,
+            "vram_reserve_mib": 300,
+            "ple_io": "ram",
+            "prefill_cpu_share": 0.0,
+            "prefill": "auto",
+            "pool_affinity": "auto",
+            "pool_workers": 0,
+            "adapt_every": 4,
+            "adapt_swaps": 96,
+        }
+        flags = config_to_engine_flags(cfg, probe)
+        self.assertEqual(
+            flags,
+            [
+                "--gpu", "0",
+                "--kv", "fp16",
+                "--max-context", "65536",
+                "--spec", "4",
+                "--suffix-draft", "0",
+                "--ple-io", "ram",
+                "--vram-reserve-mib", "300",
+                "--prefill-cpu-share", "0.0",
+                "--prefill", "auto",
+                "--pool-affinity", "auto",
+                "--adapt-every", "4",
+                "--adapt-swaps", "96",
+            ],
+        )
+        doc = config_to_basalt_config(cfg, "/tmp/test.basalt", probe)
+        self.assertEqual(doc["version"], 2)
+        entry = doc["models"][0]
+        self.assertEqual(entry["model"], "/tmp/test.basalt")
+        self.assertEqual(entry["max-context"], 65536)
+        self.assertEqual(entry["kv"], "fp16")
+        self.assertEqual(doc["engine"]["vram-reserve-mib"], 300)
+
+    def test_peer_flags_and_constrained_kv(self) -> None:
+        probe = make_probe()
+        cfg = {
+            "gpu_topology": "peer",
+            "gpu_share": "4,1",
+            "kv": "k8v4",
+            "kv_resident": 20480,
+            "max_context": 131072,
+            "no_prompt_split": True,
+            "spec": 8,
+            "suffix_draft": 3,
+        }
+        flags = config_to_engine_flags(cfg, probe)
+        self.assertEqual(flags[:6], ["--gpu", "0,1", "--gpu-mode", "peer", "--gpu-share", "4,1"])
+        self.assertNotIn("--kv-resident", flags)
+        self.assertIn("--no-prompt-split", flags)
+        server_flags = config_to_server_flags(cfg, probe)
+        self.assertEqual(server_flags[:6], flags[:6])
+
+    def test_resolve_model_max_context_and_kv_filter(self) -> None:
+        probe = make_probe(context_length=131072)
+        self.assertEqual(resolve_model_max_context(probe), 131072)
+        self.assertEqual(resolve_model_max_context(probe, 65536), 65536)
+        self.assertEqual(
+            _filter_kv_levels(probe, "int8", False, use_case_name="single", model_max=131072),
+            ["fp16", "int8"],
+        )
+        self.assertEqual(
+            _filter_kv_levels(probe, "fp16", False, use_case_name="single", model_max=131072),
+            ["fp16"],
+        )
+
+    def test_config_key_is_stable(self) -> None:
+        first = config_key({"config": {"a": 1, "b": [2, 3]}, "context": {"x": True}})
+        second = config_key({"context": {"x": True}, "config": {"b": [2, 3], "a": 1}})
+        third = config_key({"config": {"a": 2, "b": [2, 3]}, "context": {"x": True}})
+        self.assertEqual(first, second)
+        self.assertNotEqual(first, third)
+        self.assertEqual(len(first), 12)
+
+
+class DesignOfExperimentsTests(unittest.TestCase):
+    def test_all_orthogonal_arrays_are_orthogonal(self) -> None:
+        for name, ((_, max_cols), builder) in ARRAYS.items():
+            arr = builder()
+            self.assertTrue(verify_orthogonality(arr), name)
+            self.assertEqual(arr.shape[1], max_cols, name)
+
+    def test_orthogonal_array_maps_to_unique_configs(self) -> None:
+        factors = [
+            Factor("a", ["x", "y"]),
+            Factor("b", [1, 2]),
+            Factor("c", [False, True]),
+        ]
+        name, configs = select_orthogonal_array(factors)
+        self.assertEqual(name, "L4")
+        self.assertEqual(len(configs), 4)
+        self.assertEqual(len({json.dumps(c, sort_keys=True) for c in configs}), 4)
+        self.assertTrue(verify_mapped_orthogonality(factors, configs))
+        single_name, single = select_orthogonal_array([Factor("a", ["x"])])
+        self.assertEqual(single_name, "SINGLE")
+        self.assertEqual(single, [{"a": "x"}])
+
+    def test_taguchi_effects_find_stronger_level(self) -> None:
+        factors = [Factor("a", ["x", "y"]), Factor("b", ["p", "q"])]
+        trials = [
+            trial("t1", tg=100.0, config={"a": "x", "b": "p"}),
+            trial("t2", tg=100.0, config={"a": "x", "b": "q"}),
+            trial("t3", tg=200.0, config={"a": "y", "b": "p"}),
+            trial("t4", tg=200.0, config={"a": "y", "b": "q"}),
+        ]
+        effects, predicted = taguchi_main_effects(factors, trials)
+        self.assertEqual(predicted["a"], "y")
+        by_factor = {e.factor: e for e in effects}
+        self.assertGreater(by_factor["a"].delta, by_factor["b"].delta)
+
+    def test_out_of_bounds_pareto_and_targets(self) -> None:
+        factors = [Factor("a", [1, 2]), Factor("b", ["x", "y"])]
+        failed = [
+            trial("f1", status="OOM", config={"a": 2, "b": "x"}),
+            trial("f2", status="OOM", config={"a": 2, "b": "y"}),
+        ]
+        self.assertEqual(detect_out_of_bounds(factors, failed), {"a": [2]})
+
+        trials = [
+            trial("low", tg=200.0, ctx=65536),
+            trial("mid", tg=150.0, ctx=131072),
+            trial("bad", status="ERROR", tg=999.0, ctx=262144),
+            trial("dominated", tg=100.0, ctx=65536),
+        ]
+        frontier = pareto_frontier(trials)
+        self.assertEqual([t["trial_id"] for t in frontier], ["low", "mid"])
+        self.assertTrue(meets_targets(trials[0], target_tps=150.0, target_ctx=65536))
+        self.assertFalse(meets_targets(trials[0], target_tps=250.0))
+        self.assertFalse(meets_targets(trials[2], target_tps=1.0))
+
+
+class ReportAndSelectionTests(unittest.TestCase):
+    def test_select_picks_fastest_balanced_and_max_context(self) -> None:
+        trials = [
+            trial("fast", tg=200.0, ctx=32768),
+            trial("balanced", tg=180.0, ctx=131072),
+            trial("long", tg=90.0, ctx=262144),
+            trial("failed", status="ERROR", tg=999.0, ctx=262144),
+        ]
+        picks = select_picks(trials, metric_key="tg_tps")
+        self.assertEqual(picks["fastest"]["trial_id"], "fast")
+        self.assertEqual(picks["balanced"]["trial_id"], "fast")
+        self.assertEqual(picks["max_context"]["trial_id"], "long")
+        empty = select_picks([trial("bad", status="ERROR")], metric_key="tg_tps")
+        self.assertEqual(empty, {"fastest": None, "balanced": None, "max_context": None})
+
+    def test_baseline_helpers(self) -> None:
+        self.assertEqual(_norm_slug("Qwen3.8-Flash-Next"), "qwen38flashnext")
+        self.assertEqual(_quant_tier("Q6_K_XL"), "q56")
+        self.assertEqual(_quant_tier("NVFP4"), "fp4")
+        self.assertEqual(_quant_tier("Q8_0"), "8bit")
+        self.assertEqual(
+            _parse_engine_args("--gpu 0,1 --kv int8 --no-prompt-split"),
+            {"--gpu": "0,1", "--kv": "int8"},
+        )
+        baseline = BaselineSummary(
+            model="Test",
+            total_rows_for_model=1,
+            expected_decode_tps=200.0,
+            expected_prefill_16k_tps=4000.0,
+        )
+        comparison = compare_to_baseline(100.0, 2000.0, baseline)
+        self.assertEqual(comparison["tg_pct"], 50.0)
+        self.assertEqual(comparison["pp_pct"], 50.0)
+
+
+class ProbeAndLedgerTests(unittest.TestCase):
+    def test_probe_context_helpers(self) -> None:
+        probe = make_probe()
+        plan = {
+            "memory": {
+                "largest_context": {
+                    "fp16": {"starts": 262144, "fits": 0},
+                    "int8": {"starts": 524288, "fits": 0},
+                }
+            }
+        }
+        self.assertEqual(get_largest_context(plan)["fp16"]["starts"], 262144)
+        self.assertEqual(
+            get_largest_context({"largest_context": {"fp16": {"starts": 1}}}),
+            {"fp16": {"starts": 1}},
+        )
+
+        hardware = HardwareInfo()
+        parse_nvidia_smi_csv(
+            "0, Test GPU, 24576, 20000, 4, 16, 450, 570.86\n"
+            "1, Test GPU 2, 8192, 7000, 4, 8, 130, 570.86\n",
+            hardware,
+        )
+        self.assertEqual(len(hardware.gpus), 2)
+        self.assertEqual(hardware.driver, "570.86")
+        self.assertEqual(hardware.gpus[0].pcie, "4.0 x16")
+        self.assertEqual(hardware.gpus[1].power_limit_w, 130.0)
+
+    def test_ledger_resumes_results_and_marks_unfinished_trials(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = TrialLedger(root)
+            ledger.record_pending("t1", "key-1", {"max_context": 65536})
+            ledger.record_result(
+                {
+                    "trial_id": "t1",
+                    "config_key": "key-1",
+                    "config": {"max_context": 65536},
+                    "status": "OK",
+                    "tg_tps": 100.0,
+                }
+            )
+            self.assertEqual(ledger.get("key-1")["status"], "OK")
+            saved = ledger.save_json("summary.json", {"trials": ledger.all_results()})
+            self.assertEqual(json.loads(saved.read_text())["trials"][0]["status"], "OK")
+
+            reopened = TrialLedger(root)
+            self.assertEqual(reopened.get("key-1")["status"], "OK")
+            reopened.record_pending("t2", "key-2", {"max_context": 131072})
+            recovered = TrialLedger(root)
+            self.assertEqual(recovered.get("key-2")["status"], "CRASHED_PREV")
+            with (root / "trials.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write("not json\n")
+            self.assertEqual(len(TrialLedger(root).all_results()), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -229,9 +229,13 @@ cargo fmt --all --check
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo build --release
+python -m unittest discover -s optimizer/tests -v
+PYTHONDONTWRITEBYTECODE=1 python optimizer/run_optimizer.py --selftest
 ```
 
-The tests cover install checks, model discovery, optimizer arguments, run artifacts, settings, process control, and window placement logic. They do not need a display server.
+The Rust tests cover install checks, model discovery, optimizer arguments, run artifacts, settings, process control, and window placement logic. They do not need a display server. The Python optimizer tests cover prefill context limits, flag generation, measurement checks, design of experiments, baseline helpers, and the trial ledger. They need numpy but no GPU or Basalt install.
+
+GitHub Actions runs the Rust checks and release build in the **Rust checks and build** job, and the Python optimizer tests and self-test in the **Optimizer tests** job. The workflow is in `.github/workflows/ci.yml`.
 
 ## Credits and licenses
 
