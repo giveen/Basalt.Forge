@@ -10,6 +10,7 @@ import contextlib
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -233,8 +234,46 @@ class QuickComparisonTests(unittest.TestCase):
             calls, _ = self.run_cli("--use-case", "auto", "--no-probe-ceiling")
             self.assertEqual(len(calls), 2)
 
-    def run_cli(self, *options, fail_first=False, plan=False):
+    def test_profile_port_conflict_and_override(self):
+        with patch.object(cli.socket, "socket") as factory:
+            sock = factory.return_value.__enter__.return_value
+            sock.bind.side_effect = [OSError("busy"), None]
+            sock.getsockname.return_value = ("127.0.0.1", 51234)
+            self.assertEqual(cli._profile_port(), 51234)
+            self.assertEqual([call.args[0] for call in sock.bind.call_args_list],
+                             [("127.0.0.1", 8080), ("127.0.0.1", 0)])
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            with self.assertRaises(OSError):
+                cli._profile_port(port)
+            self.assertNotEqual(cli._profile_port(), port)
+        self.assertEqual(cli._profile_port(port), port)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "_validate_config", return_value=True):
+            path = Path(tmp) / "profile.json"
+            cli._publish_config("engine", path, {}, "model", make_probe(), port)
+            self.assertEqual(json.loads(path.read_text())["server"]["port"], port)
+
+    def test_vision_is_preserved_in_optimized_candidates(self):
+        calls, _ = self.run_cli(vision=True)
+        self.assertTrue(calls)
+        for cfg in calls:
+            self.assertEqual(cfg["vision"], "dynamic")
+            self.assertTrue(cfg["media_cache"])
+
+    def test_auto_preview_uses_the_same_start_as_execution(self):
+        options = ["--use-case", "auto", "--no-probe-ceiling"]
+        _, preview = self.run_cli(*options, plan=True)
+        calls, outcome = self.run_cli(*options)
+        self.assertEqual(preview["planned_configs"], len(calls))
+        self.assertEqual(preview["anchor"], calls[0])
+        self.assertEqual(preview["fixtures"], outcome["trials"][0]["fixtures"])
+
+    def run_cli(self, *options, fail_first=False, plan=False, vision=False):
         calls = []
+        machine = make_probe()
+        machine.pack.has_vision = vision
 
         def measure(_bench, _model, config, _probe, uc, **kwargs):
             calls.append(config)
@@ -246,7 +285,7 @@ class QuickComparisonTests(unittest.TestCase):
 
         with (
             tempfile.TemporaryDirectory() as tmp,
-            patch.object(cli, "probe_system", return_value=make_probe()),
+            patch.object(cli, "probe_system", return_value=machine),
             patch.object(cli, "run_bench_trial", side_effect=measure),
             patch.object(cli, "_validate_config", return_value=True),
             contextlib.redirect_stdout(io.StringIO()) as output,
@@ -266,6 +305,7 @@ class QuickComparisonTests(unittest.TestCase):
         calls, doc = self.run_cli()
         self.assertEqual(plan["planned_configs"], 2)
         self.assertEqual(plan["fixtures"], "conv")
+        self.assertEqual(plan["anchor"], calls[0])
         for option in (["--exhaustive"], ["--reps", "2"], ["--full"]):
             _, wider = self.run_cli(*option, plan=True)
             self.assertEqual(wider["fixtures"], "conv,struct,prose")

@@ -180,7 +180,8 @@ pub fn spawn_streaming(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+        cmd.process_group(0)
+            .env("BASALT_FORGE_PARENT", std::process::id().to_string());
     }
     #[cfg(windows)]
     {

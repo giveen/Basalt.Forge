@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from tools.optimize.drivers import _classify_failure, _free_port, _kill_pg, decode_rate
+from tools.optimize.drivers import _classify_failure, _free_port, _kill_pg, _spawn_server, decode_rate, watch_forge
 
 PROMPTS: tuple[tuple[str, str], ...] = (
     ("Code", "Write a Python function that checks if a word is a palindrome."),
@@ -189,13 +189,9 @@ def main(argv: list[str] | None = None) -> int:
             "--port",
             str(port),
         ]
-        popen_kw: dict[str, Any] = {"stdout": subprocess.DEVNULL, "stderr": stderr_f}
-        if sys.platform == "win32":
-            popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-        else:
-            popen_kw["start_new_session"] = True
+        watch_forge()
         try:
-            proc = subprocess.Popen(cmd, **popen_kw)
+            proc = _spawn_server(cmd, stderr_f)
         except OSError as exc:
             raise RuntimeError(str(exc)) from exc
         try:

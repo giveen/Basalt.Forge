@@ -112,7 +112,7 @@ fn hardware_lines(probe: &Value) -> Vec<String> {
     let ram = hw["ram_total_mib"].as_u64().unwrap_or(0);
     if !cpu.is_empty() || ram > 0 {
         lines.push(format!(
-            "CPU: {}{} · RAM: {:.0} GB",
+            "CPU: {}{} · RAM: {:.0} GiB",
             if cpu.is_empty() { "CPU" } else { cpu },
             if cores > 0 {
                 format!(" ({cores} cores)")
@@ -130,7 +130,7 @@ fn hardware_lines(probe: &Value) -> Vec<String> {
             lines.push(format!(
                 "GPU {idx}: {name}{}",
                 if mib > 0 {
-                    format!(" ({:.0} GB)", mib as f64 / 1024.0)
+                    format!(" ({:.0} GiB)", mib as f64 / 1024.0)
                 } else {
                     String::new()
                 }
@@ -238,6 +238,28 @@ fn context_value(tokens: Option<u64>) -> String {
         .unwrap_or_else(|| "Not measured".to_string())
 }
 
+fn grouped_picks<'a>(
+    picks: &'a crate::optimizer::Picks,
+    saved: Option<&str>,
+) -> Vec<(String, &'a Value, bool)> {
+    let mut groups: Vec<(String, &Value, bool)> = Vec::new();
+    for (key, title, trial) in [
+        ("fastest", "Fastest", &picks.fastest),
+        ("balanced", "Balanced", &picks.balanced),
+        ("max_context", "Longest tested", &picks.max_context),
+    ] {
+        let Some(trial) = trial else { continue };
+        if let Some((labels, _, marked)) = groups.iter_mut().find(|(_, other, _)| *other == trial) {
+            labels.push_str(" · ");
+            labels.push_str(title);
+            *marked |= saved == Some(key);
+        } else {
+            groups.push((title.into(), trial, saved == Some(key)));
+        }
+    }
+    groups
+}
+
 fn recommendation_panel(info: Recommendation<'_>) -> Div {
     let color = match info.confidence {
         "High" => GREEN,
@@ -267,9 +289,9 @@ fn recommendation_panel(info: Recommendation<'_>) -> Div {
         .child(
             row().w_full().flex_wrap().gap(px(8.)).children(
                 [
-                    ("Selected context", Some(info.selected_context)),
-                    ("Resident context", info.resident_context),
-                    ("Startup context", info.startup_context),
+                    ("Saved context", Some(info.selected_context)),
+                    ("Resident estimate", info.resident_context),
+                    ("Startup estimate", info.startup_context),
                 ]
                 .into_iter()
                 .map(|(name, tokens)| {
@@ -285,7 +307,7 @@ fn recommendation_panel(info: Recommendation<'_>) -> Div {
                 }),
             ),
         )
-        .child(label("Resident context fits in memory without spilling. Startup context is the limit at model load.", 12., MUTED))
+        .child(label("The saved context sets the serving limit. Resident estimates what fits without spilling to RAM. Startup estimates what may load. Neither estimate guarantees speed at that length.", 12., MUTED))
         .when(!info.anomalies.is_empty(), |d| {
             d.child(label("Things to check", 13., AMBER).font_family("BasaltMedium"))
                 .children(
@@ -401,6 +423,17 @@ fn verify_panel(verify: &crate::state::VerifyState) -> Div {
     card
 }
 
+fn saved_limits(config: &Value) -> String {
+    let mut limits = Vec::new();
+    if let Some(port) = config["server"]["port"].as_u64() {
+        limits.push(format!("Serving port {port}"));
+    }
+    if let Some(ctx) = config["models"][0]["max-context"].as_u64() {
+        limits.push(format!("Saved context {ctx} tokens"));
+    }
+    limits.join(" · ")
+}
+
 fn start_with_card(root: &str, config_path: &str) -> Div {
     let bin = crate::install::bin_path(std::path::Path::new(root), "basalt");
     col()
@@ -504,7 +537,16 @@ impl Forge {
                         .child(status_badge(status.clone(), status_color)),
                 )
                 .child(row_cell(rate_text, 116., FG, true))
-                .child(row_cell(format!("{pp:.1} t/s"), 104., SOFT, true))
+                .child(row_cell(
+                    if pp > 0. {
+                        format!("{pp:.1} t/s")
+                    } else {
+                        "—".into()
+                    },
+                    104.,
+                    SOFT,
+                    true,
+                ))
                 .child(row_cell(
                     crate::pages::run::fmt_ttft(ttft_ms_of(trial)),
                     92.,
@@ -538,13 +580,7 @@ impl Forge {
         group
     }
 
-    fn pick_card(
-        &self,
-        title: &'static str,
-        trial: Option<&Value>,
-        metric: &str,
-        saved: bool,
-    ) -> Div {
+    fn pick_card(&self, title: String, trial: Option<&Value>, metric: &str, saved: bool) -> Div {
         let mut card = panel().flex_1().min_w(px(220.)).gap(px(4.)).p(px(12.));
         card = card.child(
             row()
@@ -567,11 +603,18 @@ impl Forge {
                     ))
                     .child(
                         mono(
-                            format!(
-                                "{} context · prefill {:.1} t/s",
-                                crate::pages::run::fmt_ctx(ctx),
-                                trial["pp_tps"].as_f64().unwrap_or(0.0)
-                            ),
+                            if is_agg {
+                                format!(
+                                    "{} context · prefill unmeasured",
+                                    crate::pages::run::fmt_ctx(ctx)
+                                )
+                            } else {
+                                format!(
+                                    "{} context · prefill {:.1} t/s",
+                                    crate::pages::run::fmt_ctx(ctx),
+                                    trial["pp_tps"].as_f64().unwrap_or(0.0)
+                                )
+                            },
                             11.,
                             SOFT,
                         )
@@ -807,9 +850,10 @@ impl Forge {
                 // Saved profile
                 let mut profile = panel().child(section_title(
                     "Saved profile",
-                    "This is the basalt_config.json written by the built-in basalt-optimize.",
+                    "Start Basalt with these settings. You can override the port with --port N.",
                 ));
                 if let Some(path) = &res.config_path {
+                    profile = profile.child(label(saved_limits(&res.config), 13., FG));
                     profile = profile.child(
                         mono(path.to_string_lossy().into_owned(), 11.5, SOFT)
                             .w_full()
@@ -921,7 +965,7 @@ impl Forge {
                     } else if goal == "all" {
                         "The saved config matches the last goal in this run. Picks are shown for that goal."
                     } else {
-                        "Picks are calculated from the trials for this goal."
+                        "One trial can win several categories. Longest tested uses only successful trials for this goal."
                     };
                     let picks_panel = panel()
                         .child(section_title(
@@ -938,23 +982,10 @@ impl Forge {
                                 .items_start()
                                 .flex_wrap()
                                 .gap(px(10.))
-                                .child(self.pick_card(
-                                    "Fastest",
-                                    picks.fastest.as_ref(),
-                                    metric,
-                                    saved.as_deref() == Some("fastest"),
-                                ))
-                                .child(self.pick_card(
-                                    "Balanced",
-                                    picks.balanced.as_ref(),
-                                    metric,
-                                    saved.as_deref() == Some("balanced"),
-                                ))
-                                .child(self.pick_card(
-                                    "Max context",
-                                    picks.max_context.as_ref(),
-                                    metric,
-                                    saved.as_deref() == Some("max_context"),
+                                .children(grouped_picks(&picks, saved.as_deref()).into_iter().map(
+                                    |(title, trial, saved)| {
+                                        self.pick_card(title, Some(trial), metric, saved)
+                                    },
                                 )),
                         );
                     body = body.child(picks_panel);
@@ -990,9 +1021,9 @@ impl Forge {
                     let tg = ceiling["tg_tps"].as_f64().unwrap_or(0.0);
                     facts.push(fact_card(
                         "Context ceiling",
-                        "From the context ceiling probe.",
+                        "The probe checks fit separately. It does not change the saved context.",
                         vec![format!(
-                            "Ceiling {} tokens{} · recommended {} tokens · spot decode {:.1} t/s",
+                            "Ceiling {} tokens{} · with headroom {} tokens · trial decode {:.1} t/s",
                             crate::pages::run::fmt_ctx(ceiling_ctx),
                             if at_max { " (model maximum)" } else { "" },
                             crate::pages::run::fmt_ctx(recommended),
@@ -1043,7 +1074,7 @@ impl Forge {
                 let doc = &res.outcome;
                 let mut plan = panel().child(section_title(
                     "Experiment plan",
-                    "The factors and planned trial set from the built-in basalt-optimize --plan-only.",
+                    "The first goal is shown. A run may finish early or retry a failed configuration.",
                 ));
                 if doc.is_object() {
                     let modes = doc["valid_modes"]
@@ -1062,21 +1093,22 @@ impl Forge {
                         .child(summary_line("Quant", compact_value(&doc["quant"])))
                         .child(summary_line("Goal", compact_value(&doc["use_case"])))
                         .child(summary_line(
-                            "Valid GPU modes",
+                            "Available multi-GPU modes",
                             if modes.is_empty() {
-                                "single".into()
+                                "None".into()
                             } else {
                                 modes
                             },
                         ))
                         .child(summary_line(
-                            "Orthogonal array",
+                            "Search strategy",
                             compact_value(&doc["orthogonal_array"]),
                         ))
                         .child(summary_line(
-                            "Planned configs",
+                            "Planned configurations",
                             compact_value(&doc["planned_configs"]),
                         ))
+                        .child(summary_line("Workloads", compact_value(&doc["fixtures"])))
                         .child(summary_line(
                             "Baseline matches",
                             compact_value(&doc["baseline_matches"]),
@@ -1095,7 +1127,14 @@ impl Forge {
                             plan.child(config_json_block(&doc["anchor"], 200., "plan-anchor-json"));
                     }
                     if let Some(factors) = doc["factors"].as_array() {
-                        plan = plan.child(label("Factors", 12.5, SOFT).mt(px(6.)));
+                        plan = plan.child(
+                            label(
+                                "Possible settings · only a subset will be tested",
+                                12.5,
+                                SOFT,
+                            )
+                            .mt(px(6.)),
+                        );
                         for factor in factors {
                             let name = factor["name"].as_str().unwrap_or("factor");
                             let levels = factor["levels"]
@@ -1173,6 +1212,7 @@ impl Forge {
                         }),
                 );
                 if let Some(path) = &config_path {
+                    instant = instant.child(label(saved_limits(&config), 13., FG));
                     instant = instant.child(mono(path.clone(), 11.5, SOFT).w_full().min_w_0());
                     if let Some(root) = res.request.as_ref().map(|r| &r.root) {
                         instant = instant.child(start_with_card(root, path));
@@ -1282,6 +1322,15 @@ impl Forge {
 #[cfg(test)]
 mod tests {
     use super::{context_value, recommendation};
+    #[test]
+    fn tied_picks_keep_one_saved_card() {
+        let trial = json!({"status":"OK","context":16384,"tg_tps":232.7});
+        let picks = super::select_picks(&[trial], "tg_tps");
+        let cards = super::grouped_picks(&picks, Some("max_context"));
+        assert_eq!(cards.len(), 1);
+        assert!(cards[0].2);
+        assert_eq!(cards[0].1["context"], 16384);
+    }
     use crate::artifacts::ResultData;
     use serde_json::json;
 

@@ -36,4 +36,9 @@ _use_basalt_model_file()
 from tools.optimize.cli import main
 
 if __name__ == "__main__":
+    import signal
+    from tools.optimize.drivers import watch_forge
+
+    watch_forge()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     sys.exit(main())

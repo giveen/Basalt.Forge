@@ -237,6 +237,47 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
+# Run inside the trial's private session. Keeping the supervisor as group
+# leader lets it clean up even when Forge kills the optimizer with SIGKILL.
+_SERVER_SUPERVISOR = """
+import os, signal, subprocess, sys
+owner = int(sys.argv[1])
+if os.getppid() != owner:
+    sys.exit(1)
+child = subprocess.Popen(sys.argv[2:])
+signal.signal(signal.SIGTERM, lambda *_: None)
+while os.getppid() == owner:
+    try:
+        sys.exit(child.wait(timeout=0.2))
+    except subprocess.TimeoutExpired:
+        pass
+os.killpg(os.getpgrp(), signal.SIGKILL)
+"""
+
+
+def watch_forge() -> None:
+    """A GUI crash skips Rust's Drop. Stop our private group on reparenting."""
+    parent = os.environ.pop("BASALT_FORGE_PARENT", None)
+    if not parent or os.name != "posix" or os.getpgrp() != os.getpid():
+        return
+    def watch():
+        while str(os.getppid()) == parent:
+            time.sleep(0.2)
+        os.killpg(os.getpgrp(), signal.SIGKILL)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
+def _spawn_server(cmd, stderr_f):
+    kwargs = {"stdout": subprocess.DEVNULL, "stderr": stderr_f}
+    if sys.platform == "win32":
+        return subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP, **kwargs)
+    return subprocess.Popen(
+        [sys.executable, "-I", "-c", _SERVER_SUPERVISOR, str(os.getpid()), *cmd],
+        start_new_session=True, **kwargs,
+    )
+
+
 def _kill_pg(proc: subprocess.Popen[str]) -> None:
     if sys.platform == "win32":
         try:
@@ -256,16 +297,19 @@ def _kill_pg(proc: subprocess.Popen[str]) -> None:
                 return
             except Exception:
                 pass
+    # The leader can exit before the engine. Always address the original
+    # private group, including when poll() has already reaped its leader.
     try:
-        pgid = os.getpgid(proc.pid)
-        os.killpg(pgid, signal.SIGTERM)
-        proc.wait(timeout=5)
-    except Exception:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=0.5)
+    except (ProcessLookupError, subprocess.TimeoutExpired):
+        pass
+    finally:
         try:
-            pgid = os.getpgid(proc.pid)
-            os.killpg(pgid, signal.SIGKILL)
-        except Exception:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
             pass
+        proc.wait()
 
 
 def _build_messages(target_tokens: int, reuse_fraction: float, stream_id: int) -> list[dict[str, str]]:
@@ -304,13 +348,8 @@ def run_server_trial(
     ]
     t0 = time.monotonic()
     stderr_f = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
-    popen_kw: dict[str, Any] = {"stdout": subprocess.DEVNULL, "stderr": stderr_f}
-    if sys.platform == "win32":
-        popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-    else:
-        popen_kw["start_new_session"] = True
     try:
-        proc = subprocess.Popen(cmd, **popen_kw)
+        proc = _spawn_server(cmd, stderr_f)
     except OSError as exc:
         stderr_f.close()
         return {"status": "ERROR", "tg_tps": 0.0, "agg_tps": 0.0, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": str(exc)}

@@ -153,13 +153,13 @@ pub fn upsert_recent(records: &mut Vec<RunRecord>, record: RunRecord) {
 pub fn format_size(bytes: u64) -> String {
     let gib = bytes as f64 / 1_073_741_824.0;
     if gib >= 1.0 {
-        format!("{gib:.1} GB")
+        format!("{gib:.1} GiB")
     } else {
         let mib = bytes as f64 / 1_048_576.0;
         if mib >= 1.0 {
-            format!("{mib:.0} MB")
+            format!("{mib:.0} MiB")
         } else if bytes >= 1024 {
-            format!("{:.0} KB", bytes as f64 / 1024.0)
+            format!("{:.0} KiB", bytes as f64 / 1024.0)
         } else {
             format!("{bytes} B")
         }

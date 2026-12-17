@@ -79,11 +79,11 @@ impl Goal {
     }
     pub fn hint(self) -> &'static str {
         match self {
-            Goal::Auto => "Fastest stream + context limit",
-            Goal::Single => "One request at a time",
-            Goal::MaxContext => "Largest usable context",
-            Goal::Agents => "Concurrent server, 4 streams",
-            Goal::MultiUser => "Server, 8 light streams",
+            Goal::Auto => "Fast replies plus a context check",
+            Goal::Single => "Speed for one conversation",
+            Goal::MaxContext => "Longer inputs, possibly slower",
+            Goal::Agents => "Total speed across 4 streams",
+            Goal::MultiUser => "Share capacity across 8 streams",
             Goal::All => "Single, context and agents",
         }
     }
@@ -158,6 +158,7 @@ pub struct FormOptions {
     pub goal: Goal,
     pub full: bool,
     pub max_ctx: String,
+    pub serve_port: String,
     pub parallel: String,
     pub min_kv: KvFloor,
     pub target_tps: String,
@@ -189,6 +190,7 @@ impl Default for FormOptions {
             goal: Goal::Auto,
             full: false,
             max_ctx: "0".into(),
+            serve_port: String::new(),
             parallel: "0".into(),
             min_kv: KvFloor::Auto,
             target_tps: "0".into(),
@@ -293,6 +295,15 @@ fn parse_pairs(raw: &str, kind: &str) -> Result<Vec<(String, String)>, String> {
 type Pairs = Vec<(String, String)>;
 
 fn validate(opts: &FormOptions) -> Result<(Numbers, Pairs, Pairs), String> {
+    if !opts.serve_port.trim().is_empty()
+        && opts
+            .serve_port
+            .trim()
+            .parse::<std::num::NonZeroU16>()
+            .is_err()
+    {
+        return Err("Saved profile port must be between 1 and 65535.".into());
+    }
     let pins = parse_pairs(&opts.pins, "Pin")?;
     let factors = parse_pairs(&opts.factors, "Factor")?;
     let numbers = Numbers {
@@ -333,6 +344,9 @@ fn common_args(
     factors: &[(String, String)],
     plan_or_run: bool,
 ) {
+    if !opts.serve_port.trim().is_empty() {
+        push_value(args, "--serve-port", opts.serve_port.trim());
+    }
     if n.max_ctx > 0 {
         push_value(args, "--max-ctx", n.max_ctx);
     }
@@ -615,7 +629,7 @@ pub struct LiveTrial {
 
 pub fn parse_trial_line(line: &str) -> Option<LiveTrial> {
     let re = Regex::new(
-        r"^\[(t\d+)\]\s+(\S+)\s+tg=([0-9]+(?:\.[0-9]+)?)\s+pp=([0-9]+(?:\.[0-9]+)?)\s+ctx=(\d+)\s+\((\d+)s\)(?:\s+ttft=([0-9]+(?:\.[0-9]+)?)ms)?",
+        r"^\[(t\d+)\]\s+(\S+)\s+tg=([0-9]+(?:\.[0-9]+)?)\s+pp=([0-9]+(?:\.[0-9]+)?)\s+ctx=(\d+)\s+\((\d+)(?:\.\d+)?s\)(?:\s+ttft=([0-9]+(?:\.[0-9]+)?)ms)?",
     )
     .ok()?;
     let caps = re.captures(line.trim())?;
@@ -698,18 +712,22 @@ pub fn select_picks(trials: &[Value], metric: &str) -> Picks {
     if ok.is_empty() {
         return Picks::default();
     }
+    // Python max keeps the first trial on ties, Rust max_by keeps the last.
     let fastest = ok
         .iter()
+        .rev()
         .max_by(|a, b| value_f64(a, metric).total_cmp(&value_f64(b, metric)))
         .map(|v| (*v).clone());
     let balanced = ok
         .iter()
+        .rev()
         .filter(|t| value_u64(t, "context") >= 8192)
         .max_by(|a, b| value_f64(a, metric).total_cmp(&value_f64(b, metric)))
         .map(|v| (*v).clone())
         .or_else(|| fastest.clone());
     let max_context = ok
         .iter()
+        .rev()
         .max_by(|a, b| {
             value_u64(a, "context")
                 .cmp(&value_u64(b, "context"))
@@ -1098,6 +1116,7 @@ mod tests {
             goal: Goal::MultiUser,
             full: true,
             max_ctx: "65536".into(),
+            serve_port: "8091".into(),
             parallel: "4".into(),
             min_kv: KvFloor::Fp16,
             target_tps: "90.5".into(),
@@ -1124,6 +1143,7 @@ mod tests {
         let plan = make_args(temp.path(), &opts, &model, Mode::Plan, &paths, false).unwrap();
         assert!(!plan.contains(&"--reuse-measurements".to_string()));
         for (flag, value) in [
+            ("--serve-port", "8091"),
             ("--max-ctx", "65536"),
             ("--parallel", "4"),
             ("--min-kv", "fp16"),
@@ -1223,6 +1243,7 @@ mod tests {
             goal: Goal::Agents,
             full: true,
             max_ctx: "65536".into(),
+            serve_port: String::new(),
             parallel: "4".into(),
             min_kv: KvFloor::Fp8,
             target_tps: "90.5".into(),
@@ -1466,7 +1487,7 @@ mod tests {
         assert_eq!(trial.elapsed, 17);
         assert_eq!(trial.ttft_ms, None);
 
-        let server = parse_trial_line("[t002] OK tg=45.0 pp=0.0 ctx=65536 (8s) ttft=123.4ms")
+        let server = parse_trial_line("[t002] OK tg=45.0 pp=0.0 ctx=65536 (8.78s) ttft=123.4ms")
             .expect("server trial line should parse");
         assert_eq!(server.ttft_ms, Some(123.4));
 

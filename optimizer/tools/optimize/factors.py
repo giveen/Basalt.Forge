@@ -643,7 +643,7 @@ def config_to_basalt_config(cfg: dict[str, Any], model_path: str, probe: ProbeRe
             entry["conversation-cache-min-tokens"] = int(cfg["conversation_cache_min_tokens"])
         entry["conversation-cache-eviction"] = str(cfg.get("conversation_cache_eviction", "value"))
 
-    server_sec: dict[str, Any] = {"host": "127.0.0.1", "port": 8080}
+    server_sec: dict[str, Any] = {"host": "127.0.0.1", "port": cfg.get("serve_port", 8080)}
     if cfg.get("max_running") and int(cfg["max_running"]) > 1:
         server_sec["max-payload-mib"] = 2048
 
