@@ -30,6 +30,7 @@ from .factors import (
     FitCache,
     build_factor_space,
     config_key,
+    config_to_engine_flags,
     config_to_server_flags,
     recommend_instant_config,
     resolve_model_max_context,
@@ -211,6 +212,37 @@ def _build_anchor(
     return anchor
 
 
+def _quick_candidates(anchor, configs, probe, uc):
+    """Prioritize usable context, then a comparison on the preferred topology.
+
+    Keep the rest of the design in reserve if a candidate fails or cannot fit.
+    Compare actual command lines because some knobs are topology-dependent.
+    """
+    flags = config_to_server_flags if uc.driver == "server" else config_to_engine_flags
+    seen = {tuple(flags(anchor, probe))}
+    largest = get_largest_context(probe.gpu_plan)
+
+    def priority(cfg):
+        ctx = int(cfg.get("max_context") or 0)
+        limit = int((largest.get(cfg.get("kv")) or {}).get("starts") or ctx)
+        return (
+            ctx <= limit,
+            cfg.get("gpu_topology") == anchor.get("gpu_topology"),
+            ctx,
+            cfg.get("spec") != anchor.get("spec"),
+            cfg.get("kv") == anchor.get("kv"),
+            -sum(v != anchor.get(k) for k, v in cfg.items()),
+        )
+
+    choices = []
+    for cfg in sorted(configs, key=priority, reverse=True):
+        key = tuple(flags(cfg, probe))
+        if key not in seen:
+            choices.append(cfg)
+            seen.add(key)
+    return choices
+
+
 def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="basalt-optimize", description="DoE-driven parameter optimizer for Basalt")
     ap.add_argument("model_pos", nargs="?", help="Path to .basalt model file")
@@ -220,7 +252,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--plan-only", dest="plan_only", action="store_true", help="Print probe & experiment plan only (no GPU runs)")
     ap.add_argument("--instant-config", default="", help="Write a probe-derived basalt_config.json immediately and exit (no sweeps)")
     ap.add_argument("--use-case", choices=["auto", "single", "max-context", "agents", "multi-user", "all"], default="auto")
-    ap.add_argument("--quick", action="store_true", help="Fast screen (1 rep, fewer levels)")
+    ap.add_argument("--quick", action="store_true", help="Compare two prioritized profiles, retry failed candidates. Use --exhaustive for the full quick array.")
     ap.add_argument("--full", action="store_true", help="Thorough sweep (3 reps + confirm)")
     ap.add_argument("--screen", action="store_true", help="Run Morris screening before Taguchi")
     ap.add_argument("--iterate", type=int, default=1, help="Refinement passes (default 1)")
@@ -394,6 +426,12 @@ def main(argv: list[str] | None = None) -> int:
     reps = a.reps if a.reps > 0 else (1 if a.quick else (3 if a.full else 1))
     max_levels = a.levels if a.levels > 0 else (3 if a.quick else None)
 
+    has_targets = any([a.target_tps > 0, a.target_pp_tps > 0, a.target_ctx > 0, a.min_stream_tps > 0])
+    quick_pair = a.quick and not any((
+        a.full, a.exhaustive, a.screen, a.confirm, a.iterate > 1,
+        a.levels, factor_overrides, has_targets,
+    ))
+
     if not do_run:
         uc = USE_CASES[uc_names[0]]
         try:
@@ -415,6 +453,10 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, RuntimeError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2 if isinstance(exc, ValueError) else 1
+        planned = len(cfgs)
+        if quick_pair:
+            planned = min(a.max_runs if a.max_runs > 0 else 2, 2, 1 + len(_quick_candidates(anchor, cfgs, probe, uc)))
+            oa_name = f"Quick comparison ({oa_name} fallback)"
         plan_doc = {
             "mode": "plan-only",
             "model": probe.pack.model or probe.pack.arch,
@@ -424,7 +466,7 @@ def main(argv: list[str] | None = None) -> int:
             "expected_decode_tps": baseline.expected_decode_tps,
             "use_case": uc.name,
             "orthogonal_array": oa_name,
-            "planned_configs": len(cfgs),
+            "planned_configs": planned,
             "anchor": anchor,
             "factors": [{"name": f.name, "levels": f.levels} for f in factors],
         }
@@ -437,7 +479,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Hardware profile: vram={prof.vram_tier} ({prof.total_vram_gib:.0f} GiB total, main=GPU{prof.main_gpu}) | ram={prof.ram_tier} ({probe.hardware.ram_total_mib // 1024} GiB) | os={probe.hardware.os_name}")
             print(f"Model: {plan_doc['model']} ({plan_doc['quant']}) | Max context: {resolve_model_max_context(probe, a.max_ctx)}{src_lbl} | Valid modes: {', '.join(probe.valid_modes) or 'single'}")
             print(f"Baseline: {baseline.total_rows_for_model} community rows, expected decode {baseline.expected_decode_tps:.1f} t/s")
-            print(f"Use case: {uc.name} | Array: {oa_name} ({len(cfgs)} configs)")
+            print(f"Use case: {uc.name} | Array: {oa_name} ({planned} configs)")
             for f in factors:
                 print(f"  {f.name:<20s} {f.levels}")
         return 0
@@ -506,8 +548,6 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr if a.json else sys.stdout,
         )
         return rec
-
-    has_targets = any([a.target_tps > 0, a.target_pp_tps > 0, a.target_ctx > 0, a.min_stream_tps > 0])
 
     for uc_name in uc_names:
         uc = USE_CASES[uc_name]
@@ -602,7 +642,11 @@ def main(argv: list[str] | None = None) -> int:
         cur_factors = factors
         for _ in range(max(1, a.iterate)):
             _, cfgs = select_orthogonal_array(cur_factors, max_levels=max_levels, defaults=anchor)
+            if quick_pair:
+                cfgs = _quick_candidates(anchor, cfgs, probe, uc)
             for c in cfgs:
+                if quick_pair and sum(t["status"] == "OK" for t in uc_trials) >= 2:
+                    break
                 if a.max_runs > 0 and trial_counter >= a.max_runs:
                     break
                 r = execute_cfg(c, uc, context)
@@ -613,6 +657,9 @@ def main(argv: list[str] | None = None) -> int:
                     target_ctx=a.target_ctx, min_stream_tps=a.min_stream_tps,
                 ):
                     break
+            # A pair of profiles cannot support factor-level attribution.
+            if quick_pair:
+                break
             uc_effects, predicted = taguchi_main_effects(cur_factors, uc_trials, metric_key=metric_key)
             oob = detect_out_of_bounds(cur_factors, uc_trials)
             if a.confirm or a.full:
