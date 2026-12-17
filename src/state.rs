@@ -94,7 +94,7 @@ pub enum AppEvent {
     },
     Models {
         serial: u64,
-        root: String,
+        key: String,
         models: Vec<ModelPack>,
     },
     Process {

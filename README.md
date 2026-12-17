@@ -1,0 +1,240 @@
+# Basalt Forge
+
+Basalt Forge is a standalone desktop app for Linux and Windows. It finds a Basalt install, lets you pick a `.basalt` model pack and optimizer options, runs its built-in `basalt-optimize` optimizer (bundled from Basalt PR #2756), shows live progress, and saves the generated profile and report.
+
+Forge is a GUI with the optimizer built in. It uses the selected Basalt install for the engine, benchmark tools, metadata, and Python environment. It does not install Basalt, download models, or edit your active `basalt_config.json`. The optimizer source is bundled from Basalt PR #2756.
+
+![Basalt Forge Optimize screen](docs/screenshots/02-optimize.png)
+
+## Screenshots
+
+The screenshots use a demo Basalt install and demo model packs.
+
+### First run: choose the Basalt install
+
+![Setup screen](docs/screenshots/01-setup.png)
+
+### Optimize page
+
+![Optimize screen](docs/screenshots/02-optimize.png)
+
+### Advanced options
+
+![Advanced options](docs/screenshots/03-advanced.png)
+
+### Settings and install checks
+
+![Settings screen](docs/screenshots/04-settings.png)
+
+### Runs history
+
+![Runs screen](docs/screenshots/05-runs.png)
+
+### Preview plan result
+
+![Plan preview result](docs/screenshots/06-plan-result.png)
+
+### Instant profile result
+
+![Instant profile result](docs/screenshots/07-instant-result.png)
+
+## Requirements
+
+### Basalt install
+
+Forge needs a Basalt install with these tools. The optimizer itself is built into Forge, so the install does not need `bin/basalt-optimize` or `tools/optimize`:
+
+- `bin/basalt` (or `bin\basalt.exe` on Windows)
+- `.venv/bin/python` or `.venv\Scripts\python.exe`, or a Python override (needs numpy)
+- `bin/basalt-bench` for live optimizer runs
+- `bin/basalt-device` (recommended; Forge warns if it is missing)
+- `docs/community/runs` (recommended for baseline matching)
+- `data/flags.toml` (recommended for flag metadata)
+- `docs/models/models.json` (recommended for model context metadata)
+
+The install check shows these rows: **Basalt engine**, **Optimizer**, **Python environment**, **Benchmark tool**, **Device probe**, **Community baselines**, **Flag metadata**, **Optimizer self-test**, and **Machine check**. The **Optimizer** row reports the built-in optimizer from PR #2756. The self-test runs the bundled optimizer with the selected Python interpreter (`--selftest`), and the machine check runs `basalt doctor --json`. Missing benchmark, device, baseline, or flag files are warnings; missing engine or Python, or a failed self-test or machine check, blocks the install.
+
+When you start a run, the built-in optimizer uses the selected Basalt folder as its project root. It calls `bin/basalt`, `bin/basalt-bench`, and `bin/basalt-device`, reads `data/flags.toml`, `docs/models/models.json`, and `docs/community/runs`, uses the install's `tools/model_file.py` when present (with a bundled fallback), and probes local hardware including `nvidia-smi` when available.
+
+### Build requirements
+
+- Rust with Cargo. The project uses Rust 2024 edition; use a current stable toolchain.
+- Linux: a C linker and the X11/XWayland runtime libraries. On Debian or Ubuntu:
+
+  ```bash
+  sudo apt install build-essential libxcb1-dev libxkbcommon-dev libxkbcommon-x11-0
+  ```
+
+  The build script also handles systems that have the `libxkbcommon-x11.so.0` runtime library without the development symlink.
+
+- Windows: Rust with the MSVC toolchain and Visual Studio Build Tools with the Desktop development with C++ workload.
+
+## Build
+
+From the project folder:
+
+```bash
+cargo build --release
+```
+
+The binary is written to:
+
+- Linux: `target/release/basalt-forge`
+- Windows: `target\release\basalt-forge.exe`
+
+For a development build:
+
+```bash
+cargo build
+```
+
+Run the app directly from Cargo:
+
+```bash
+cargo run --release
+```
+
+## Run
+
+Start the release binary:
+
+```bash
+./target/release/basalt-forge
+```
+
+On Windows, run `target\release\basalt-forge.exe`.
+
+Forge stores its data in the operating system data folder under `Basalt Forge`:
+
+- Linux: `~/.local/share/Basalt Forge/`
+- Windows: `%APPDATA%\Basalt Forge\`
+
+The folder contains:
+
+- `settings.json`: install path, Python override, models folder, model path, runs folder, and saved window position and size.
+- `recent-runs.json`: run history.
+- `runs/`: one folder per run.
+- `optimizer/`: extracted built-in optimizer files.
+
+## Usage
+
+### 1. Choose the Basalt install
+
+On the first-run page, enter the Basalt folder, its `tools` folder, or the path to the `basalt` or `basalt.exe` binary. You can also use **Browse** to open the in-app file picker.
+
+You can enter an optional Python override. If it is empty, Forge uses `.venv/bin/python` on Linux or `.venv\Scripts\python.exe` on Windows. Forge runs the `.venv` Python by its venv path, so packages installed in `.venv` (such as numpy) are available. When set, Forge uses that interpreter to run the built-in optimizer.
+
+You can also set an optional **Models folder** with **Browse** if your `.basalt` packs are outside the Basalt folder. Forge also searches `<install>/models` and a sibling `models` folder.
+
+Select **Check install**. Forge runs the checks listed under Requirements. Fix any missing pieces, then select **Check again** or **Continue to Optimize**.
+
+### 2. Pick a model pack
+
+Forge searches for `.basalt` files in:
+
+- `<root>/models`
+- a sibling `models` folder
+- the **Models folder** set on the Setup or Settings page
+- the last selected model folder
+
+It searches up to depth 3, keeps unnumbered packs and `-00.basalt` / `-01.basalt` files, and skips `-02.basalt` and higher parts. Select a pack from the list, use **Rescan**, or use **Browse for .basalt**. Use **Models folder** on the Optimize page to choose a different models folder without leaving the page.
+
+### 3. Choose the goal
+
+The goal sets `--use-case`:
+
+- **Auto**: single-stream plus a context ceiling probe. Forge uses `--use-case auto`; it does not pass `--auto`.
+- **Single stream**: one request at a time.
+- **Max context**: largest usable context.
+- **Multiple agents**: concurrent server with 4 streams.
+- **Multi-user**: server with 8 light streams.
+- **All three**: single, context, and agents.
+
+### 4. Choose the mode
+
+- **Instant profile**: runs the built-in optimizer with `--basalt-root <root> --model <pack> --json --instant-config <run>/basalt_config.json --use-case <goal>` plus any advanced flags. It probes the machine and writes a fitting config without benchmark runs.
+- **Preview plan**: runs the built-in optimizer with `--basalt-root <root> --model <pack> --json --plan-only --use-case <goal> --quick` (or `--full`) plus advanced flags. It shows the factors and planned trial set without GPU runs.
+- **Run optimizer**: runs the built-in optimizer with `--basalt-root <root> --model <pack> --json --run --out <run> --config-out <run>/basalt_config.json --html <run>/report.html --use-case <goal> --quick` (or `--full`) plus advanced flags. It benchmarks a designed set of configs and saves the best profile.
+
+Forge runs the built-in optimizer with the selected Python interpreter and passes `--basalt-root <root>` so the optimizer uses the install's `bin/basalt`, `bin/basalt-bench`, `bin/basalt-device`, `data/flags.toml`, `docs/models/models.json`, and `docs/community/runs`.
+
+Choose **Quick** (`--quick`) or **Full** (`--full`). Forge passes this flag to **Preview plan** and **Run optimizer**; **Instant profile** does not use it. Quick uses 1 repetition and fewer levels. Full uses 3 repetitions plus a confirmation run. The UI labels this control **Depth for a live run**, and the **Run summary** shows **—** for **Instant profile** and **Preview plan**.
+
+### 5. Advanced options
+
+Open **Advanced options** to set:
+
+- **Max context cap**, **Parallel streams**, and **KV precision floor**
+- **Target decode rate**, **Target prefill rate**, and **Target context**
+- **Minimum stream rate** and **Minimum decode rate**
+- **Iterate passes**, **Repetitions**, **Levels**, **Maximum runs**, and **Timeout (seconds)**
+- **Context ceiling probe**: **Default**, **On**, or **Off**. For **Run optimizer**, **On** adds `--probe-ceiling` and **Off** adds `--no-probe-ceiling`; **Default** adds neither.
+- Checkboxes: **Morris screening**, **Confirm optimum**, **Exhaustive sweep**, **Include experimental**, **Allow lossy settings**, and **Skip fit pruning**
+- **Pins (one NAME=VALUE per line)** and **Factor overrides (one NAME=v1,v2 per line)**
+
+**Target decode rate**, **Target prefill rate**, **Target context**, **Minimum stream rate**, **Minimum decode rate**, **Iterate passes**, **Repetitions**, **Levels**, **Maximum runs**, and **Timeout (seconds)** apply to **Preview plan** and **Run optimizer**. **Instant profile** uses **Max context cap**, **Parallel streams**, **KV precision floor**, the checkboxes, pins, and factor overrides.
+
+The **Run summary** shows **Install**, **Model**, **Goal**, **Mode**, **Depth**, and **Machine**. Select the main button to start: **Generate instant profile**, **Preview plan**, or **Run optimizer**.
+
+### 6. Live runs
+
+For **Run optimizer**, Forge opens **Run the optimizer?** with **Cancel** and **Run optimizer** before it starts because the optimizer uses the GPU heavily. The **Running optimizer** page (sidebar **Current run**) shows **Elapsed**, **Trials**, **Best decode**, **Best prefill**, **Max context**, the **Trials** table, and **Output**.
+
+Select **Stop run** to open **Stop the optimizer?**. Select **Stop run** again to stop the optimizer and its benchmark processes, or **Keep running** to continue. The trial ledger stays in the run folder, so you can resume the live run from the **Runs** page.
+
+### 7. Results and runs
+
+The **Result** page shows:
+
+- For **Preview plan** (**Plan preview**): the **Experiment plan** (**Model**, **Quant**, **Goal**, **Valid GPU modes**, **Orthogonal array**, **Planned configs**, **Baseline matches**, **Expected decode**), **Anchor config**, and **Factors**. Buttons: **Copy plan JSON** and **Open run folder**.
+- For **Instant profile**: **Engine config check** (**PASSED**, **FAILED**, or **NOT REPORTED**), the config path, the `basalt serve --config ...` command under **Start with:**, the config JSON, and **Copy config path**, **Copy config JSON**, and **Open run folder**.
+- For **Run optimizer** (**Optimized profile**): **Hardware and model**, **Community baseline**, **Context ceiling** when reported, **Saved profile** with **Copy config path**, **Copy config JSON**, **Open run folder**, and **Open report**, **Profile picks** (**Fastest**, **Balanced**, **Max context**), trial tables, and **Output** with **Show output** / **Hide output** and **Open full log**.
+
+The **Runs** page lists saved runs. Select **Open** to review a run, **View run** for the active run, or **Resume** for a stopped, failed, or interrupted live run. **New run** goes to the Optimize page.
+
+### 8. Settings
+
+The **Settings** page has **Basalt install** with **Browse**, **Check install**, and **Save settings**; **Python override**; **Models folder** with **Browse**; **Runs folder** with **Browse** and **Open folder**; and **About**.
+
+### Window placement
+
+Forge saves the window position and size in `settings.json` and restores them on the next launch. On Linux, Forge uses XWayland when `DISPLAY` is available so it can place the window after the desktop maps it. On a pure Wayland session without XWayland, the compositor controls window placement.
+
+## Output files
+
+Each run gets its own folder under the runs folder. Depending on the mode and optimizer output, it can contain:
+
+- `forge-request.json`: the request Forge sent to the built-in optimizer
+- `forge-result.json`: the JSON result returned by the optimizer
+- `forge-output.log`: captured optimizer output
+- `basalt_config.json`: the generated profile
+- `report.html`: the optimizer report for live runs
+- `summary.json`, `probe.json`, `baseline.json`: optimizer artifacts when written
+- the optimizer's trial ledger for resuming live runs
+
+Forge writes its own JSON files atomically with a temporary file and rename.
+
+## Scope and limits
+
+- Forge bundles the optimizer from Basalt PR #2756 and does not modify the Basalt install.
+- Forge does not install Basalt or download model packs.
+- Forge does not edit your active `basalt_config.json`. It writes generated configs into the run folder.
+- Live runs need `bin/basalt-bench` and a passing install check.
+- The optimizer source is maintained in Basalt PR #2756. Forge bundles a copy with a `--basalt-root` option so it can use the selected Basalt install's tools.
+
+## Development checks
+
+```bash
+cargo fmt --all --check
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo build --release
+```
+
+The tests cover install checks, model discovery, optimizer arguments, run artifacts, settings, process control, and window placement logic. They do not need a display server.
+
+## Credits and licenses
+
+- Fonts: Geist, Geist Mono, and Basalt display fonts. See `assets/fonts/OFL.txt` for the SIL Open Font License notice.
+- Icons: Basalt Desktop SVG icons. See `assets/LICENSE-basalt-desktop.txt` and `assets/icons/LICENSE-basalt-desktop.txt` for the MIT notice.
+- Optimizer: Basalt PR #2756, MIT. See `optimizer/LICENSE` and `optimizer/NOTICE.md`.

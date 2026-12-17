@@ -186,11 +186,28 @@ impl Forge {
                     ))
                     .child(action(
                         cx,
+                        "model-models-dir",
+                        secondary_button("Models folder"),
+                        |ui, window, cx| ui.open_picker(PickerMode::ModelsFolder, window, cx),
+                    ))
+                    .child(action(
+                        cx,
                         "model-rescan",
                         secondary_button("Rescan"),
                         |ui, _, cx| ui.discover_models(cx),
                     )),
             );
+        if !s.settings.models_dir.is_empty() {
+            model_panel = model_panel.child(
+                label(
+                    format!("Models folder: {}", s.settings.models_dir),
+                    11.5,
+                    MUTED,
+                )
+                .font_family("Geist Mono")
+                .truncate(),
+            );
+        }
         if let Some(model) = &selected {
             model_panel = model_panel.child(
                 row()
@@ -232,7 +249,7 @@ impl Forge {
                 col()
                     .gap(px(6.))
                     .child(label(
-                        format!("Found in this install ({})", s.models.len()),
+                        format!("Found for this install ({})", s.models.len()),
                         12.,
                         MUTED,
                     ))
@@ -281,7 +298,7 @@ impl Forge {
         } else {
             model_panel = model_panel.child(label(
                 format!(
-                    "No .basalt packs found in {}. Put a pack in a models folder there, or browse for one.",
+                    "No .basalt packs found in {}. Set a models folder in Settings, put a pack in a models folder, or browse for one.",
                     if s.settings.root.is_empty() { "the install" } else { &s.settings.root }
                 ),
                 12.5,
@@ -669,6 +686,7 @@ impl Forge {
             row()
                 .w_full()
                 .justify_between()
+                .gap(px(8.))
                 .child(action(
                     cx,
                     "summary-settings",
@@ -677,7 +695,7 @@ impl Forge {
                         .border_color(rgb(0x343e48)),
                     |ui, window, cx| ui.navigate(Page::Settings, window, cx),
                 ))
-                .child(label("basalt-optimize · PR #2756", 11.5, MUTED)),
+                .child(label("built-in optimizer · PR #2756", 11.5, MUTED)),
         );
 
         let main_col = col()

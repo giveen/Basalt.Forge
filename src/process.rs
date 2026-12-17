@@ -189,9 +189,21 @@ pub fn spawn_streaming(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Could not start {}: {e}", program.display()))?;
+    let mut attempts = 0;
+    let mut child = loop {
+        match cmd.spawn() {
+            Ok(child) => break child,
+            Err(error)
+                if attempts < 8 && cfg!(unix) && error.raw_os_error() == Some(libc::ETXTBSY) =>
+            {
+                attempts += 1;
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => {
+                return Err(format!("Could not start {}: {error}", program.display()));
+            }
+        }
+    };
     let pid = child.id();
 
     #[cfg(windows)]

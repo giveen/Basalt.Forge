@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 pub enum PickerMode {
     Install,
     Model,
+    ModelsFolder,
     OutputFolder,
 }
 
@@ -70,7 +71,7 @@ pub fn list_dir(path: &Path, mode: PickerMode) -> Listing {
                     match mode {
                         PickerMode::Install => install_selectable(&name),
                         PickerMode::Model => name.to_ascii_lowercase().ends_with(".basalt"),
-                        PickerMode::OutputFolder => false,
+                        PickerMode::ModelsFolder | PickerMode::OutputFolder => false,
                     }
                 };
                 if !is_dir && !selectable {
@@ -209,6 +210,14 @@ mod tests {
             .map(|entry| entry.name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(output_names, vec!["alpha", "Beta"]);
+
+        let models_folder = list_dir(root, PickerMode::ModelsFolder);
+        let models_folder_names = models_folder
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(models_folder_names, vec!["alpha", "Beta"]);
     }
 
     #[test]

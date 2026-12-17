@@ -14,14 +14,16 @@ pub struct ModelPack {
     pub modified: u64,
 }
 
-pub fn discover(root: &Path, extra_dir: &str) -> Vec<ModelPack> {
+pub fn discover(root: &Path, extra_dirs: &[String]) -> Vec<ModelPack> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     dirs.push(root.join("models"));
     if let Some(parent) = root.parent() {
         dirs.push(parent.join("models"));
     }
-    if !extra_dir.trim().is_empty() {
-        dirs.push(PathBuf::from(extra_dir));
+    for extra_dir in extra_dirs {
+        if !extra_dir.trim().is_empty() {
+            dirs.push(PathBuf::from(extra_dir));
+        }
     }
     let part_re = Regex::new(r"(?i)-(\d+)\.basalt$").unwrap();
     let mut found = Vec::new();
@@ -150,6 +152,7 @@ mod tests {
         let root = parent.join("install");
         let models = root.join("models");
         let extra = temp.path().join("extra models");
+        let extra2 = temp.path().join("other models");
 
         write(&models.join("root.basalt"));
         write(&models.join("Pack-00.basalt"));
@@ -165,8 +168,15 @@ mod tests {
         write(&parent.join("models/sibling.basalt"));
         write(&extra.join("extra.basalt"));
         write(&extra.join("extra-03.basalt"));
+        write(&extra2.join("other.basalt"));
 
-        let found = discover(&root, extra.to_str().unwrap());
+        let found = discover(
+            &root,
+            &[
+                extra.to_string_lossy().into_owned(),
+                extra2.to_string_lossy().into_owned(),
+            ],
+        );
         let names = found
             .iter()
             .map(|model| model.name.as_str())
@@ -180,6 +190,7 @@ mod tests {
             "d3.basalt",
             "sibling.basalt",
             "extra.basalt",
+            "other.basalt",
         ]);
         assert_eq!(names, expected);
         assert_eq!(found.len(), expected.len());
@@ -195,11 +206,11 @@ mod tests {
             fs::canonicalize(&models).unwrap()
         );
 
-        let without_extra = discover(&root, "");
+        let without_extra = discover(&root, &[]);
         assert_eq!(without_extra.len(), 7);
         assert!(!without_extra.iter().any(|m| m.name == "extra.basalt"));
 
-        let deduped = discover(&root, models.to_str().unwrap());
+        let deduped = discover(&root, &[models.to_string_lossy().into_owned()]);
         assert_eq!(deduped.len(), 7);
     }
 
@@ -215,7 +226,7 @@ mod tests {
         write(&models.join("model-2.basalt"));
         write(&models.join("model-002.basalt"));
         write(&models.join("model-01.BASALT"));
-        let found = discover(&root, "");
+        let found = discover(&root, &[]);
         let names = found
             .iter()
             .map(|m| m.name.as_str())

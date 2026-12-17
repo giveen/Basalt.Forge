@@ -124,7 +124,7 @@ impl Forge {
             )
             .child(
                 label(
-                    "Select the Basalt folder, or pick the basalt or basalt-optimize binary. Forge uses that install's basalt-optimize tool to build a tuned profile for this machine.",
+                    "Select the Basalt folder, its tools folder, or the basalt binary. Forge uses that install's engine tools and its built-in optimizer to build a tuned profile for this machine.",
                     16.5,
                     0xaab3ba,
                 )
@@ -136,10 +136,10 @@ impl Forge {
             .child(
                 col()
                     .gap(px(8.))
-                    .child(label("Basalt folder or binary", 13.5, SOFT))
+                    .child(label("Basalt folder, tools folder or binary", 13.5, SOFT))
                     .child(path_row)
                     .child(label(
-                        "Forge looks for tools/optimize, bin/basalt-optimize, bin/basalt and the Python environment in the install.",
+                        "Forge looks for bin/basalt, bin/basalt-bench, bin/basalt-device, data/flags.toml, docs/community/runs and the Python environment in the install.",
                         12.5,
                         MUTED,
                     )),
@@ -151,6 +151,31 @@ impl Forge {
                     .child(self.field("python"))
                     .child(label(
                         "Leave this empty to use .venv/bin/python or .venv\\Scripts\\python.exe in the install.",
+                        12.5,
+                        MUTED,
+                    )),
+            )
+            .child(
+                col()
+                    .gap(px(8.))
+                    .child(label("Models folder (optional)", 13.5, SOFT))
+                    .child(
+                        row()
+                            .items_start()
+                            .gap(px(10.))
+                            .w_full()
+                            .child(div().flex_1().min_w_0().child(self.field("models-dir")))
+                            .child(action(
+                                cx,
+                                "setup-models-browse",
+                                secondary_button("Browse"),
+                                |ui, window, cx| {
+                                    ui.open_picker(PickerMode::ModelsFolder, window, cx)
+                                },
+                            )),
+                    )
+                    .child(label(
+                        "Use this if your .basalt packs are outside the Basalt folder. Forge also searches <install>/models and a sibling models folder.",
                         12.5,
                         MUTED,
                     )),
@@ -214,7 +239,7 @@ impl Forge {
             } else {
                 body = body.child(
                     label(
-                        "Fix the missing pieces above, then check again. The optimizer comes from Basalt PR #2756; an install without it cannot be used.",
+                        "Fix the missing pieces above, then check again. The optimizer is built into Forge; the selected Basalt folder supplies the engine, benchmark tools and metadata.",
                         13.,
                         MUTED,
                     ),

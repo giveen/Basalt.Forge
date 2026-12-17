@@ -405,11 +405,11 @@ pub struct RunPaths {
 }
 
 pub fn make_args(
+    root: &Path,
     opts: &FormOptions,
     model: &Path,
     mode: Mode,
     paths: &RunPaths,
-    python_override: &str,
     resume: bool,
 ) -> Result<Vec<String>, String> {
     let (n, pins, factors) = validate(opts)?;
@@ -419,12 +419,10 @@ pub fn make_args(
             model.display()
         ));
     }
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let model = fs::canonicalize(model).unwrap_or_else(|_| model.to_path_buf());
     let mut args = Vec::new();
-    if !python_override.trim().is_empty() {
-        let python = crate::install::resolve_python(Path::new(""), python_override);
-        push_value(&mut args, "--python", python.display());
-    }
+    push_value(&mut args, "--basalt-root", root.display());
     push_value(&mut args, "--model", model.display());
     push_flag(&mut args, "--json");
     match mode {
@@ -551,7 +549,7 @@ pub fn prepare_request(
         report_path: run_dir.join("report.html"),
         run_dir: run_dir.clone(),
     };
-    let args = make_args(opts, model, opts.mode, &paths, python_override, false)?;
+    let args = make_args(root, opts, model, opts.mode, &paths, false)?;
     let model_abs = fs::canonicalize(model).unwrap_or_else(|_| model.to_path_buf());
     let root_abs = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let created = chrono::Local::now().to_rfc3339();
@@ -590,11 +588,11 @@ pub fn resume_args(request: &RunRequest) -> Result<Vec<String>, String> {
     let model = request.model_path();
     let paths = request.paths();
     make_args(
+        &request.root_path(),
         &request.options,
         &model,
         Mode::Run,
         &paths,
-        &request.python_override,
         true,
     )
 }
@@ -819,10 +817,12 @@ mod tests {
         let model = write_model(&temp);
         let paths = run_paths(&temp);
         let opts = FormOptions::default();
-        let args = make_args(&opts, &model, Mode::Run, &paths, "", false).unwrap();
+        let args = make_args(temp.path(), &opts, &model, Mode::Run, &paths, false).unwrap();
         assert_eq!(
             args,
             vec![
+                "--basalt-root".to_string(),
+                path_string(temp.path()),
                 "--model".to_string(),
                 path_string(&model),
                 "--json".to_string(),
@@ -848,10 +848,12 @@ mod tests {
         let paths = run_paths(&temp);
         let opts = FormOptions::default();
 
-        let instant = make_args(&opts, &model, Mode::Instant, &paths, "", false).unwrap();
+        let instant = make_args(temp.path(), &opts, &model, Mode::Instant, &paths, false).unwrap();
         assert_eq!(
             instant,
             vec![
+                "--basalt-root".to_string(),
+                path_string(temp.path()),
                 "--model".to_string(),
                 path_string(&model),
                 "--json".to_string(),
@@ -867,10 +869,12 @@ mod tests {
         assert!(!instant.contains(&"--html".to_string()));
         assert!(!instant.contains(&"--quick".to_string()));
 
-        let plan = make_args(&opts, &model, Mode::Plan, &paths, "", false).unwrap();
+        let plan = make_args(temp.path(), &opts, &model, Mode::Plan, &paths, false).unwrap();
         assert_eq!(
             plan,
             vec![
+                "--basalt-root".to_string(),
+                path_string(temp.path()),
                 "--model".to_string(),
                 path_string(&model),
                 "--json".to_string(),
@@ -897,7 +901,7 @@ mod tests {
                     goal,
                     ..Default::default()
                 };
-                let args = make_args(&opts, &model, mode, &paths, "", false).unwrap();
+                let args = make_args(temp.path(), &opts, &model, mode, &paths, false).unwrap();
                 assert_eq!(
                     flag_value(&args, "--use-case").as_deref(),
                     Some(goal.value()),
@@ -939,7 +943,7 @@ mod tests {
                 full: false,
                 ..Default::default()
             };
-            let args = make_args(&quick, &model, mode, &paths, "", false).unwrap();
+            let args = make_args(temp.path(), &quick, &model, mode, &paths, false).unwrap();
             assert!(args.contains(&"--quick".to_string()), "{mode:?}");
             assert!(!args.contains(&"--full".to_string()), "{mode:?}");
             assert!(!args.contains(&"--auto".to_string()), "{mode:?}");
@@ -949,12 +953,13 @@ mod tests {
                 full: true,
                 ..Default::default()
             };
-            let args = make_args(&full, &model, mode, &paths, "", false).unwrap();
+            let args = make_args(temp.path(), &full, &model, mode, &paths, false).unwrap();
             assert!(args.contains(&"--full".to_string()), "{mode:?}");
             assert!(!args.contains(&"--quick".to_string()), "{mode:?}");
             assert!(!args.contains(&"--auto".to_string()), "{mode:?}");
         }
         let instant = make_args(
+            temp.path(),
             &FormOptions {
                 mode: Mode::Instant,
                 full: true,
@@ -963,7 +968,6 @@ mod tests {
             &model,
             Mode::Instant,
             &paths,
-            "",
             false,
         )
         .unwrap();
@@ -981,7 +985,7 @@ mod tests {
                 min_kv: kv,
                 ..Default::default()
             };
-            let args = make_args(&opts, &model, Mode::Run, &paths, "", false).unwrap();
+            let args = make_args(temp.path(), &opts, &model, Mode::Run, &paths, false).unwrap();
             let expected = if kv == KvFloor::Auto {
                 None
             } else {
@@ -997,11 +1001,11 @@ mod tests {
         let model = write_model(&temp);
         let paths = run_paths(&temp);
         let args = make_args(
+            temp.path(),
             &FormOptions::default(),
             &model,
             Mode::Run,
             &paths,
-            "",
             false,
         )
         .unwrap();
@@ -1039,7 +1043,8 @@ mod tests {
         let temp = Temp::new("checkboxes");
         let model = write_model(&temp);
         let paths = run_paths(&temp);
-        let cases: [(&str, fn(&mut FormOptions)); 6] = [
+        type CheckboxCase = (&'static str, fn(&mut FormOptions));
+        let cases: [CheckboxCase; 6] = [
             ("--screen", |opts| opts.screen = true),
             ("--confirm", |opts| opts.confirm = true),
             ("--exhaustive", |opts| opts.exhaustive = true),
@@ -1052,7 +1057,7 @@ mod tests {
         for (expected, set) in cases {
             let mut opts = FormOptions::default();
             set(&mut opts);
-            let args = make_args(&opts, &model, Mode::Run, &paths, "", false).unwrap();
+            let args = make_args(temp.path(), &opts, &model, Mode::Run, &paths, false).unwrap();
             assert!(args.contains(&expected.to_string()), "missing {expected}");
             for (other, _) in cases {
                 if other != expected {
@@ -1096,7 +1101,7 @@ mod tests {
             pins: "kv=fp16".into(),
             factors: "spec=6,10".into(),
         };
-        let plan = make_args(&opts, &model, Mode::Plan, &paths, "", false).unwrap();
+        let plan = make_args(temp.path(), &opts, &model, Mode::Plan, &paths, false).unwrap();
         for (flag, value) in [
             ("--max-ctx", "65536"),
             ("--parallel", "4"),
@@ -1135,7 +1140,15 @@ mod tests {
             mode: Mode::Instant,
             ..opts.clone()
         };
-        let instant = make_args(&instant_opts, &model, Mode::Instant, &paths, "", false).unwrap();
+        let instant = make_args(
+            temp.path(),
+            &instant_opts,
+            &model,
+            Mode::Instant,
+            &paths,
+            false,
+        )
+        .unwrap();
         for (flag, value) in [
             ("--max-ctx", "65536"),
             ("--parallel", "4"),
@@ -1210,7 +1223,7 @@ mod tests {
             pins: "kv=int8\n\n  spec = 16  \n".into(),
             factors: "kv=fp16,int8\nspec=6,10,16\n".into(),
         };
-        let args = make_args(&opts, &model, Mode::Run, &paths, "", false).unwrap();
+        let args = make_args(temp.path(), &opts, &model, Mode::Run, &paths, false).unwrap();
         assert!(args.contains(&"--full".to_string()));
         assert!(!args.contains(&"--quick".to_string()));
         assert_eq!(flag_value(&args, "--use-case").as_deref(), Some("agents"));
@@ -1255,19 +1268,19 @@ mod tests {
         );
 
         opts.ceiling = Ceiling::Off;
-        let args = make_args(&opts, &model, Mode::Run, &paths, "", false).unwrap();
+        let args = make_args(temp.path(), &opts, &model, Mode::Run, &paths, false).unwrap();
         assert!(args.contains(&"--no-probe-ceiling".to_string()));
         assert!(!args.contains(&"--probe-ceiling".to_string()));
 
         opts.ceiling = Ceiling::Default;
-        let args = make_args(&opts, &model, Mode::Run, &paths, "", false).unwrap();
+        let args = make_args(temp.path(), &opts, &model, Mode::Run, &paths, false).unwrap();
         assert!(!args.contains(&"--probe-ceiling".to_string()));
         assert!(!args.contains(&"--no-probe-ceiling".to_string()));
 
         opts.min_kv = KvFloor::Auto;
         opts.max_ctx = "0".into();
         opts.parallel = "0".into();
-        let args = make_args(&opts, &model, Mode::Instant, &paths, "", false).unwrap();
+        let args = make_args(temp.path(), &opts, &model, Mode::Instant, &paths, false).unwrap();
         for skipped in [
             "--max-ctx",
             "--parallel",
@@ -1288,25 +1301,23 @@ mod tests {
     }
 
     #[test]
-    fn python_override_is_resolved_to_an_absolute_path() {
-        let temp = Temp::new("python");
+    fn basalt_root_and_paths_are_absolute() {
+        let temp = Temp::new("paths");
         let model = write_model(&temp);
         let paths = run_paths(&temp);
-        let python = temp.path().join("py env").join("python");
-        fs::create_dir_all(python.parent().unwrap()).unwrap();
-        fs::write(&python, b"#!/bin/sh\n").unwrap();
         let args = make_args(
+            temp.path(),
             &FormOptions::default(),
             &model,
             Mode::Run,
             &paths,
-            python.to_str().unwrap(),
             false,
         )
         .unwrap();
-        assert_eq!(args[0], "--python");
-        assert_eq!(args[1], path_string(&python));
+        assert_eq!(args[0], "--basalt-root");
+        assert_eq!(args[1], path_string(temp.path()));
         assert!(Path::new(&args[1]).is_absolute());
+        assert!(!args.contains(&"--python".to_string()));
         for flag in ["--model", "--out", "--config-out", "--html"] {
             let value = flag_value(&args, flag).unwrap();
             assert!(Path::new(&value).is_absolute(), "{flag} is not absolute");
@@ -1317,8 +1328,10 @@ mod tests {
     fn validation_rejects_bad_numbers_and_pin_syntax() {
         assert!(validate_options(&FormOptions::default()).is_ok());
 
-        let mut opts = FormOptions::default();
-        opts.pins = "kv int8".into();
+        let mut opts = FormOptions {
+            pins: "kv int8".into(),
+            ..Default::default()
+        };
         assert_eq!(
             validate_options(&opts).unwrap_err(),
             "Pin line 1 must look like NAME=VALUE."
@@ -1509,11 +1522,13 @@ mod tests {
         let python = temp.path().join("py").join("python");
         fs::create_dir_all(python.parent().unwrap()).unwrap();
         fs::write(&python, b"#!/bin/sh\n").unwrap();
-        let mut opts = FormOptions::default();
-        opts.mode = Mode::Run;
-        opts.goal = Goal::MaxContext;
-        opts.min_kv = KvFloor::Int8;
-        opts.pins = "kv=int8".into();
+        let opts = FormOptions {
+            mode: Mode::Run,
+            goal: Goal::MaxContext,
+            min_kv: KvFloor::Int8,
+            pins: "kv=int8".into(),
+            ..Default::default()
+        };
         let request =
             prepare_request(temp.path(), &model, &opts, python.to_str().unwrap(), &runs).unwrap();
         let request_path = Path::new(&request.run_dir).join("forge-request.json");
@@ -1554,7 +1569,8 @@ mod tests {
             flag_value(&resumed, "--html").as_deref(),
             Some(request.report_path.as_str())
         );
-        assert_eq!(resumed[0], "--python");
-        assert_eq!(resumed[1], path_string(&python));
+        assert_eq!(resumed[0], "--basalt-root");
+        assert_eq!(resumed[1], path_string(temp.path()));
+        assert!(!resumed.contains(&"--python".to_string()));
     }
 }

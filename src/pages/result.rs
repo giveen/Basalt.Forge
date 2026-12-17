@@ -600,7 +600,7 @@ impl Forge {
                 // Saved profile
                 let mut profile = panel().child(section_title(
                     "Saved profile",
-                    "This is the basalt_config.json written by basalt-optimize.",
+                    "This is the basalt_config.json written by the built-in basalt-optimize.",
                 ));
                 if let Some(path) = &res.config_path {
                     profile = profile.child(
@@ -787,7 +787,7 @@ impl Forge {
                 let doc = &res.outcome;
                 let mut plan = panel().child(section_title(
                     "Experiment plan",
-                    "The factors and planned trial set from basalt-optimize --plan-only.",
+                    "The factors and planned trial set from the built-in basalt-optimize --plan-only.",
                 ));
                 if doc.is_object() {
                     let modes = doc["valid_modes"]

@@ -1,4 +1,5 @@
-use crate::artifacts::{self, ResultData};
+use crate::artifacts;
+use crate::builtin_optimizer;
 use crate::input::{self, Input, InputEvent};
 use crate::install;
 use crate::models::{self, ModelPack};
@@ -6,7 +7,7 @@ use crate::open;
 use crate::optimizer::{self, FormOptions, Mode, RunRequest};
 use crate::picker::{self, PickerMode};
 use crate::process::{self, ProcessEvent, StreamKind};
-use crate::settings::{self, RunRecord, Settings};
+use crate::settings::{self, RunRecord, Settings, WindowPlacement};
 use crate::state::*;
 use crate::theme::*;
 use async_channel::{Receiver, Sender};
@@ -22,12 +23,17 @@ use std::time::Duration;
 const FIELDS: &[(&str, &str, bool)] = &[
     (
         "install-path",
-        "Basalt folder, basalt binary or basalt-optimize binary",
+        "Basalt folder, tools folder or basalt binary",
         false,
     ),
     (
         "python",
         "Optional Python override; .venv is used when empty",
+        false,
+    ),
+    (
+        "models-dir",
+        "Optional models folder; <install>/models is also searched",
         false,
     ),
     ("picker-path", "Path", false),
@@ -52,16 +58,86 @@ pub const WINDOW_WIDTH: f32 = 1280.0;
 pub const WINDOW_HEIGHT: f32 = 800.0;
 pub const WINDOW_MIN_WIDTH: f32 = 960.0;
 pub const WINDOW_MIN_HEIGHT: f32 = 640.0;
+pub const WINDOW_MARGIN: f32 = 48.0;
 
 pub struct Forge {
     pub s: ForgeState,
     pub inputs: HashMap<&'static str, Entity<Input>>,
     events: Sender<AppEvent>,
     pub focus: FocusHandle,
+    window_dirty: bool,
     _subs: Vec<Subscription>,
 }
 
+fn bounds_tuple(bounds: Bounds<Pixels>) -> (f32, f32, f32, f32) {
+    (
+        f32::from(bounds.origin.x),
+        f32::from(bounds.origin.y),
+        f32::from(bounds.size.width),
+        f32::from(bounds.size.height),
+    )
+}
+
+pub(crate) fn resolve_window_placement(
+    saved: &WindowPlacement,
+    displays: &[(f32, f32, f32, f32)],
+    primary: (f32, f32, f32, f32),
+) -> WindowPlacement {
+    let valid_size = saved.width.is_finite()
+        && saved.height.is_finite()
+        && saved.width >= WINDOW_MIN_WIDTH
+        && saved.height >= WINDOW_MIN_HEIGHT;
+    let (width, height) = if valid_size {
+        (saved.width, saved.height)
+    } else {
+        (WINDOW_WIDTH, WINDOW_HEIGHT)
+    };
+    if valid_size
+        && saved.x.is_finite()
+        && saved.y.is_finite()
+        && let Some(&(dx, dy, dw, dh)) = displays.iter().find(|&&(dx, dy, dw, dh)| {
+            saved.x < dx + dw && saved.x + width > dx && saved.y < dy + dh && saved.y + height > dy
+        })
+    {
+        let max_x = (dx + dw - width).max(dx);
+        let max_y = (dy + dh - height).max(dy);
+        return WindowPlacement {
+            x: saved.x.clamp(dx, max_x),
+            y: saved.y.clamp(dy, max_y),
+            width,
+            height,
+        };
+    }
+    let (dx, dy, dw, dh) = primary;
+    WindowPlacement {
+        x: dx + WINDOW_MARGIN.min((dw - width).max(0.0)),
+        y: dy + WINDOW_MARGIN.min((dh - height).max(0.0)),
+        width,
+        height,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn should_use_x11(display: Option<&str>) -> bool {
+    display.is_some_and(|value| !value.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn prefer_x11_for_window_position() -> bool {
+    let x11 = should_use_x11(std::env::var("DISPLAY").ok().as_deref());
+    if x11 {
+        // SAFETY: called once before the app starts threads. Native Wayland
+        // does not let clients place windows, so use XWayland for placement.
+        unsafe {
+            std::env::remove_var("WAYLAND_DISPLAY");
+        }
+    }
+    x11
+}
+
 pub(crate) fn run() {
+    #[cfg(target_os = "linux")]
+    let x11_positioning = prefer_x11_for_window_position();
     Application::new()
         .with_assets(Assets)
         .run(move |cx: &mut App| {
@@ -77,11 +153,33 @@ pub(crate) fn run() {
                 .expect("Embedded Geist fonts");
             cx.on_window_closed(|cx| {
                 if cx.windows().is_empty() {
-                    cx.quit()
+                    // Defer quit out of the X11 close callback, which still holds
+                    // the X11 client state borrow during this notification.
+                    cx.spawn(async move |cx| {
+                        let _ = cx.update(|cx| cx.quit());
+                    })
+                    .detach();
                 }
             })
             .detach();
-            let bounds = Bounds::centered(None, size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), cx);
+            let settings = Settings::load();
+            let displays: Vec<(f32, f32, f32, f32)> = cx
+                .displays()
+                .iter()
+                .map(|display| bounds_tuple(display.bounds()))
+                .collect();
+            let primary = cx
+                .primary_display()
+                .map(|display| bounds_tuple(display.bounds()))
+                .or_else(|| displays.first().copied())
+                .unwrap_or((0.0, 0.0, WINDOW_WIDTH, WINDOW_HEIGHT));
+            let placement = resolve_window_placement(&settings.window, &displays, primary);
+            #[cfg(target_os = "linux")]
+            let target_position = (placement.x.round() as i32, placement.y.round() as i32);
+            let bounds = Bounds::new(
+                point(px(placement.x), px(placement.y)),
+                size(px(placement.width), px(placement.height)),
+            );
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -94,9 +192,28 @@ pub(crate) fn run() {
                     app_id: Some("dev.giveen.basalt-forge".into()),
                     ..Default::default()
                 },
-                |window, cx| cx.new(|cx| Forge::new(window, cx)),
+                move |window, cx| {
+                    let view = cx.new(|cx| Forge::new(window, cx, settings));
+                    let close_view = view.clone();
+                    window.on_window_should_close(cx, move |window, cx| {
+                        close_view.update(cx, |ui, _| {
+                            ui.capture_window_bounds(window);
+                            let _ = ui.s.settings.save();
+                        });
+                        true
+                    });
+                    view
+                },
             )
             .expect("Could not open Basalt Forge");
+            #[cfg(target_os = "linux")]
+            if x11_positioning {
+                crate::x11_position::reposition_after_map(
+                    std::process::id(),
+                    target_position.0,
+                    target_position.1,
+                );
+            }
             cx.activate(true);
         });
 }
@@ -114,7 +231,7 @@ impl AssetSource for Assets {
 }
 
 impl Forge {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>, settings: Settings) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window);
         let mut inputs = HashMap::new();
@@ -127,7 +244,7 @@ impl Forge {
                 }
                 input.set_mono(matches!(
                     key,
-                    "install-path" | "python" | "picker-path" | "pins" | "factors"
+                    "install-path" | "python" | "models-dir" | "picker-path" | "pins" | "factors"
                 ));
                 input.set_font_size(if multiline { 13. } else { 14. });
                 input.set_row_limits(
@@ -142,7 +259,7 @@ impl Forge {
         }
         let (events, rx) = async_channel::unbounded::<AppEvent>();
         let s = ForgeState {
-            settings: Settings::load(),
+            settings,
             recent: settings::load_recent(),
             form: FormOptions::default(),
             page: Page::Setup,
@@ -153,10 +270,12 @@ impl Forge {
             inputs,
             events,
             focus,
+            window_dirty: false,
             _subs: Vec::new(),
         };
         ui.set_input("install-path", &ui.s.settings.root.clone(), cx);
         ui.set_input("python", &ui.s.settings.python.clone(), cx);
+        ui.set_input("models-dir", &ui.s.settings.models_dir.clone(), cx);
         let mut subs = Vec::new();
         for &(key, _, _) in FIELDS {
             let field = ui.inputs[key].clone();
@@ -169,6 +288,10 @@ impl Forge {
             ));
         }
         ui._subs = subs;
+        let bounds_sub = cx.observe_window_bounds(window, |ui, window, _cx| {
+            ui.capture_window_bounds(window);
+        });
+        ui._subs.push(bounds_sub);
         let receiver: Receiver<AppEvent> = rx;
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = receiver.recv().await {
@@ -193,6 +316,10 @@ impl Forge {
                         ui.s.notice = None;
                         changed = true;
                     }
+                    if ui.window_dirty {
+                        ui.window_dirty = false;
+                        let _ = ui.s.settings.save();
+                    }
                     if ui.s.active_run.is_some() || ui.s.validating || changed {
                         cx.notify();
                     }
@@ -207,6 +334,29 @@ impl Forge {
             ui.validate_install(cx);
         }
         ui
+    }
+
+    fn capture_window_bounds(&mut self, window: &Window) {
+        let WindowBounds::Windowed(bounds) = window.window_bounds() else {
+            return;
+        };
+        let placement = WindowPlacement {
+            x: f32::from(bounds.origin.x),
+            y: f32::from(bounds.origin.y),
+            width: f32::from(bounds.size.width),
+            height: f32::from(bounds.size.height),
+        };
+        if !placement.width.is_finite()
+            || !placement.height.is_finite()
+            || placement.width < WINDOW_MIN_WIDTH
+            || placement.height < WINDOW_MIN_HEIGHT
+        {
+            return;
+        }
+        if placement != self.s.settings.window {
+            self.s.settings.window = placement;
+            self.window_dirty = true;
+        }
     }
 
     pub fn set_input(&mut self, key: &'static str, value: &str, cx: &mut Context<Self>) {
@@ -236,6 +386,7 @@ impl Forge {
             InputEvent::Changed => match key {
                 "install-path" => self.s.settings.root = value,
                 "python" => self.s.settings.python = value,
+                "models-dir" => self.s.settings.models_dir = value,
                 "picker-path" => self.s.picker.path_text = value,
                 "picker-filter" => self.s.picker.filter = value,
                 "max-ctx" => self.s.form.max_ctx = value,
@@ -256,6 +407,10 @@ impl Forge {
             },
             InputEvent::Submit => match key {
                 "install-path" => self.validate_install(cx),
+                "models-dir" => {
+                    let _ = self.s.settings.save();
+                    self.discover_models(cx);
+                }
                 "picker-path" => self.picker_browse(value, cx),
                 _ => {
                     if matches!(self.s.modal, Some(Modal::Confirm(_))) {
@@ -311,7 +466,8 @@ impl Forge {
         self.s.page = page;
         if page == Page::Optimize
             && !self.s.settings.root.is_empty()
-            && self.s.models_root != self.s.settings.root
+            && self.s.models_root
+                != format!("{}\n{}", self.s.settings.root, self.s.settings.models_dir)
         {
             self.discover_models(cx);
         }
@@ -322,7 +478,8 @@ impl Forge {
     pub fn validate_install(&mut self, cx: &mut Context<Self>) {
         let input = self.s.settings.root.trim().to_string();
         if input.is_empty() {
-            self.s.install_error = Some("Choose the Basalt folder or the basalt binary.".into());
+            self.s.install_error =
+                Some("Choose the Basalt folder, tools folder or basalt binary.".into());
             self.s.report = None;
             self.s.validating = false;
             cx.notify();
@@ -350,14 +507,23 @@ impl Forge {
         }
         self.s.models_serial += 1;
         let serial = self.s.models_serial;
-        let extra = self.s.settings.last_model_dir.clone();
+        let models_dir = self.s.settings.models_dir.clone();
+        let last_model_dir = self.s.settings.last_model_dir.clone();
+        let key = format!("{root}\n{models_dir}");
         let sender = self.events.clone();
         std::thread::spawn(move || {
             let root_path = PathBuf::from(&root);
+            let mut extra = Vec::new();
+            if !models_dir.trim().is_empty() {
+                extra.push(models_dir);
+            }
+            if !last_model_dir.trim().is_empty() {
+                extra.push(last_model_dir);
+            }
             let models = models::discover(&root_path, &extra);
             let _ = sender.send_blocking(AppEvent::Models {
                 serial,
-                root,
+                key,
                 models,
             });
         });
@@ -472,14 +638,16 @@ impl Forge {
             }
             AppEvent::Models {
                 serial,
-                root,
+                key,
                 models,
             } => {
-                if serial != self.s.models_serial || root != self.s.settings.root {
+                if serial != self.s.models_serial
+                    || key != format!("{}\n{}", self.s.settings.root, self.s.settings.models_dir)
+                {
                     return;
                 }
                 self.s.models = models;
-                self.s.models_root = root;
+                self.s.models_root = key;
                 cx.notify();
             }
             AppEvent::Process { run_id, event } => {
@@ -759,26 +927,46 @@ impl Forge {
 
     fn spawn_request(&mut self, request: RunRequest, window: &mut Window, cx: &mut Context<Self>) {
         let root = request.root_path();
-        let program = install::optimizer_path(&root);
+        let (program, args) = match builtin_optimizer::ensure_extracted() {
+            Ok(extracted) => {
+                let script = builtin_optimizer::script_path(&extracted);
+                (
+                    install::resolve_python(&root, &request.python_override),
+                    builtin_optimizer::python_args(&script, &request.args),
+                )
+            }
+            Err(e) => {
+                let now = chrono::Local::now().to_rfc3339();
+                if let Some(record) = self.s.recent.iter_mut().find(|r| r.id == request.id) {
+                    record.status = "failed".into();
+                    record.detail = e.clone();
+                    record.updated = now;
+                    let updated = record.clone();
+                    settings::upsert_recent(&mut self.s.recent, updated);
+                }
+                self.notice(format!("Could not start the optimizer. {e}"), true);
+                self.s.page = Page::Optimize;
+                return;
+            }
+        };
         let log_path = Path::new(&request.run_dir).join("forge-output.log");
         let (tx, rx) = async_channel::unbounded::<ProcessEvent>();
-        let control =
-            match process::spawn_streaming(&program, &request.args, &root, tx, Some(log_path)) {
-                Ok(control) => control,
-                Err(e) => {
-                    let now = chrono::Local::now().to_rfc3339();
-                    if let Some(record) = self.s.recent.iter_mut().find(|r| r.id == request.id) {
-                        record.status = "failed".into();
-                        record.detail = e.clone();
-                        record.updated = now;
-                        let updated = record.clone();
-                        settings::upsert_recent(&mut self.s.recent, updated);
-                    }
-                    self.notice(format!("Could not start the optimizer. {e}"), true);
-                    self.s.page = Page::Optimize;
-                    return;
+        let control = match process::spawn_streaming(&program, &args, &root, tx, Some(log_path)) {
+            Ok(control) => control,
+            Err(e) => {
+                let now = chrono::Local::now().to_rfc3339();
+                if let Some(record) = self.s.recent.iter_mut().find(|r| r.id == request.id) {
+                    record.status = "failed".into();
+                    record.detail = e.clone();
+                    record.updated = now;
+                    let updated = record.clone();
+                    settings::upsert_recent(&mut self.s.recent, updated);
                 }
-            };
+                self.notice(format!("Could not start the optimizer. {e}"), true);
+                self.s.page = Page::Optimize;
+                return;
+            }
+        };
         let app_tx = self.events.clone();
         let run_id = request.id.clone();
         std::thread::spawn(move || {
@@ -926,8 +1114,11 @@ impl Forge {
                 }
             }
             PickerMode::Model => {
+                let configured = PathBuf::from(&self.s.settings.models_dir);
                 let last = PathBuf::from(&self.s.settings.last_model_dir);
-                if last.is_dir() {
+                if configured.is_dir() {
+                    configured
+                } else if last.is_dir() {
                     last
                 } else {
                     let models = PathBuf::from(&self.s.settings.root).join("models");
@@ -937,6 +1128,19 @@ impl Forge {
                         && parent.is_dir()
                     {
                         parent.to_path_buf()
+                    } else {
+                        picker::home_path()
+                    }
+                }
+            }
+            PickerMode::ModelsFolder => {
+                let configured = PathBuf::from(&self.s.settings.models_dir);
+                if configured.is_dir() {
+                    configured
+                } else {
+                    let models = PathBuf::from(&self.s.settings.root).join("models");
+                    if models.is_dir() {
+                        models
                     } else {
                         picker::home_path()
                     }
@@ -1048,7 +1252,7 @@ impl Forge {
                 }
             },
             PickerMode::Install => selected.or(current).unwrap_or_default(),
-            PickerMode::OutputFolder => current.unwrap_or_default(),
+            PickerMode::ModelsFolder | PickerMode::OutputFolder => current.unwrap_or_default(),
         };
         if path.trim().is_empty() {
             self.s.picker.error = Some("Choose a folder first.".into());
@@ -1071,6 +1275,18 @@ impl Forge {
                 window.focus(&self.focus);
                 cx.notify();
             }
+            PickerMode::ModelsFolder => {
+                self.s.settings.models_dir = path.clone();
+                self.set_input("models-dir", &path, cx);
+                match self.s.settings.save() {
+                    Ok(()) => self.notice(format!("Models folder set to {path}"), false),
+                    Err(e) => self.notice(format!("Could not save settings: {e}"), true),
+                }
+                self.s.modal = None;
+                window.focus(&self.focus);
+                self.discover_models(cx);
+                cx.notify();
+            }
             PickerMode::Install => {
                 self.s.settings.root = path.clone();
                 self.set_input("install-path", &path, cx);
@@ -1086,7 +1302,7 @@ impl Forge {
             PickerMode::Model => "Use model",
             PickerMode::Install if self.s.picker.selected_file.is_some() => "Use this file",
             PickerMode::Install => "Use this folder",
-            PickerMode::OutputFolder => "Use this folder",
+            PickerMode::ModelsFolder | PickerMode::OutputFolder => "Use this folder",
         }
     }
 
@@ -1100,7 +1316,7 @@ impl Forge {
         match self.s.picker.mode {
             PickerMode::Model => self.s.picker.selected_file.is_some(),
             PickerMode::Install => listing_ok || self.s.picker.selected_file.is_some(),
-            PickerMode::OutputFolder => listing_ok,
+            PickerMode::ModelsFolder | PickerMode::OutputFolder => listing_ok,
         }
     }
 
@@ -1109,6 +1325,9 @@ impl Forge {
         match self.s.settings.save() {
             Ok(()) => self.notice("Settings saved.", false),
             Err(e) => self.notice(format!("Could not save settings: {e}"), true),
+        }
+        if !self.s.settings.root.trim().is_empty() {
+            self.discover_models(cx);
         }
         cx.notify();
     }
@@ -1302,16 +1521,17 @@ impl Forge {
     }
 }
 
-// Keep the import used for results page helpers.
-pub(crate) fn _result_type_hint(_: Option<&ResultData>) {}
-
 pub(crate) fn json_pretty(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".into())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{WINDOW_HEIGHT, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH, WINDOW_WIDTH};
+    use super::{
+        WINDOW_HEIGHT, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH, WINDOW_WIDTH, resolve_window_placement,
+        should_use_x11,
+    };
+    use crate::settings::WindowPlacement;
     use std::collections::BTreeSet;
     use std::fs;
 
@@ -1347,11 +1567,86 @@ mod tests {
             .split_once("\n#[cfg(test)]")
             .map(|(before, _)| before)
             .unwrap_or(&app);
-        assert!(ui_part.contains("px(WINDOW_WIDTH), px(WINDOW_HEIGHT)"));
+        assert!(ui_part.contains("resolve_window_placement(&settings.window"));
+        assert!(ui_part.contains("reposition_after_map"));
         assert!(ui_part.contains("px(WINDOW_MIN_WIDTH), px(WINDOW_MIN_HEIGHT)"));
+        assert!(!ui_part.contains("Bounds::centered"));
         assert!(ui_part.contains("titlebar: Some(TitlebarOptions {"));
         assert!(ui_part.contains("title: Some(\"Basalt Forge\""));
         assert!(!ui_part.contains("WindowDecorations::Client"));
+    }
+
+    #[test]
+    fn window_placement_opens_off_center_and_restores_or_clamps_saved_bounds() {
+        let primary = (0.0, 0.0, 1920.0, 1080.0);
+        let displays = [primary];
+        let default = resolve_window_placement(&WindowPlacement::default(), &displays, primary);
+        assert_eq!(
+            (default.x, default.y, default.width, default.height),
+            (48.0, 48.0, 1280.0, 800.0)
+        );
+        assert_ne!(default.x, 320.0); // not centered at (1920 - 1280) / 2
+
+        let saved = WindowPlacement {
+            x: 700.0,
+            y: 300.0,
+            width: 1100.0,
+            height: 700.0,
+        };
+        assert_eq!(resolve_window_placement(&saved, &displays, primary), saved);
+
+        let second_display = (1920.0, 0.0, 1920.0, 1080.0);
+        let on_second = WindowPlacement {
+            x: 2200.0,
+            y: 120.0,
+            width: 1100.0,
+            height: 700.0,
+        };
+        assert_eq!(
+            resolve_window_placement(&on_second, &[primary, second_display], primary),
+            on_second
+        );
+
+        let partly_off = WindowPlacement {
+            x: 1900.0,
+            y: -100.0,
+            width: 1000.0,
+            height: 700.0,
+        };
+        let clamped = resolve_window_placement(&partly_off, &displays, primary);
+        assert_eq!((clamped.x, clamped.y), (920.0, 0.0));
+
+        let tiny = WindowPlacement {
+            x: 500.0,
+            y: 500.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        assert_eq!(resolve_window_placement(&tiny, &displays, primary), default);
+
+        let gone = WindowPlacement {
+            x: 5000.0,
+            y: 5000.0,
+            width: 1100.0,
+            height: 700.0,
+        };
+        assert_eq!(
+            resolve_window_placement(&gone, &displays, primary),
+            WindowPlacement {
+                x: 48.0,
+                y: 48.0,
+                width: 1100.0,
+                height: 700.0,
+            }
+        );
+    }
+
+    #[test]
+    fn window_positioning_uses_x11_when_display_is_available() {
+        assert!(should_use_x11(Some(":0")));
+        assert!(should_use_x11(Some("localhost:10.0")));
+        assert!(!should_use_x11(Some("")));
+        assert!(!should_use_x11(None));
     }
 
     #[test]

@@ -119,7 +119,7 @@ impl Forge {
 
         let mut trials_panel = panel().child(section_title(
             "Trials",
-            "Live results reported by basalt-optimize.",
+            "Live results reported by the built-in basalt-optimize.",
         ));
         if run.live_trials.is_empty() {
             trials_panel = trials_panel.child(
@@ -200,7 +200,7 @@ impl Forge {
             .collect::<Vec<_>>();
         let mut log_panel = panel().child(section_title(
             "Output",
-            "Live output from basalt-optimize. The full log is saved in the run folder.",
+            "Live output from the built-in basalt-optimize. The full log is saved in the run folder.",
         ));
         if log_lines.is_empty() {
             log_panel = log_panel.child(label("Waiting for output…", 13., MUTED));

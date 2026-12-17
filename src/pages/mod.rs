@@ -288,6 +288,7 @@ impl Forge {
         let (heading, location) = match picker.mode {
             PickerMode::Install => ("Choose a Basalt folder or binary", "On this PC"),
             PickerMode::Model => ("Choose a model pack", "On this PC"),
+            PickerMode::ModelsFolder => ("Choose a models folder", "On this PC"),
             PickerMode::OutputFolder => ("Choose a runs folder", "On this PC"),
         };
         let narrow = window.viewport_size().width < px(860.);

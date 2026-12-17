@@ -4,9 +4,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub fn data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("BASALT_FORGE_DATA") {
-        return PathBuf::from(dir);
-    }
     dirs::data_dir()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
         .join("Basalt Forge")
@@ -36,14 +33,25 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     write_atomic(path, &bytes)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WindowPlacement {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Settings {
     pub root: String,
     pub python: String,
+    pub models_dir: String,
     pub runs_dir: String,
     pub model_path: String,
     pub last_model_dir: String,
+    pub window: WindowPlacement,
 }
 
 impl Settings {
@@ -215,17 +223,26 @@ mod tests {
         let settings = Settings {
             root: "/tmp/install".into(),
             python: "".into(),
+            models_dir: "/tmp/models-dir".into(),
             runs_dir: "/tmp/runs".into(),
             model_path: "/tmp/model.basalt".into(),
             last_model_dir: "/tmp/models".into(),
+            window: WindowPlacement {
+                x: 120.0,
+                y: 90.0,
+                width: 1280.0,
+                height: 800.0,
+            },
         };
         write_json_atomic(&path, &settings).unwrap();
         let loaded: Settings = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(loaded.root, settings.root);
         assert_eq!(loaded.python, settings.python);
+        assert_eq!(loaded.models_dir, settings.models_dir);
         assert_eq!(loaded.runs_dir, settings.runs_dir);
         assert_eq!(loaded.model_path, settings.model_path);
         assert_eq!(loaded.last_model_dir, settings.last_model_dir);
+        assert_eq!(loaded.window, settings.window);
     }
 
     #[test]
@@ -302,13 +319,21 @@ mod tests {
         let mut settings = Settings {
             root: "/tmp/install".into(),
             python: String::new(),
+            models_dir: "/tmp/models-dir".into(),
             runs_dir: String::new(),
             model_path: "/tmp/model.basalt".into(),
             last_model_dir: "/tmp/models".into(),
+            window: WindowPlacement {
+                x: 48.0,
+                y: 48.0,
+                width: 1280.0,
+                height: 800.0,
+            },
         };
         settings.save_to(&path).unwrap();
         let loaded = Settings::load_from(&path);
         assert_eq!(loaded.root, "/tmp/install");
+        assert_eq!(loaded.models_dir, "/tmp/models-dir");
         assert_eq!(loaded.model_path, "/tmp/model.basalt");
         assert_eq!(loaded.last_model_dir, "/tmp/models");
         assert_eq!(
@@ -318,16 +343,25 @@ mod tests {
 
         settings.root = "/tmp/install-two".into();
         settings.python = "/tmp/alt/python".into();
+        settings.models_dir = "/tmp/models-two".into();
         settings.runs_dir = "/tmp/runs-two".into();
         settings.model_path = "/tmp/two.basalt".into();
         settings.last_model_dir = "/tmp/two".into();
+        settings.window = WindowPlacement {
+            x: 700.0,
+            y: 350.0,
+            width: 1000.0,
+            height: 700.0,
+        };
         settings.save_to(&path).unwrap();
         let replaced = Settings::load_from(&path);
         assert_eq!(replaced.root, settings.root);
         assert_eq!(replaced.python, settings.python);
+        assert_eq!(replaced.models_dir, settings.models_dir);
         assert_eq!(replaced.runs_dir, settings.runs_dir);
         assert_eq!(replaced.model_path, settings.model_path);
         assert_eq!(replaced.last_model_dir, settings.last_model_dir);
+        assert_eq!(replaced.window, settings.window);
         let entries = fs::read_dir(&data)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())

@@ -1,2 +1,4 @@
 /target
 /.freebuff
+__pycache__/
+*.pyc

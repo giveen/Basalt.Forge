@@ -44,10 +44,6 @@ pub fn bin_path(root: &Path, name: &str) -> PathBuf {
     root.join("bin").join(format!("{name}{}", exe_suffix()))
 }
 
-pub fn optimizer_path(root: &Path) -> PathBuf {
-    bin_path(root, "basalt-optimize")
-}
-
 pub fn default_python(root: &Path) -> PathBuf {
     if cfg!(target_os = "windows") {
         root.join(".venv").join("Scripts").join("python.exe")
@@ -82,11 +78,27 @@ pub fn absolute_path(path: &Path) -> PathBuf {
     fs::canonicalize(&joined).unwrap_or(joined)
 }
 
+fn absolute_path_keep_last(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    if let (Some(parent), Some(name)) = (joined.parent(), joined.file_name())
+        && let Ok(parent) = fs::canonicalize(parent)
+    {
+        return parent.join(name);
+    }
+    joined
+}
+
 pub fn resolve_python(root: &Path, python_override: &str) -> PathBuf {
     if python_override.trim().is_empty() {
-        absolute_path(&default_python(root))
+        absolute_path_keep_last(&default_python(root))
     } else {
-        absolute_path(&expand_path(python_override))
+        absolute_path_keep_last(&expand_path(python_override))
     }
 }
 
@@ -109,9 +121,6 @@ fn is_basalt_engine(name: &str) -> bool {
 }
 
 fn looks_like_root(path: &Path) -> bool {
-    if path.join("tools").join("optimize").is_dir() {
-        return true;
-    }
     if path.join("bin").join("basalt").is_file() || path.join("bin").join("basalt.exe").is_file() {
         return true;
     }
@@ -122,12 +131,6 @@ fn looks_like_root(path: &Path) -> bool {
         return true;
     }
     false
-}
-
-fn is_full_root(path: &Path) -> bool {
-    path.join("tools").join("optimize").is_dir()
-        && (path.join("bin").join("basalt-optimize").is_file()
-            || path.join("bin").join("basalt-optimize.exe").is_file())
 }
 
 pub fn resolve_root(input: &str) -> Result<PathBuf, String> {
@@ -167,9 +170,6 @@ pub fn resolve_root(input: &str) -> Result<PathBuf, String> {
         if let Some(grand) = parent.parent() {
             candidates.push(grand.to_path_buf());
         }
-        if let Some(root) = candidates.iter().find(|p| is_full_root(p)) {
-            return Ok(fs::canonicalize(root).unwrap_or_else(|_| root.clone()));
-        }
         if let Some(root) = candidates.iter().find(|p| looks_like_root(p)) {
             return Ok(fs::canonicalize(root).unwrap_or_else(|_| root.clone()));
         }
@@ -182,17 +182,11 @@ pub fn resolve_root(input: &str) -> Result<PathBuf, String> {
         return Err(format!("{} is not a folder or file.", canonical.display()));
     }
     let mut candidates = vec![canonical.clone()];
-    let is_bin = canonical.file_name().and_then(|v| v.to_str()) == Some("bin");
-    if (is_bin || canonical.parent().is_some())
-        && let Some(parent) = canonical.parent()
-    {
+    if let Some(parent) = canonical.parent() {
         candidates.push(parent.to_path_buf());
-        if is_bin && let Some(grand) = parent.parent() {
+        if let Some(grand) = parent.parent() {
             candidates.push(grand.to_path_buf());
         }
-    }
-    if let Some(root) = candidates.iter().find(|p| is_full_root(p)) {
-        return Ok(fs::canonicalize(root).unwrap_or_else(|_| root.clone()));
     }
     if let Some(root) = candidates.iter().find(|p| looks_like_root(p)) {
         return Ok(fs::canonicalize(root).unwrap_or_else(|_| root.clone()));
@@ -212,12 +206,36 @@ fn configure_command(_cmd: &mut Command) {
     }
 }
 
+fn is_text_file_busy(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::ETXTBSY)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+fn output_with_retry(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    let mut attempts = 0;
+    loop {
+        match cmd.output() {
+            Err(error) if is_text_file_busy(&error) && attempts < 8 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+}
+
 fn run_quick(program: &Path, args: &[&str], cwd: &Path) -> Result<std::process::Output, String> {
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(cwd);
     configure_command(&mut cmd);
-    cmd.output()
-        .map_err(|e| format!("Could not run {}: {e}", program.display()))
+    output_with_retry(&mut cmd).map_err(|e| format!("Could not run {}: {e}", program.display()))
 }
 
 fn last_lines(stdout: &[u8], stderr: &[u8]) -> String {
@@ -334,33 +352,27 @@ pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
         });
     }
 
-    let optimizer = optimizer_path(&root);
-    let tools_ok = root.join("tools").join("optimize").is_dir();
-    report.optimizer = optimizer.clone();
-    if optimizer.is_file() && tools_ok {
-        report.checks.push(CheckItem {
-            label: "Optimizer".into(),
-            detail: "bin/basalt-optimize and tools/optimize".into(),
-            status: CheckStatus::Ok,
-        });
-    } else {
-        let detail = if !optimizer.is_file() && !tools_ok {
-            "Missing bin/basalt-optimize and tools/optimize".to_string()
-        } else if !optimizer.is_file() {
-            "Missing bin/basalt-optimize".to_string()
-        } else {
-            "Missing tools/optimize".to_string()
-        };
-        let message = format!(
-            "{detail}. This Basalt install does not have the optimizer from PR #2756. Build or install a Basalt release that includes basalt-optimize."
-        );
-        report.errors.push(message);
-        report.checks.push(CheckItem {
-            label: "Optimizer".into(),
-            detail: "Needs PR #2756: basalt-optimize and tools/optimize".into(),
-            status: CheckStatus::Missing,
-        });
-    }
+    let optimizer_root = match crate::builtin_optimizer::ensure_extracted() {
+        Ok(path) => {
+            report.optimizer = path.clone();
+            report.checks.push(CheckItem {
+                label: "Optimizer".into(),
+                detail: "Built-in optimizer (PR #2756)".into(),
+                status: CheckStatus::Ok,
+            });
+            Some(path)
+        }
+        Err(e) => {
+            let detail = format!("Built-in optimizer could not be unpacked: {e}");
+            report.errors.push(detail.clone());
+            report.checks.push(CheckItem {
+                label: "Optimizer".into(),
+                detail,
+                status: CheckStatus::Failed,
+            });
+            None
+        }
+    };
 
     let python_path = resolve_python(&root, python_override);
     let python_exists = python_path.is_file();
@@ -460,20 +472,18 @@ pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
         });
     }
 
-    if optimizer.is_file() && tools_ok && python_exists {
-        let mut args: Vec<String> = Vec::new();
-        if !python_override.trim().is_empty() {
-            args.push("--python".into());
-            args.push(report.python.clone());
-        }
-        args.push("--selftest".into());
-        let mut cmd = Command::new(&optimizer);
+    if let Some(ref optimizer_root) = optimizer_root
+        && python_exists
+    {
+        let script = crate::builtin_optimizer::script_path(optimizer_root);
+        let args = crate::builtin_optimizer::selftest_args(&script);
+        let mut cmd = Command::new(&python_path);
         cmd.args(&args).current_dir(&root);
         configure_command(&mut cmd);
-        match cmd.output() {
+        match output_with_retry(&mut cmd) {
             Ok(out) if out.status.success() => report.checks.push(CheckItem {
                 label: "Optimizer self-test".into(),
-                detail: "basalt-optimize --selftest passed".into(),
+                detail: "Built-in optimizer self-test passed".into(),
                 status: CheckStatus::Ok,
             }),
             Ok(out) => {
@@ -489,7 +499,7 @@ pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
                 });
             }
             Err(e) => {
-                let detail = format!("Could not run basalt-optimize: {e}");
+                let detail = format!("Could not run the built-in optimizer: {e}");
                 report.errors.push(detail.clone());
                 report.checks.push(CheckItem {
                     label: "Optimizer self-test".into(),
@@ -499,9 +509,14 @@ pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
             }
         }
     } else {
+        let detail = if optimizer_root.is_none() {
+            "Skipped until the built-in optimizer is unpacked"
+        } else {
+            "Skipped until Python exists"
+        };
         report.checks.push(CheckItem {
             label: "Optimizer self-test".into(),
-            detail: "Skipped until the optimizer and Python exist".into(),
+            detail: detail.into(),
             status: CheckStatus::Missing,
         });
     }
@@ -576,17 +591,11 @@ pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
 }
 
 pub fn check_resume_paths(root: &Path, model: &Path, python_override: &str) -> Result<(), String> {
-    let optimizer = optimizer_path(root);
-    if !optimizer.is_file() {
+    let engine = bin_path(root, "basalt");
+    if !engine.is_file() {
         return Err(format!(
             "The saved install no longer has {}.",
-            optimizer.display()
-        ));
-    }
-    if !root.join("tools").join("optimize").is_dir() {
-        return Err(format!(
-            "The saved install no longer has {}.",
-            root.join("tools").join("optimize").display()
+            engine.display()
         ));
     }
     if !model.is_file() {
@@ -599,6 +608,8 @@ pub fn check_resume_paths(root: &Path, model: &Path, python_override: &str) -> R
     if !python.is_file() {
         return Err(format!("Python is missing: {}", python.display()));
     }
+    crate::builtin_optimizer::ensure_extracted()
+        .map_err(|e| format!("The built-in optimizer could not be unpacked: {e}"))?;
     Ok(())
 }
 
@@ -646,7 +657,6 @@ mod tests {
 
     fn fake_install(temp: &Temp, name: &str) -> PathBuf {
         let root = temp.path().join(name);
-        fs::create_dir_all(root.join("tools").join("optimize")).unwrap();
         fs::create_dir_all(root.join(".venv").join("bin")).unwrap();
         fs::create_dir_all(root.join("docs").join("community").join("runs")).unwrap();
         fs::create_dir_all(root.join("data")).unwrap();
@@ -654,7 +664,10 @@ mod tests {
         fs::write(root.join("data").join("flags.toml"), b"[engine]\n").unwrap();
         write_exec(
             &root.join(".venv").join("bin").join("python"),
-            "#!/bin/sh\nexit 0\n",
+            r#"#!/bin/sh
+printf '%s\n' "$@" > "$(dirname "$0")/../../selftest.log"
+exit 0
+"#,
         );
         write_exec(
             &root.join("bin").join("basalt"),
@@ -671,24 +684,6 @@ echo "bad engine args: $*" >&2
 exit 2
 "#,
         );
-        let log = root.join("selftest.log");
-        let optimizer = format!(
-            r#"#!/usr/bin/env bash
-echo "$@" > "{log}"
-if [ "$#" -eq 1 ] && [ "$1" = "--selftest" ]; then
-  echo "basalt-optimize selftest: ok"
-  exit 0
-fi
-if [ "$#" -eq 3 ] && [ "$1" = "--python" ] && [ "$3" = "--selftest" ]; then
-  echo "basalt-optimize selftest: ok"
-  exit 0
-fi
-echo "selftest failed: unexpected args $*" >&2
-exit 5
-"#,
-            log = log.display()
-        );
-        write_exec(&root.join("bin").join("basalt-optimize"), &optimizer);
         write_exec(
             &root.join("bin").join("basalt-bench"),
             "#!/usr/bin/env bash\nexit 0\n",
@@ -719,10 +714,6 @@ exit 5
         );
         assert_eq!(
             resolve_root(root.join("bin").join("basalt").to_str().unwrap()).unwrap(),
-            root
-        );
-        assert_eq!(
-            resolve_root(root.join("bin").join("basalt-optimize").to_str().unwrap()).unwrap(),
             root
         );
 
@@ -759,6 +750,35 @@ exit 5
         let partial = temp.path().join("partial");
         write_exec(&partial.join("bin").join("basalt"), "#!/bin/sh\nexit 0\n");
         assert_eq!(resolve_root(partial.to_str().unwrap()).unwrap(), partial);
+        fs::create_dir_all(root.join("tools")).unwrap();
+        assert_eq!(
+            resolve_root(root.join("tools").to_str().unwrap()).unwrap(),
+            root
+        );
+        fs::create_dir_all(root.join("tools").join("optimize")).unwrap();
+        assert_eq!(
+            resolve_root(root.join("tools").join("optimize").to_str().unwrap()).unwrap(),
+            root
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn python_resolution_keeps_the_venv_symlink_path() {
+        let temp = Temp::new("python-symlink");
+        let root = temp.path().join("install");
+        fs::create_dir_all(root.join(".venv").join("bin")).unwrap();
+        let target = temp.path().join("base-python");
+        write_exec(&target, "#!/bin/sh\nexit 0\n");
+        std::os::unix::fs::symlink(&target, root.join(".venv").join("bin").join("python")).unwrap();
+        let resolved = resolve_python(&root, "");
+        assert_eq!(
+            resolved,
+            fs::canonicalize(root.join(".venv").join("bin"))
+                .unwrap()
+                .join("python")
+        );
+        assert_ne!(resolved, fs::canonicalize(&target).unwrap());
     }
 
     #[test]
@@ -790,12 +810,15 @@ exit 5
             let check = failed_check(&report, label);
             assert_eq!(check.status, CheckStatus::Ok, "{label}: {}", check.detail);
         }
-        assert_eq!(
-            fs::read_to_string(root.join("selftest.log"))
-                .unwrap()
-                .trim(),
-            "--selftest"
+        let logged = fs::read_to_string(root.join("selftest.log")).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.first().copied(), Some("-u"));
+        assert!(
+            lines
+                .get(1)
+                .is_some_and(|line| line.ends_with("run_optimizer.py"))
         );
+        assert_eq!(lines.last().copied(), Some("--selftest"));
         assert!(report_matches(&report, root.to_str().unwrap(), ""));
         assert!(!report_matches(&report, temp.path().to_str().unwrap(), ""));
         assert!(!report_matches(&report, "", ""));
@@ -817,10 +840,8 @@ exit 5
         assert!(report.valid, "errors: {:?}", report.errors);
         assert_eq!(report.python, py_string);
         assert_eq!(
-            fs::read_to_string(root.join("selftest.log"))
-                .unwrap()
-                .trim(),
-            format!("--python {py_string} --selftest")
+            failed_check(&report, "Optimizer self-test").status,
+            CheckStatus::Ok
         );
         assert!(report_matches(&report, root.to_str().unwrap(), &py_string));
         assert!(!report_matches(&report, root.to_str().unwrap(), ""));
@@ -833,25 +854,19 @@ exit 5
     }
 
     #[test]
-    fn validation_blocks_missing_optimizer_and_explains_pr_2756() {
-        let temp = Temp::new("no-optimizer");
+    fn validation_uses_the_builtin_optimizer_without_install_tooling() {
+        let temp = Temp::new("builtin-optimizer");
         let root = fake_install(&temp, "install");
-        fs::remove_file(root.join("bin").join("basalt-optimize")).unwrap();
-        fs::remove_dir_all(root.join("tools").join("optimize")).unwrap();
+        assert!(!root.join("bin").join("basalt-optimize").exists());
+        assert!(!root.join("tools").join("optimize").exists());
         let report = validate_install(&root, "");
-        assert!(!report.valid);
-        assert!(!report.live_ready);
-        assert!(
-            report
-                .errors
-                .iter()
-                .any(|err| err.contains("PR #2756") && err.contains("basalt-optimize"))
-        );
+        assert!(report.valid, "errors: {:?}", report.errors);
+        assert!(report.live_ready);
         let check = failed_check(&report, "Optimizer");
-        assert_eq!(check.status, CheckStatus::Missing);
-        assert!(check.detail.contains("PR #2756"));
+        assert_eq!(check.status, CheckStatus::Ok);
+        assert!(check.detail.contains("Built-in optimizer"));
         let selftest = failed_check(&report, "Optimizer self-test");
-        assert_eq!(selftest.status, CheckStatus::Missing);
+        assert_eq!(selftest.status, CheckStatus::Ok);
     }
 
     #[test]
@@ -890,7 +905,7 @@ exit 5
         let temp = Temp::new("failures");
         let root = fake_install(&temp, "selftest");
         write_exec(
-            &root.join("bin").join("basalt-optimize"),
+            &root.join(".venv").join("bin").join("python"),
             "#!/usr/bin/env bash\necho 'dropped line' >&2\necho 'middle line' >&2\necho 'selftest broken one' >&2\necho 'selftest broken two' >&2\nexit 7\n",
         );
         let report = validate_install(&root, "");
@@ -951,16 +966,13 @@ exit 5
         );
         fs::write(&model, b"pack").unwrap();
 
-        fs::remove_file(root.join("bin").join("basalt-optimize")).unwrap();
+        fs::remove_file(root.join("bin").join("basalt")).unwrap();
         assert!(
             check_resume_paths(&root, &model, "")
                 .unwrap_err()
                 .contains("no longer has")
         );
-        write_exec(
-            &root.join("bin").join("basalt-optimize"),
-            "#!/bin/sh\nexit 0\n",
-        );
+        write_exec(&root.join("bin").join("basalt"), "#!/bin/sh\nexit 0\n");
         assert!(check_resume_paths(&root, &model, "").is_ok());
 
         fs::remove_file(root.join(".venv").join("bin").join("python")).unwrap();

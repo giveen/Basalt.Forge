@@ -2,6 +2,7 @@
 
 mod app;
 mod artifacts;
+mod builtin_optimizer;
 #[allow(dead_code)]
 mod input;
 mod install;
@@ -14,6 +15,8 @@ mod process;
 mod settings;
 mod state;
 mod theme;
+#[cfg(target_os = "linux")]
+mod x11_position;
 
 fn main() {
     app::run();

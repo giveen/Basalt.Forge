@@ -11,13 +11,13 @@ impl Forge {
         let width = px(1280.);
         let header = self.page_header(
             "Settings",
-            "Install checks, Python and the output folder.".into(),
+            "Install checks, Python, models and the output folder.".into(),
             None,
         );
 
         let mut install_panel = panel().child(section_title(
             "Basalt install",
-            "The folder or binary Forge uses for basalt-optimize and the engine tools.",
+            "The Basalt folder, tools folder or binary Forge uses for the engine tools.",
         ));
         install_panel = install_panel
             .child(
@@ -90,7 +90,7 @@ impl Forge {
             );
         }
         install_panel = install_panel.child(label(
-            "The optimizer comes from Basalt PR #2756. Forge never changes the Basalt install.",
+            "The optimizer is built into Forge from Basalt PR #2756. Forge never changes the Basalt install.",
             12.5,
             MUTED,
         ));
@@ -102,7 +102,33 @@ impl Forge {
             ))
             .child(self.field("python"))
             .child(label(
-                "Used as --python when set. The install needs numpy and the rest of Basalt's tools to pass the self-test.",
+                "Used as the Python interpreter for the built-in optimizer when set. The install needs numpy and the rest of Basalt's tools to pass the self-test.",
+                12.5,
+                MUTED,
+            ));
+
+        let models_panel = panel()
+            .child(section_title(
+                "Models folder",
+                "Optional folder Forge searches for .basalt model packs.",
+            ))
+            .child(
+                row()
+                    .items_start()
+                    .w_full()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w_0().child(self.field("models-dir")))
+                    .child(action(
+                        cx,
+                        "models-dir-browse",
+                        secondary_button("Browse"),
+                        |ui, window, cx| {
+                            ui.open_picker(PickerMode::ModelsFolder, window, cx)
+                        },
+                    )),
+            )
+            .child(label(
+                "Forge also searches <install>/models, a sibling models folder, and the last selected model folder.",
                 12.5,
                 MUTED,
             ));
@@ -144,12 +170,12 @@ impl Forge {
         let about_panel = panel()
             .child(section_title("About", "Basalt Forge 0.1.0"))
             .child(label(
-                "Forge is a GUI for basalt-optimize. It probes the machine, runs a designed set of trials and saves the profile from the optimizer. It does not install Basalt, download models or edit your active basalt_config.json.",
+                "Forge is a GUI with the basalt-optimize optimizer built in. It probes the machine, runs a designed set of trials and saves the profile from the optimizer. It does not install Basalt, download models or edit your active basalt_config.json.",
                 13.,
                 SOFT,
             ))
             .child(label(
-                "Fonts: Geist, under the SIL Open Font License. Icons: Basalt Desktop, MIT.",
+                "Fonts: Geist, under the SIL Open Font License. Icons: Basalt Desktop, MIT. Optimizer: Basalt PR #2756, MIT.",
                 12.,
                 MUTED,
             ));
@@ -163,6 +189,7 @@ impl Forge {
                 .child(header)
                 .child(install_panel)
                 .child(python_panel)
+                .child(models_panel)
                 .child(runs_panel)
                 .child(about_panel),
         )

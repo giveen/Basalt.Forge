@@ -1,0 +1,168 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const FILES: &[(&str, &str)] = &[
+    (
+        "run_optimizer.py",
+        include_str!("../optimizer/run_optimizer.py"),
+    ),
+    (
+        "tools/model_file.py",
+        include_str!("../optimizer/tools/model_file.py"),
+    ),
+    (
+        "tools/optimize/__init__.py",
+        include_str!("../optimizer/tools/optimize/__init__.py"),
+    ),
+    (
+        "tools/optimize/__main__.py",
+        include_str!("../optimizer/tools/optimize/__main__.py"),
+    ),
+    (
+        "tools/optimize/baselines.py",
+        include_str!("../optimizer/tools/optimize/baselines.py"),
+    ),
+    (
+        "tools/optimize/cli.py",
+        include_str!("../optimizer/tools/optimize/cli.py"),
+    ),
+    (
+        "tools/optimize/doe.py",
+        include_str!("../optimizer/tools/optimize/doe.py"),
+    ),
+    (
+        "tools/optimize/drivers.py",
+        include_str!("../optimizer/tools/optimize/drivers.py"),
+    ),
+    (
+        "tools/optimize/factors.py",
+        include_str!("../optimizer/tools/optimize/factors.py"),
+    ),
+    (
+        "tools/optimize/probe.py",
+        include_str!("../optimizer/tools/optimize/probe.py"),
+    ),
+    (
+        "tools/optimize/report.py",
+        include_str!("../optimizer/tools/optimize/report.py"),
+    ),
+    (
+        "tools/optimize/state.py",
+        include_str!("../optimizer/tools/optimize/state.py"),
+    ),
+];
+
+pub fn ensure_extracted() -> Result<PathBuf, String> {
+    ensure_extracted_in(&crate::settings::data_dir().join("optimizer"))
+}
+
+pub fn ensure_extracted_in(base: &Path) -> Result<PathBuf, String> {
+    for (relative, content) in FILES {
+        let path = base.join(relative);
+        if fs::read(&path).ok().as_deref() == Some(content.as_bytes()) {
+            continue;
+        }
+        crate::settings::write_atomic(&path, content.as_bytes())
+            .map_err(|e| format!("Could not unpack the built-in optimizer: {e}"))?;
+    }
+    Ok(fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf()))
+}
+
+pub fn script_path(extracted: &Path) -> PathBuf {
+    extracted.join("run_optimizer.py")
+}
+
+pub fn python_args(script: &Path, optimizer_args: &[String]) -> Vec<String> {
+    let mut args = vec!["-u".to_string(), script.to_string_lossy().into_owned()];
+    args.extend(optimizer_args.iter().cloned());
+    args
+}
+
+pub fn selftest_args(script: &Path) -> Vec<String> {
+    python_args(script, &["--selftest".to_string()])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let base = std::env::temp_dir().join(format!(
+                "basalt-forge-builtin-{name}-{}-{stamp}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&base).unwrap();
+            Self(fs::canonicalize(&base).unwrap_or(base))
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn embedded_optimizer_files_are_extracted_and_repaired() {
+        let temp = Temp::new("extract");
+        let base = temp.path().join("optimizer");
+        let extracted = ensure_extracted_in(&base).unwrap();
+        assert_eq!(extracted, fs::canonicalize(&base).unwrap());
+        for (relative, content) in FILES {
+            let path = extracted.join(relative);
+            assert!(path.is_file(), "missing {}", path.display());
+            assert_eq!(fs::read_to_string(&path).unwrap(), *content);
+        }
+        assert!(script_path(&extracted).is_file());
+
+        fs::write(extracted.join("tools/optimize/cli.py"), b"broken").unwrap();
+        ensure_extracted_in(&base).unwrap();
+        assert!(
+            fs::read_to_string(extracted.join("tools/optimize/cli.py"))
+                .unwrap()
+                .contains("--basalt-root")
+        );
+    }
+
+    #[test]
+    fn python_args_start_with_unbuffered_script_and_keep_optimizer_args() {
+        let script = Path::new("/tmp/optimizer/run_optimizer.py");
+        let optimizer_args = vec![
+            "--basalt-root".to_string(),
+            "/tmp/basalt".to_string(),
+            "--model".to_string(),
+            "/tmp/model.basalt".to_string(),
+        ];
+        let args = python_args(script, &optimizer_args);
+        assert_eq!(
+            args,
+            vec![
+                "-u".to_string(),
+                "/tmp/optimizer/run_optimizer.py".to_string(),
+                "--basalt-root".to_string(),
+                "/tmp/basalt".to_string(),
+                "--model".to_string(),
+                "/tmp/model.basalt".to_string(),
+            ]
+        );
+        assert_eq!(
+            selftest_args(script),
+            vec![
+                "-u".to_string(),
+                "/tmp/optimizer/run_optimizer.py".to_string(),
+                "--selftest".to_string(),
+            ]
+        );
+    }
+}
