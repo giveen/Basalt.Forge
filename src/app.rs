@@ -993,10 +993,17 @@ impl Forge {
         self.s.selected_trial = None;
         self.reset_verify();
         self.s.result = Some(result);
-        self.s.page = Page::Result;
+        let show_result = self.s.page == Page::Run;
+        if show_result {
+            self.s.page = Page::Result;
+        }
         if status == "done" {
             self.notice(
-                "The optimizer finished. Review the generated profile below.",
+                if show_result {
+                    "The optimizer finished. Review the generated profile below."
+                } else {
+                    "The optimizer finished. Open Runs to review the profile."
+                },
                 false,
             );
         } else if status == "cancelled" {

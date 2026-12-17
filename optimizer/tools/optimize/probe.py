@@ -6,6 +6,7 @@ import os
 import platform
 import re
 import subprocess
+import sys
 import tomllib
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -347,6 +348,36 @@ def parse_nvidia_smi_csv(text: str, hw: HardwareInfo) -> None:
         hw.gpus.sort(key=lambda g: g.index)
 
 
+def _cgroup_memory_limits(cgroup_file: Path = Path("/proc/self/cgroup"),
+                          root: Path = Path("/sys/fs/cgroup")) -> tuple[int, int] | None:
+    """Return the tightest cgroup v2 limit and remaining memory in bytes."""
+    try:
+        lines = cgroup_file.read_text().splitlines()
+        relative = next(line.split(":", 2)[2] for line in lines if line.startswith("0::"))
+        directory = (root / relative.lstrip("/")).resolve()
+        root = root.resolve()
+        if not directory.is_relative_to(root):
+            return None
+        limits = []
+        while directory.is_relative_to(root):
+            try:
+                raw = (directory / "memory.max").read_text().strip()
+                if raw != "max":
+                    limit = int(raw)
+                    used = int((directory / "memory.current").read_text().strip())
+                    limits.append((limit, max(0, limit - used)))
+            except (OSError, ValueError):
+                pass
+            if directory == root:
+                break
+            directory = directory.parent
+        if limits:
+            return min(limit for limit, _ in limits), min(free for _, free in limits)
+    except (OSError, StopIteration, ValueError):
+        pass
+    return None
+
+
 def _probe_hardware(engine_bin: str, bench_bin: str, device_bin: str) -> HardwareInfo:
     hw = HardwareInfo()
     rc, version, _ = _run_cmd([engine_bin, "--version"], timeout=5)
@@ -422,6 +453,14 @@ def _probe_hardware(engine_bin: str, bench_bin: str, device_bin: str) -> Hardwar
             hw.cpu_cores = int(psutil.cpu_count(logical=False) or psutil.cpu_count() or 1)
     except (ImportError, OSError, AttributeError):
         pass
+
+    if sys.platform.startswith("linux"):
+        cgroup = _cgroup_memory_limits()
+        if cgroup:
+            total_mib = max(1, cgroup[0] // (1024 * 1024))
+            free_mib = max(1, cgroup[1] // (1024 * 1024))
+            hw.ram_total_mib = min(hw.ram_total_mib, total_mib) if hw.ram_total_mib else total_mib
+            hw.ram_available_mib = min(hw.ram_available_mib, free_mib) if hw.ram_available_mib else free_mib
 
     if hw.cpu_cores <= 0:
         hw.cpu_cores = os.cpu_count() or 1

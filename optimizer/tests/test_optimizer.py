@@ -156,6 +156,20 @@ def trial(
 
 
 class QuickComparisonTests(unittest.TestCase):
+    def test_cgroup_v2_uses_parent_and_child_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "cgroup"
+            child = root / "parent" / "worker"
+            child.mkdir(parents=True)
+            for directory, limit, used in [(root, "max", "0"),
+                                            (root / "parent", "10000000000", "6000000000"),
+                                            (child, "8000000000", "2000000000")]:
+                (directory / "memory.max").write_text(limit)
+                (directory / "memory.current").write_text(used)
+            membership = Path(tmp) / "membership"
+            membership.write_text("0::/parent/worker\n")
+            self.assertEqual(probe._cgroup_memory_limits(membership, root), (8000000000, 4000000000))
+
     def test_large_pack_reserve_is_measured_and_saved(self):
         machine = make_probe()
         machine.pack.total_bytes = 240 * 1024**3
@@ -295,7 +309,9 @@ class QuickComparisonTests(unittest.TestCase):
 
     def test_vision_is_preserved_in_optimized_candidates(self):
         calls, _ = self.run_cli(vision=True)
+        _, preview = self.run_cli(plan=True, vision=True)
         self.assertTrue(calls)
+        self.assertEqual(preview["candidates"], calls)
         for cfg in calls:
             self.assertEqual(cfg["vision"], "dynamic")
             self.assertTrue(cfg["media_cache"])

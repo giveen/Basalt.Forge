@@ -152,6 +152,7 @@ fn baseline_lines(baseline: &Value) -> Vec<String> {
             "{rows} community runs · expected decode {:.1} t/s",
             expected
         ));
+        lines.push("Community results may use different prompts, quantization and settings. They are a reference, not a direct comparison.".into());
     }
     if let Some(top) = baseline["top_matches"].as_array().and_then(|a| a.first()) {
         let submitter = top["submitter"].as_str().unwrap_or("Unknown");
@@ -608,6 +609,7 @@ impl Forge {
                         22.,
                         FG,
                     ))
+                    .child(label("Decode is measured on a short prompt; it does not represent speed at the full configured context.", 11., MUTED).w_full())
                     .child(
                         mono(
                             if is_agg {
@@ -1150,7 +1152,28 @@ impl Forge {
                             ),
                         ));
                     plan = plan.child(rows);
-                    if doc["anchor"].is_object() {
+                    if let Some(candidates) = doc["candidates"].as_array().filter(|c| !c.is_empty())
+                    {
+                        for (i, candidate) in candidates.iter().enumerate() {
+                            plan = plan.child(
+                                label(
+                                    format!(
+                                        "Candidate {}{}",
+                                        i + 1,
+                                        if i > 0 { " · may be skipped" } else { "" }
+                                    ),
+                                    12.5,
+                                    SOFT,
+                                )
+                                .mt(px(6.)),
+                            );
+                            plan = plan.child(config_json_block(
+                                candidate,
+                                200.,
+                                ("plan-candidate", i),
+                            ));
+                        }
+                    } else if doc["anchor"].is_object() {
                         plan = plan.child(label("Anchor config", 12.5, SOFT).mt(px(6.)));
                         plan =
                             plan.child(config_json_block(&doc["anchor"], 200., "plan-anchor-json"));

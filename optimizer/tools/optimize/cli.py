@@ -183,7 +183,7 @@ def _profile_port(requested=0):
         return sock.getsockname()[1]
 
 
-def _publish_config(engine_bin, destination, cfg, model_path, probe, port=0):
+def _publish_config(engine_bin, destination, cfg, model_path, probe, port=0, errors=None):
     """Keep any previous profile intact until Basalt accepts its replacement."""
     target = Path(destination)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -193,7 +193,10 @@ def _publish_config(engine_bin, destination, cfg, model_path, probe, port=0):
         try:
             selected = _profile_port(port)
         except OSError as exc:
-            print(f"Cannot use serving port {port or 'auto'}: {exc}", file=sys.stderr)
+            message = f"Cannot use serving port {port or 'auto'}: {exc}"
+            if errors is not None:
+                errors.append(message)
+            print(message, file=sys.stderr)
             return None
         write_basalt_config(staged, {**cfg, "serve_port": selected}, model_path, probe)
         if not _validate_config(engine_bin, staged):
@@ -446,10 +449,12 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"error: {exc}", file=sys.stderr)
             return 2 if isinstance(exc, ValueError) else 1
-        out_p = _publish_config(engine_bin, a.instant_config, inst_cfg, str(Path(model_path).resolve()), probe, a.serve_port)
+        publish_errors = []
+        out_p = _publish_config(engine_bin, a.instant_config, inst_cfg, str(Path(model_path).resolve()), probe, a.serve_port, publish_errors)
         valid = out_p is not None
         if a.json:
-            print(json.dumps({"config_path": str(out_p) if valid else None, "config": inst_cfg, "valid": valid}, indent=2))
+            print(json.dumps({"config_path": str(out_p) if valid else None, "config": inst_cfg, "valid": valid,
+                              **({"error": publish_errors[0]} if publish_errors else {})}, indent=2))
         elif valid:
             print(probe_system_summary(probe))
             print(f"\nInstant config written to {out_p}")
@@ -550,12 +555,18 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2 if isinstance(exc, ValueError) else 1
         planned = len(cfgs)
+        preview_candidates = []
         if quick_pair:
             anchor, choices, reference = _quick_plan(anchor, cfgs, probe, uc, baseline, a)
             planned = min(a.max_runs if a.max_runs > 0 else 2, 2, 1 + len(choices))
             oa_name = "Quick comparison"
             if reference:
                 oa_name = "Auto · native context first, second profile if below community target"
+            preview_candidates = [anchor, *choices[:max(0, planned - 1)]]
+            if probe.pack.has_vision:
+                preview_candidates = [{"media_cache": True, **c, "vision": c.get("vision", "dynamic")}
+                                      for c in preview_candidates]
+                anchor = preview_candidates[0]
         plan_doc = {
             "mode": "plan-only",
             "model": probe.pack.model or probe.pack.arch,
@@ -568,6 +579,7 @@ def main(argv: list[str] | None = None) -> int:
             "planned_configs": planned,
             "fixtures": uc.fixtures,
             "anchor": anchor,
+            "candidates": preview_candidates,
             "factors": [{"name": f.name, "levels": f.levels} for f in factors],
         }
         if a.json:
@@ -784,7 +796,7 @@ def main(argv: list[str] | None = None) -> int:
             for c in cfgs:
                 if quick_pair and sum(t["status"] == "OK" for t in uc_trials) >= 2:
                     break
-                if quick_pair and (trial_counter >= 4 or any(
+                if quick_pair and (len(uc_trials) >= 4 or any(
                     "ram critical" in str(t.get("error", "")).lower()
                     or "ram ran out" in str(t.get("error", "")).lower()
                     for t in uc_trials
@@ -852,9 +864,10 @@ def main(argv: list[str] | None = None) -> int:
         best = mc_pick
     cfg_path: Path | None = None
     recommendation = None
+    publish_errors = []
     if best:
         cfg_path = _publish_config(engine_bin, a.config_out or (out_dir / "basalt_config.json"),
-                                   best["config"], resolved_model, probe, a.serve_port)
+                                   best["config"], resolved_model, probe, a.serve_port, publish_errors)
         if cfg_path:
             recommendation = describe_selection(best, probe, baseline, reason)
             recommendation["pick"] = "max_context" if best is mc_pick else "balanced"
@@ -865,7 +878,7 @@ def main(argv: list[str] | None = None) -> int:
                "valid": bool(cfg_path), "config_path": str(cfg_path) if cfg_path else None,
                "html_path": str(html_path)}
     if not cfg_path:
-        outcome["error"] = "Profile validation failed." if best else "No successful benchmark trials."
+        outcome["error"] = publish_errors[0] if publish_errors else ("Profile validation failed." if best else "No successful benchmark trials.")
         print(outcome["error"], file=sys.stderr)
     ledger.save_json("summary.json", {**outcome, "use_cases": trials_by_uc})
 
