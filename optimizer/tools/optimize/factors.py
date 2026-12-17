@@ -312,6 +312,16 @@ def build_factor_space(
     host_total_mib = int(host_info.get("total", 0) or 0) // (1024 * 1024)
     host_expert_mib = int(host_info.get("expert_bytes", 0) or 0) // (1024 * 1024)
     ram_avail_mib = probe.hardware.ram_available_mib or probe.hardware.ram_total_mib
+    # Keep headroom when the pack exceeds physical RAM and experts must stream.
+    # The user can pin a different reserve for their workload.
+    if (probe.pack.total_bytes > 0 and probe.hardware.ram_total_mib > 0
+            and probe.pack.total_bytes > probe.hardware.ram_total_mib * 1024 * 1024
+            and _flag_supported_for_arch("ram-reserve-mib", probe)
+            and "ram_reserve_mib" not in (pins or {})
+            and "ram_reserve_mib" not in (factor_overrides or {})):
+        reserve = min(12288, max(1024, ram_avail_mib // 10))
+        factors.append(Factor("ram_reserve_mib", [reserve], footprint_relevant=True,
+                              description="RAM reserved for the system (MiB)"))
 
     if (verdict == "ram" or prof.vram_tier in ("tight", "mid")) and _flag_supported_for_arch("vram-reserve-mib", probe):
         if probe.hardware.os_name in ("Windows", "WSL2"):
@@ -341,7 +351,10 @@ def build_factor_space(
 
     if experts_total > 0 and verdict == "ram":
         if _flag_supported_for_arch("resident-budget-gib", probe) and (prof.ram_tier == "tight" or (host_total_mib > 0 and host_total_mib > ram_avail_mib * 0.75)):
-            avail_gib = max(4, int((ram_avail_mib - 6144) // 1024))
+            reserve_mib = next((int(f.levels[0]) for f in factors if f.name == "ram_reserve_mib"), 6144)
+            if "ram_reserve_mib" in (pins or {}):
+                reserve_mib = int(pins["ram_reserve_mib"])
+            avail_gib = max(1, int((ram_avail_mib - reserve_mib) // 1024))
             if probe.hardware.os_name in ("Windows", "WSL2") and probe.hardware.ram_total_mib > 0:
                 roof_45_gib = max(4, int((probe.hardware.ram_total_mib * 0.45) // 1024))
                 safe_gib = min(avail_gib, roof_45_gib)

@@ -787,7 +787,17 @@ impl Forge {
                             .min_w_0()
                             .gap(px(4.))
                             .child(status_badge(status_title, status_color))
-                            .child(label(detail_line, 13., SOFT).w_full().min_w_0()),
+                            .child(label(detail_line.clone(), 13., SOFT).w_full().min_w_0())
+                            .when(res.status == "failed", |d| {
+                                d.child(action(
+                                    cx,
+                                    "copy-failure",
+                                    secondary_button("Copy error"),
+                                    move |ui, _, cx| {
+                                        ui.copy_text(detail_line.clone(), "Error copied.", cx)
+                                    },
+                                ))
+                            }),
                     )
                     .child(div().flex_none().child(toggle_output)),
             );
@@ -1067,12 +1077,24 @@ impl Forge {
                         .get("config")
                         .cloned()
                         .unwrap_or_else(|| trial.clone());
+                    let failure = trial["error"].as_str().unwrap_or("").to_string();
                     body = body.child(
                         panel()
                             .child(section_title(
                                 format!("Selected trial {id} · {status} · {uc}"),
                                 "Full configuration for this trial.",
                             ))
+                            .when(!failure.is_empty(), |d| {
+                                let text = failure.clone();
+                                d.child(label(failure, 12., AMBER)).child(action(
+                                    cx,
+                                    "copy-trial-error",
+                                    secondary_button("Copy error"),
+                                    move |ui, _, cx| {
+                                        ui.copy_text(text.clone(), "Error copied.", cx)
+                                    },
+                                ))
+                            })
                             .child(config_json_block(&config, 220., "selected-trial-json")),
                     );
                 }
@@ -1288,6 +1310,13 @@ impl Forge {
             if res.log_tail.trim().is_empty() {
                 log_panel = log_panel.child(label("No output was captured.", 13., MUTED));
             } else {
+                let copy_log = res.log_tail.clone();
+                log_panel = log_panel.child(action(
+                    cx,
+                    "copy-result-log",
+                    secondary_button("Copy output"),
+                    move |ui, _, cx| ui.copy_text(copy_log.clone(), "Output copied.", cx),
+                ));
                 log_panel = log_panel.child(
                     col()
                         .id("result-log")

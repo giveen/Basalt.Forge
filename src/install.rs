@@ -25,6 +25,7 @@ pub struct InstallReport {
     pub optimizer: PathBuf,
     pub python: String,
     pub doctor_summary: String,
+    pub ram_total_mib: u64,
     pub checks: Vec<CheckItem>,
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
@@ -548,6 +549,7 @@ pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
             Ok(out) => {
                 let doc: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
                 let summary = describe_doctor(&doc);
+                report.ram_total_mib = doc["ram"]["total_mib"].as_u64().unwrap_or(0);
                 report.doctor_summary = summary.clone();
                 let failures: Vec<_> = doc["checks"]
                     .as_array()

@@ -529,6 +529,15 @@ impl Forge {
                         goal_chip(cx, row_index * 3 + col_index, *goal, form.goal == *goal)
                     }))
             }));
+        if let (Some(model), Some(report)) = (selected, s.report.as_ref())
+            && report.ram_total_mib > 0
+            && model.size > report.ram_total_mib.saturating_mul(1024 * 1024)
+        {
+            model_panel = model_panel.child(label(
+                "This pack is larger than system RAM. Some data may need to stream from disk, so loading and trials can take longer. Available memory and process limits may further constrain the run.",
+                12., AMBER,
+            ).w_full());
+        }
         let goal_panel = panel()
             .child(section_title(
                 "2   Goal",

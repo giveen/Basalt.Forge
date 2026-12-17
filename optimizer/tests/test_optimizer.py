@@ -156,6 +156,16 @@ def trial(
 
 
 class QuickComparisonTests(unittest.TestCase):
+    def test_large_pack_reserve_is_measured_and_saved(self):
+        machine = make_probe()
+        machine.pack.total_bytes = 240 * 1024**3
+        factors = cli.build_factor_space(machine, BaselineSummary(model="", total_rows_for_model=0), USE_CASES["single"])
+        reserve = next(f for f in factors if f.name == "ram_reserve_mib")
+        self.assertEqual(reserve.levels, [12000])
+        cfg = {"ram_reserve_mib": reserve.levels[0]}
+        self.assertIn("--ram-reserve-mib", config_to_engine_flags(cfg, machine))
+        self.assertEqual(config_to_basalt_config(cfg, "/tmp/test.basalt", machine)["engine"]["ram-reserve-mib"], 12000)
+
     def test_mixed_quant_prefers_ud_filename_and_marks_unknown_mix(self):
         entries = [(16, 19, 17, 100), (22, 19, 17, 100)]
         self.assertEqual(probe._detect_quant(None, {}, Path("DeepSeek-UD-IQ1_M.basalt"), entries), "IQ1_M")
