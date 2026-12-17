@@ -1,6 +1,5 @@
 use serde::Deserialize;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct PromptResult {
@@ -83,26 +82,6 @@ pub fn parse_output(stdout: &str, stderr: &str, code: Option<i32>) -> Result<Ver
             })
         }
     }
-}
-
-pub fn run(
-    python: &Path,
-    script: &Path,
-    root: &Path,
-    config: &Path,
-) -> Result<VerifyReport, String> {
-    let args = verify_args(script, root, config);
-    let output = Command::new(python)
-        .args(&args)
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("Could not start the profile check: {e}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    parse_output(&stdout, &stderr, output.status.code())
 }
 
 #[cfg(test)]

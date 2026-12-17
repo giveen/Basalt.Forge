@@ -468,8 +468,14 @@ _EXPERT_TYPE_NAMES: dict[int, str] = {
     13: "Q5_K",
     14: "Q6_K",
     16: "IQ2_XXS",
+    17: "IQ2_XS",
+    18: "IQ3_XXS",
+    19: "IQ1_S",
     20: "IQ4_NL",
+    21: "IQ3_S",
+    22: "IQ2_S",
     23: "IQ4_XS",
+    29: "IQ1_M",
     39: "MXFP4",
     40: "NVFP4",
     46: "MXFP8",
@@ -518,9 +524,11 @@ def _detect_quant(
                 by_type[tname] = by_type.get(tname, 0) + max(1, nb)
     if by_type:
         if len(by_type) > 1:
-            m_name = str(meta.get("name", ""))
-            if "UD-" in m_name:
-                return m_name.split("UD-", 1)[1].split()[0]
+            for name in (str(meta.get("name", "")), model_path.stem):
+                match = re.search(r"UD-([A-Z0-9_]+)", name, re.IGNORECASE)
+                if match:
+                    return match.group(1).upper()
+            return "MIXED"
         return max(by_type.items(), key=lambda kv: kv[1])[0]
 
     tensors = meta.get("tensors") or {}

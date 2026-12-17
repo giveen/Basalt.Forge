@@ -66,6 +66,7 @@ pub struct Forge {
     pub s: ForgeState,
     pub inputs: HashMap<&'static str, Entity<Input>>,
     events: Sender<AppEvent>,
+    verify_control: Option<std::sync::Arc<process::ChildControl>>,
     pub focus: FocusHandle,
     window_dirty: bool,
     _subs: Vec<Subscription>,
@@ -203,6 +204,9 @@ pub(crate) fn run() {
                     let close_view = view.clone();
                     window.on_window_should_close(cx, move |window, cx| {
                         close_view.update(cx, |ui, _| {
+                            if let Some(control) = ui.verify_control.take() {
+                                control.stop();
+                            }
                             ui.capture_window_bounds(window);
                             let _ = ui.persist_settings();
                         });
@@ -277,6 +281,7 @@ impl Forge {
             s,
             inputs,
             events,
+            verify_control: None,
             focus,
             window_dirty: false,
             _subs: Vec::new(),
@@ -537,10 +542,39 @@ impl Forge {
         });
         self.clear_notice();
         self.notice("Checking the saved profile with 3 short prompts…", false);
+        let (tx, rx) = async_channel::unbounded();
+        let args = verify::verify_args(&script, &root, &config_path);
+        match process::spawn_streaming(&python, &args, &root, tx, None) {
+            Ok(control) => self.verify_control = Some(control),
+            Err(error) => {
+                if let Some(state) = self.s.verify.as_mut() {
+                    state.running = false;
+                    state.error = Some(error);
+                }
+                cx.notify();
+                return;
+            }
+        }
         let sender = self.events.clone();
         std::thread::spawn(move || {
-            let result = verify::run(&python, &script, &root, &config_path);
-            let _ = sender.send_blocking(AppEvent::Verified { serial, result });
+            let mut stderr = String::new();
+            while let Ok(event) = rx.recv_blocking() {
+                match event {
+                    ProcessEvent::Line {
+                        stream: StreamKind::Stderr,
+                        text,
+                    } => {
+                        stderr.push_str(&text);
+                        stderr.push('\n');
+                    }
+                    ProcessEvent::Finished { code, stdout, .. } => {
+                        let result = verify::parse_output(&stdout, &stderr, code);
+                        let _ = sender.send_blocking(AppEvent::Verified { serial, result });
+                        break;
+                    }
+                    _ => {}
+                }
+            }
         });
         cx.notify();
     }
@@ -812,6 +846,7 @@ impl Forge {
                 if self.s.verify.as_ref().map(|verify| verify.serial) != Some(serial) {
                     return;
                 }
+                self.verify_control = None;
                 if let Some(verify) = self.s.verify.as_mut() {
                     verify.running = false;
                     match result {
@@ -903,7 +938,11 @@ impl Forge {
             if let Some(err) = parsed_error {
                 message = format!("{message} {err}");
             } else if parsed_invalid {
-                message = format!("{message} The generated config did not pass validation.");
+                message = if tail.is_empty() {
+                    format!("{message} The generated config did not pass validation.")
+                } else {
+                    format!("{message} {tail}")
+                };
             } else if !tail.is_empty() {
                 message = format!("{message} {tail}");
             }

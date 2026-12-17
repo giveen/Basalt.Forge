@@ -476,14 +476,16 @@ sleep 30
         )
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
-        while !pid_file.is_file() && Instant::now() < deadline {
+        let pid: i32 = loop {
+            if let Some(pid) = fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "child did not write its PID");
             thread::sleep(Duration::from_millis(20));
-        }
-        let pid: i32 = fs::read_to_string(&pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        };
         assert!(unsafe { libc::kill(pid, 0) } == 0);
         drop(control);
         let deadline = Instant::now() + Duration::from_secs(3);

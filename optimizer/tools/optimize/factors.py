@@ -97,7 +97,7 @@ class Factor:
 
 KNOWN_FACTORS = frozenset({
     "gpu_topology", "gpu_share", "kv", "max_context", "kv_resident", "spec", "drafter",
-    "draft_experts", "suffix_draft", "vram_reserve_mib", "peer_exclusive", "no_prompt_split",
+    "draft_experts", "suffix_draft", "vram_reserve_mib", "ram_reserve_mib", "peer_exclusive", "no_prompt_split",
     "ple_io", "ple_row_cache", "resident_budget_gib", "prefill_cpu_share", "prefill",
     "pool_affinity", "pool_workers", "adapt_every", "adapt_swaps", "max_running", "kv_pool",
     "prompt_cache", "conversation_cache_mib", "relaxed_drafting", "route_tail_skip",
@@ -392,7 +392,7 @@ def build_factor_space(
     overrides = factor_overrides or {}
     pin_map = pins or {}
     by_name = {f.name: f for f in factors}
-    footprint_names = {"kv", "max_context", "gpu_topology", "kv_resident", "max_running", "kv_pool"}
+    footprint_names = {"kv", "max_context", "gpu_topology", "kv_resident", "max_running", "kv_pool", "ram_reserve_mib"}
 
     def _ensure_factor(name: str) -> Factor:
         if name in by_name:

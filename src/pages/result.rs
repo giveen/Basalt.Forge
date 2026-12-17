@@ -563,6 +563,13 @@ impl Forge {
                 ui.s.selected_trial = Some((uc_clone.clone(), trial_clone.clone()));
                 cx.notify();
             }));
+            if let Some(error) = trial["error"].as_str().filter(|s| !s.is_empty()) {
+                table = table.child(
+                    label(format!("{id} · {error}"), 12., AMBER)
+                        .w_full()
+                        .px(px(6.)),
+                );
+            }
         }
         group = group.child(
             col()

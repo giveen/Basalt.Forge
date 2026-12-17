@@ -156,6 +156,34 @@ def trial(
 
 
 class QuickComparisonTests(unittest.TestCase):
+    def test_mixed_quant_prefers_ud_filename_and_marks_unknown_mix(self):
+        entries = [(16, 19, 17, 100), (22, 19, 17, 100)]
+        self.assertEqual(probe._detect_quant(None, {}, Path("DeepSeek-UD-IQ1_M.basalt"), entries), "IQ1_M")
+        self.assertEqual(probe._detect_quant(None, {}, Path("unnamed.basalt"), entries), "MIXED")
+
+    def test_explicit_busy_port_fails_before_probe(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            with patch.object(cli, "probe_system") as machine, contextlib.redirect_stdout(io.StringIO()) as output:
+                result = cli.main(["model.basalt", "--run", "--json", "--serve-port", str(port)])
+            self.assertEqual(result, 1)
+            self.assertIn("Cannot use serving port", json.loads(output.getvalue())["error"])
+            machine.assert_not_called()
+
+    def test_quick_stops_after_host_ram_error(self):
+        calls = []
+        def fail(*args, **kwargs):
+            calls.append(args)
+            return {"status": "ERROR", "error": "RAM critical (1022 MiB free)", "tg_tps": 0.0}
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(cli, "probe_system", return_value=make_probe()),
+              patch.object(cli, "run_bench_trial", side_effect=fail),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            cli.main(["test.basalt", "--json", "--run", "--quick", "--no-fit-prune",
+                      "--community-dir", tmp, "--out", tmp, "--no-probe-ceiling"])
+        self.assertEqual(len(calls), 1)
+
     def test_replay_recorded_quick_placements_and_targets(self):
         # Sanitized subset of actual probe, baseline and summary JSON at 62b8f75.
         data = json.loads((Path(__file__).parent / "fixtures/quick_auto_62b8f75.json").read_text())

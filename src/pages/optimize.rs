@@ -768,7 +768,7 @@ impl Forge {
                         .child(label("Pins (one NAME=VALUE per line)", 12.5, SOFT))
                         .child(self.field("pins"))
                         .child(label(
-                            "Pin one settings key to a fixed value, for example kv=int8.",
+                                "Pin a setting, for example kv=int8 or ram_reserve_mib=12288 to reserve 12 GiB of RAM.",
                             12.,
                             MUTED,
                         )),

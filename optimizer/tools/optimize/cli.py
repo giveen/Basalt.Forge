@@ -375,6 +375,14 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--serve-port must be between 0 and 65535")
     if a.selftest:
         return _run_selftest()
+    if a.serve_port and (a.instant_config or a.run or a.auto):
+        try:
+            _profile_port(a.serve_port)
+        except OSError as exc:
+            message = f"Cannot use serving port {a.serve_port}: {exc}"
+            print(json.dumps({"error": message, "valid": False}) if a.json else message,
+                  file=sys.stdout if a.json else sys.stderr)
+            return 1
 
     repo_root = Path(a.basalt_root).resolve() if a.basalt_root else Path(__file__).resolve().parents[2]
     ext = ".exe" if sys.platform == "win32" else ""
@@ -632,6 +640,8 @@ def main(argv: list[str] | None = None) -> int:
                     "error": fv.why or "fit_pruner rejected",
                 }
                 ledger.record_result(rec)
+                print(f"[{tid}] SKIP_PRED tg=0 pp=0 ctx={rec['context']} (0s) · {rec['error']}",
+                      file=sys.stderr if a.json else sys.stdout, flush=True)
                 return rec
 
         ledger.record_pending(tid, ckey, cfg)
@@ -645,6 +655,7 @@ def main(argv: list[str] | None = None) -> int:
                 parallel=a.parallel or None, reps=reps, timeout_s=a.timeout, min_tgs=a.min_tgs,
             )
         else:
+            print(f"[{tid}] RUNNING tg=0 pp=0 ctx={cfg.get('max_context') or 0} (0s)", file=sys.stderr, flush=True)
             res = run_bench_trial(
                 bench_bin, resolved_model, cfg, probe, uc,
                 reps=reps, timeout_s=a.timeout, min_tgs=a.min_tgs,
@@ -655,7 +666,7 @@ def main(argv: list[str] | None = None) -> int:
         ledger.record_result(rec)
         ttft_txt = f" ttft={rec['ttft_ms']:.1f}ms" if rec.get("ttft_ms") is not None else ""
         print(
-            f"[{tid}] {rec['status']} tg={rec.get('tg_tps', 0.0):.1f} pp={rec.get('pp_tps', 0.0):.1f} ctx={rec.get('context', 0)} ({rec.get('elapsed_s', 0)}s){ttft_txt}",
+            f"[{tid}] {rec['status']} tg={rec.get('tg_tps', 0.0):.1f} pp={rec.get('pp_tps', 0.0):.1f} ctx={rec.get('context', 0)} ({rec.get('elapsed_s', 0)}s){ttft_txt}" + (f" · {rec['error']}" if rec.get("error") else ""),
             file=sys.stderr if a.json else sys.stdout,
         )
         return rec
@@ -772,6 +783,13 @@ def main(argv: list[str] | None = None) -> int:
                     break
             for c in cfgs:
                 if quick_pair and sum(t["status"] == "OK" for t in uc_trials) >= 2:
+                    break
+                if quick_pair and (trial_counter >= 4 or any(
+                    "ram critical" in str(t.get("error", "")).lower()
+                    or "ram ran out" in str(t.get("error", "")).lower()
+                    for t in uc_trials
+                )):
+                    print("Stopping Quick after a host memory failure or four attempts.", file=sys.stderr)
                     break
                 if a.max_runs > 0 and trial_counter >= a.max_runs:
                     break

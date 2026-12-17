@@ -625,6 +625,7 @@ pub struct LiveTrial {
     pub ctx: u64,
     pub elapsed: u64,
     pub ttft_ms: Option<f64>,
+    pub error: Option<String>,
 }
 
 pub fn parse_trial_line(line: &str) -> Option<LiveTrial> {
@@ -641,6 +642,7 @@ pub fn parse_trial_line(line: &str) -> Option<LiveTrial> {
         ctx: caps.get(5)?.as_str().parse().ok()?,
         elapsed: caps.get(6)?.as_str().parse().ok()?,
         ttft_ms: caps.get(7).and_then(|m| m.as_str().parse().ok()),
+        error: line.split_once(" · ").map(|(_, reason)| reason.to_string()),
     })
 }
 
