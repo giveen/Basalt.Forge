@@ -93,6 +93,60 @@ def _classify_failure(rc: int, stderr: str) -> str:
     return "ERROR"
 
 
+def _live_bench(cmd, timeout_s, trial_id, context):
+    """Relay Basalt's stderr milestones while keeping stdout exclusively for JSON."""
+    started = time.monotonic()
+    errors = []
+
+    def relay(stream):
+        tg = pp = 0.0
+        depths = {}
+        for line in stream:
+            errors.append(line)
+            load = re.search(r"loading .*\((\d+)%\)", line)
+            rate = re.match(r"\s*run (\d+)\s+(\w+)\s+(?:\d+ tokens, )?([\d.]+) (?:tok/s|t/s engine)", line)
+            if load:
+                stage = f"Loading model {load[1]}%"
+            elif "engine ready in" in line:
+                stage = "Measuring throughput"
+            elif rate:
+                try:
+                    value = float(rate[3])
+                except ValueError:
+                    continue
+                if not math.isfinite(value) or value <= 0:
+                    continue
+                if rate[2].startswith("pp") and rate[2][2:].isdigit():
+                    pp = value
+                    depth = int(rate[2][2:])
+                    depths[depth] = value
+                    fixture = f"Prefill at {depth:,} tokens"
+                else:
+                    tg = value
+                    fixture = "Decode · " + {"conv": "Conversation", "struct": "Structured output",
+                                             "prose": "Prose"}.get(rate[2], rate[2])
+                stage = f"Pass {rate[1]} · {fixture}"
+            else:
+                continue
+            print(f"[{trial_id}] RUNNING tg={tg:.2f} pp={pp:.2f} ctx={context} "
+                  f"({time.monotonic() - started:.1f}s) depths={json.dumps(depths, separators=(',', ':'))} "
+                  f"stage={stage}", file=sys.stderr, flush=True)
+
+    # Drain the log concurrently so neither pipe can block the timeout or JSON reader.
+    read_fd, write_fd = os.pipe()
+    def drain():
+        with os.fdopen(read_fd, encoding="utf-8", errors="replace") as reader:
+            relay(reader)
+
+    with os.fdopen(write_fd, "wb") as writer:
+        worker = threading.Thread(target=drain, daemon=True)
+        worker.start()
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=writer, text=True, timeout=timeout_s)
+    worker.join(timeout=2)
+    result.stderr = "".join(errors)
+    return result
+
+
 def run_bench_trial(
     bench_bin: str,
     model_path: str,
@@ -103,6 +157,7 @@ def run_bench_trial(
     reps: int = 1,
     timeout_s: int = 600,
     min_tgs: float = 0.0,
+    trial_id: str = "",
 ) -> dict[str, Any]:
     engine_flags = config_to_engine_flags(cfg, probe)
     eff_ctx = int(cfg.get("max_context") or probe.gpu_plan.get("max_context") or 16384)
@@ -129,7 +184,8 @@ def run_bench_trial(
     ]
     t0 = time.monotonic()
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+        p = (_live_bench(cmd, timeout_s, trial_id, eff_ctx) if trial_id else
+             subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s))
     except subprocess.TimeoutExpired:
         return {"status": "TIMEOUT", "tg_tps": 0.0, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": f"timed out after {timeout_s}s"}
     except OSError as exc:

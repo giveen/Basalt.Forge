@@ -776,15 +776,16 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[{tid}] RUNNING tg=0 pp=0 ctx={cfg.get('max_context') or 0} (0s)", file=sys.stderr, flush=True)
             res = run_bench_trial(
                 bench_bin, resolved_model, cfg, probe, uc,
-                reps=reps, timeout_s=a.timeout, min_tgs=a.min_tgs,
+                reps=reps, timeout_s=a.timeout, min_tgs=a.min_tgs, trial_id=tid if a.json else "",
             )
         if not res.get("cached") and not res.get("anomalies"):
             cache.put(ckey, uc, res)
         rec = {"trial_id": tid, "config_key": ckey, "config": cfg, "use_case": uc.name, **res}
         ledger.record_result(rec)
         ttft_txt = f" ttft={rec['ttft_ms']:.1f}ms" if rec.get("ttft_ms") is not None else ""
+        depths = " depths=" + json.dumps(rec["pp_by_depth"], separators=(",", ":")) if a.json and rec.get("pp_by_depth") else ""
         print(
-            f"[{tid}] {rec['status']} tg={rec.get('tg_tps', 0.0):.1f} pp={rec.get('pp_tps', 0.0):.1f} ctx={rec.get('context', 0)} ({rec.get('elapsed_s', 0)}s){ttft_txt}" + (f" · {rec['error']}" if rec.get("error") else ""),
+            f"[{tid}] {rec['status']} tg={rec.get('tg_tps', 0.0):.1f} pp={rec.get('pp_tps', 0.0):.1f} ctx={rec.get('context', 0)} ({rec.get('elapsed_s', 0)}s){ttft_txt}{depths}" + (f" · {rec['error']}" if rec.get("error") else ""),
             file=sys.stderr if a.json else sys.stdout,
         )
         return rec

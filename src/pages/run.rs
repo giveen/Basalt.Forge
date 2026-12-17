@@ -302,6 +302,9 @@ impl Forge {
                 .gap(px(14.))
                 .child(header)
                 .child(stats)
+                .when(run.request.mode == Mode::Run, |page| {
+                    page.child(super::throughput::live(&run.live_trials))
+                })
                 .child(trials_panel)
                 .child(log_panel),
         )

@@ -4,6 +4,7 @@ mod run;
 mod runs;
 mod settings;
 mod setup;
+mod throughput;
 
 pub use setup::check_rows;
 

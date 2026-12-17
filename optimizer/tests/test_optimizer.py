@@ -498,6 +498,24 @@ class PrefillClampTests(unittest.TestCase):
                     self.assertGreaterEqual(depth, 512)
                     self.assertLessEqual(depth + 2048, ctx)
 
+    def test_streaming_progress_preserves_json_and_tracks_both_depths(self):
+        from tools.optimize.drivers import _live_bench
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()) as output:
+            program = Path(tmp) / "bench.py"
+            program.write_text("""import sys
+print("basalt-bench: loading 54 / 121 GiB (44%)", file=sys.stderr)
+print("  run 1 conv    61.8 tok/s, 756 tokens", file=sys.stderr)
+print("  run 1 pp32768 30845 tokens, 3141 t/s engine, 3123 t/s wall", file=sys.stderr)
+print("  run 1 pp65536 61665 tokens, 3763 t/s engine, 3756 t/s wall", file=sys.stderr)
+print('{"results": []}')
+""")
+            result = _live_bench([sys.executable, str(program)], 10, "t001", 67584)
+        self.assertEqual(json.loads(result.stdout), {"results": []})
+        self.assertIn("Loading model 44%", output.getvalue())
+        self.assertIn("tg=61.80 pp=3763.00", output.getvalue())
+        self.assertIn('depths={"32768":3141.0,"65536":3763.0}', output.getvalue())
+        self.assertIn("3756 t/s wall", result.stderr)
+
     def test_first_and_repeat_rates_do_not_depend_on_row_order(self):
         rows = [{"repetition": i, "test": "tg conv", "tokens": n, "decode_ms": 1000}
                 for i, n in [(2, 80), (1, 50), (3, 90)]]

@@ -472,6 +472,9 @@ impl Forge {
         if trials.is_empty() {
             return group.child(label("No trials were recorded for this goal.", 13., MUTED));
         }
+        if let Some(charts) = super::throughput::finished(group_index, &trials) {
+            group = group.child(charts);
+        }
         let mut table = col().w_full().gap(px(0.));
         table = table.child(
             row()

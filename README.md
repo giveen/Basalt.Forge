@@ -179,6 +179,10 @@ Quick can try replacement candidates after failures. It can miss a faster config
 
 Auto can test native context first when a community run scores at least 90% similarity. The reference must match the model, quantization, GPU layout, operating system, GPU mode and KV format. Forge checks reported power limits, requires a compatible engine release and a run from the past 90 days, and checks agreement between independent contributors. Older or incomplete rows can still guide the search. Quick stops early only if both conversation and 16K prefill reach 85% of the reference without measurement warnings.
 
+### Watching a run
+
+The live charts show decode and prefill in tokens per second on separate scales. Bars update as Basalt reports a completed fixture. Loading percentages come from the engine. Each chart shows up to six recent readings. The trial table and expandable optimizer log remain available. Live values can change when Forge validates all passes and displays their medians. The results page also shows prefill bars for each measured depth.
+
 ### Reading the recommendation
 
 To compare your own profile, choose **Quick** with **Auto** or **Single stream**. In **Advanced options**, enter the absolute path to a trusted single-model Basalt v2 JSON file under **Compare with a saved profile**. Preview shows both candidates. Forge checks the pack and GPU placement and rejects settings it cannot reproduce. It uses the model and engine settings from the file and creates its own local server settings.
