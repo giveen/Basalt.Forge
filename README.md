@@ -146,7 +146,7 @@ Forge searches for `.basalt` files in:
 - the **Models folder** set on the Setup or Settings page
 - the last selected model folder
 
-It searches up to depth 3, keeps unnumbered packs and `-00.basalt` / `-01.basalt` files, and skips `-02.basalt` and higher parts. Select a pack from the list, use **Rescan**, or use **Browse for .basalt**. Use **Models folder** on the Optimize page to choose a different models folder without leaving the page.
+It searches up to depth 3, keeps unnumbered packs and `-00.basalt` / `-01.basalt` files, and skips `-02.basalt` and higher parts. Select a pack from the list. Use **Choose folder** to add a different location or **Rescan** to refresh the list.
 
 ### 3. Choose the goal
 
