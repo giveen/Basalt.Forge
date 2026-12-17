@@ -71,7 +71,12 @@ def _parse_kv_pairs(items: list[str]) -> dict[str, list[Any]]:
 
 def _parse_pins(items: list[str]) -> dict[str, Any]:
     parsed = _parse_kv_pairs(items)
-    return {k: v[0] for k, v in parsed.items() if v}
+    pins = {k: v[0] for k, v in parsed.items() if v}
+    for item in items:
+        name, sep, value = item.partition("=")
+        if sep and name.strip() == "gpu_share":
+            pins["gpu_share"] = value.strip()
+    return pins
 
 
 def _apply_pins(cfg: dict[str, Any], pins: dict[str, Any]) -> dict[str, Any]:

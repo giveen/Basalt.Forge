@@ -156,6 +156,9 @@ def trial(
 
 
 class QuickComparisonTests(unittest.TestCase):
+    def test_gpu_share_pin_keeps_both_gpu_weights(self):
+        self.assertEqual(cli._parse_pins(["gpu_share=4,1", "spec=8"]), {"gpu_share": "4,1", "spec": 8})
+
     def test_cgroup_v2_uses_parent_and_child_limits(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "cgroup"
