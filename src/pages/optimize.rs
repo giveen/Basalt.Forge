@@ -1,4 +1,4 @@
-use crate::app::{Forge, window_is_narrow};
+use crate::app::{Forge, content_padding, window_is_narrow};
 use crate::optimizer::{Ceiling, Goal, KvFloor, Mode};
 use crate::settings::format_size;
 use crate::state::Page;
@@ -331,7 +331,9 @@ impl Forge {
 
         let header = self.page_header(
             "Optimize a profile",
-            "Choose a model and tune it for your hardware.".into(),
+            selected
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| "Choose a model and tune it for your hardware.".into()),
             Some(start_control),
         );
         let mut model_panel = panel().child(
@@ -941,11 +943,22 @@ impl Forge {
                 .child(main_col)
                 .child(side_col)
         };
-        self.page_scroll(
-            "optimize-scroll",
-            width,
-            col().w_full().child(header).child(content),
-        )
+        // Keep the selected pack and start action in view while editing options.
+        col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .items_center()
+            .child(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .max_w(px(1440.))
+                    .px(content_padding(width))
+                    .pt(px(20.))
+                    .child(header.mb(px(10.))),
+            )
+            .child(self.page_scroll("optimize-scroll", width, content).w_full())
     }
 }
 
