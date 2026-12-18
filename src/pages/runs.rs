@@ -34,7 +34,7 @@ fn mode_display(mode: &str) -> (&'static str, &'static str) {
     match mode {
         "instant" => ("bolt", "Instant profile"),
         "plan" => ("sliders", "Preview plan"),
-        _ => ("play", "Run optimizer"),
+        _ => ("sliders", "Optimized profile"),
     }
 }
 

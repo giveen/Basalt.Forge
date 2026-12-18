@@ -815,10 +815,11 @@ impl Forge {
             .as_ref()
             .filter(|r| r.valid)
             .map(|r| {
-                r.root
-                    .file_name()
-                    .map(|v| v.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "Basalt".into())
+                if r.engine_version.is_empty() {
+                    "Basalt (version not reported)".into()
+                } else {
+                    r.engine_version.clone()
+                }
             })
             .unwrap_or_else(|| "Not checked".into());
         let model_line = selected
@@ -989,7 +990,11 @@ impl Forge {
                     .max_w(px(1440.))
                     .px(content_padding(width))
                     .pt(px(20.))
-                    .child(header.mb(px(10.))),
+                    .child(
+                        col().w_full().gap(px(8.)).mb(px(10.))
+                            .child(header)
+                            .child(label("Forge benchmarks candidate serving settings and saves a separate profile; your active Basalt configuration stays unchanged. Quick limits trial attempts; large packs can still take several minutes per trial. Instant skips benchmarking.", 12.5, SOFT).w_full()),
+                    ),
             )
             .child(self.page_scroll("optimize-scroll", width, content).w_full())
     }

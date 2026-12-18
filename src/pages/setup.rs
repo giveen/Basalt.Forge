@@ -121,7 +121,7 @@ impl Forge {
             )
             .child(
                 label(
-                    "Forge tunes a model for this computer and saves a separate profile. Start by selecting the folder where you installed Basalt.",
+                    "A profile is a set of model-serving settings for this computer. Forge benchmarks candidate settings and saves a separate profile without changing your active Basalt configuration. Start by selecting your Basalt installation; Forge does not install Basalt or download models.",
                     16.,
                     SECOND,
                 )

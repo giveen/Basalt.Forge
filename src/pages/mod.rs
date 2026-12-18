@@ -177,20 +177,22 @@ impl Forge {
                         .child(
                             label(model, 11.5, FG)
                                 .font_family("BasaltMedium")
+                                .w_full()
+                                .min_w_0()
                                 .truncate(),
                         )
                         .child(
                             mono(
                                 format!(
-                                    "{} · {} trials · {}",
-                                    run.request.mode.label(),
+                                    "{} trials · {}",
                                     run.live_trials.len(),
                                     run::fmt_duration(elapsed)
                                 ),
                                 10.5,
                                 SOFT,
                             )
-                            .truncate(),
+                            .w_full()
+                            .min_w_0(),
                         ),
                     |ui, window, cx| ui.navigate(Page::Run, window, cx),
                 );

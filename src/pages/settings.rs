@@ -33,11 +33,6 @@ fn field_shell(content: Div, trailing: Vec<AnyElement>) -> Div {
 
 impl Forge {
     pub fn settings_page(&self, width: Pixels, cx: &Context<Self>) -> Div {
-        let header = self.page_header(
-            "Settings",
-            "Install checks, Python, models and the output folder.".into(),
-            None,
-        );
         let dirty = self.settings_dirty();
         let save_button: AnyElement = if dirty {
             action(
@@ -50,6 +45,11 @@ impl Forge {
         } else {
             disabled_button("Save settings").into_any_element()
         };
+        let header = self.page_header(
+            "Settings",
+            "Install checks, Python, models and the output folder.".into(),
+            Some(save_button),
+        );
         let check_button: AnyElement = if self.s.validating {
             disabled_button("Checking…").into_any_element()
         } else {
@@ -90,7 +90,6 @@ impl Forge {
                     .gap(px(8.))
                     .flex_wrap()
                     .items_center()
-                    .child(save_button)
                     .child(check_button)
                     .when(dirty, |d| {
                         d.child(
@@ -124,6 +123,12 @@ impl Forge {
                 .iter()
                 .filter(|check| matches!(check.status, crate::install::CheckStatus::Ok))
                 .count();
+            let warnings = report
+                .checks
+                .iter()
+                .filter(|check| matches!(check.status, crate::install::CheckStatus::Warn))
+                .count();
+            let failures = report.checks.len() - passed - warnings;
             let (status_label, status_color) = if report.valid {
                 ("READY", GREEN)
             } else {
@@ -173,7 +178,9 @@ impl Forge {
                                     ),
                             )
                             .child(label(
-                                format!("{passed} of {} checks passed", report.checks.len()),
+                                format!(
+                                    "{passed} passed · {warnings} warnings · {failures} failed"
+                                ),
                                 12.,
                                 MUTED,
                             ))
@@ -291,14 +298,14 @@ impl Forge {
 
         let about_panel = panel()
             .gap(px(10.))
-            .child(section_title("About", "Basalt Forge 0.1.0"))
+            .child(section_title("About", concat!("Basalt Forge ", env!("CARGO_PKG_VERSION"))))
             .child(label(
                 "Forge is a GUI with the basalt-optimize optimizer built in. It probes the machine, runs a designed set of trials and saves the profile from the optimizer. It does not install Basalt, download models or edit your active basalt_config.json.",
                 13.,
                 SOFT,
             ))
             .child(label(
-                "Fonts: Geist, under the SIL Open Font License. Icons: Basalt Desktop, MIT. Optimizer: Basalt PR #2756, MIT.",
+                "Fonts: Geist, under the SIL Open Font License. Icons: Basalt Desktop, MIT. Optimizer: built into Basalt Forge, MIT (originally developed for Basalt).",
                 12.,
                 MUTED,
             ));
