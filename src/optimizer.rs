@@ -141,6 +141,17 @@ impl KvFloor {
             KvFloor::Any => "Any",
         }
     }
+    fn exact_value(self) -> Option<&'static str> {
+        match self {
+            KvFloor::F32
+            | KvFloor::Fp16
+            | KvFloor::Int8
+            | KvFloor::Fp8
+            | KvFloor::K8v4
+            | KvFloor::Nvfp4 => Some(self.value()),
+            KvFloor::Auto | KvFloor::NearLossless | KvFloor::Any => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,6 +326,14 @@ fn validate(opts: &FormOptions) -> Result<(Numbers, Pairs, Pairs), String> {
     }
     let pins = parse_pairs(&opts.pins, "Pin")?;
     let factors = parse_pairs(&opts.factors, "Factor")?;
+    if let Some(kv) = opts.min_kv.exact_value()
+        && let Some((_, pinned)) = pins.iter().find(|(name, _)| name == "kv")
+        && pinned != kv
+    {
+        return Err(format!(
+            "KV format {kv} conflicts with the kv={pinned} pin. Choose the same format in both places."
+        ));
+    }
     let numbers = Numbers {
         max_ctx: parse_u64_field("Max context", &opts.max_ctx, 0)?,
         parallel: parse_u64_field("Parallel streams", &opts.parallel, 0)?,
@@ -439,6 +458,11 @@ fn common_args(
     }
     for (name, value) in pins {
         push_value(args, "--pin", format!("{name}={value}"));
+    }
+    if let Some(kv) = opts.min_kv.exact_value()
+        && !pins.iter().any(|(name, _)| name == "kv")
+    {
+        push_value(args, "--pin", format!("kv={kv}"));
     }
     for (name, value) in factors {
         push_value(args, "--factor", format!("{name}={value}"));
@@ -1057,7 +1081,7 @@ mod tests {
     }
 
     #[test]
-    fn every_kv_floor_maps_to_min_kv_or_defaults_to_auto() {
+    fn explicit_kv_formats_are_pinned_and_categories_are_not() {
         let temp = Temp::new("kv");
         let model = write_model(&temp);
         let paths = run_paths(&temp);
@@ -1073,7 +1097,24 @@ mod tests {
                 Some(kv.value().to_string())
             };
             assert_eq!(flag_value(&args, "--min-kv"), expected, "{kv:?}");
+            assert_eq!(
+                flag_values(&args, "--pin"),
+                kv.exact_value()
+                    .map(|value| vec![format!("kv={value}")])
+                    .unwrap_or_default(),
+                "{kv:?}"
+            );
         }
+    }
+
+    #[test]
+    fn selected_kv_rejects_conflicting_advanced_pin() {
+        let opts = FormOptions {
+            min_kv: KvFloor::Int8,
+            pins: "kv=fp16".into(),
+            ..Default::default()
+        };
+        assert!(validate_options(&opts).unwrap_err().contains("conflicts"));
     }
 
     #[test]
@@ -1317,7 +1358,7 @@ mod tests {
             serve_port: String::new(),
             compare_config: String::new(),
             parallel: "4".into(),
-            min_kv: KvFloor::Fp8,
+            min_kv: KvFloor::Int8,
             target_tps: "90.5".into(),
             target_pp_tps: "4000".into(),
             target_ctx: "131072".into(),
@@ -1345,7 +1386,7 @@ mod tests {
         assert_eq!(flag_value(&args, "--use-case").as_deref(), Some("agents"));
         assert_eq!(flag_value(&args, "--max-ctx").as_deref(), Some("65536"));
         assert_eq!(flag_value(&args, "--parallel").as_deref(), Some("4"));
-        assert_eq!(flag_value(&args, "--min-kv").as_deref(), Some("fp8"));
+        assert_eq!(flag_value(&args, "--min-kv").as_deref(), Some("int8"));
         assert_eq!(flag_value(&args, "--target-tps").as_deref(), Some("90.5"));
         assert_eq!(
             flag_value(&args, "--target-pp-tps").as_deref(),
