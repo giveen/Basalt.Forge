@@ -6,6 +6,20 @@ Basalt Forge is a standalone desktop app for Linux and Windows. It finds a Basal
 
 Forge is a GUI with the optimizer built in. It uses the selected Basalt install for the engine, benchmark tools, metadata, and Python environment. It does not install Basalt, download models, or edit your active `basalt_config.json`. The optimizer source is bundled from Basalt PR #2756.
 
+## Start here
+
+| I want to... | Use this |
+| --- | --- |
+| Set up Forge for the first time | [Getting started](#getting-started) and [Choose the Basalt install](#1-choose-the-basalt-install) |
+| Get a fitting config without GPU benchmarks | **Instant profile** |
+| Inspect the planned search before using the GPU | **Preview plan** |
+| Benchmark profiles and save the best one | **Run optimizer** |
+| Compare Forge with a saved profile | [Reading the recommendation](#reading-the-recommendation) |
+| Review warnings and re-measure an unstable trial | **Rerun unstable trials** or **Rerun trial** |
+| Find an old profile, report or stopped run | **Profiles & runs** |
+
+Forge does not use the GPU for setup, plan previews or instant profiles. A live optimizer run asks for confirmation first.
+
 ## Getting started
 
 1. Open a successful [CI run](https://github.com/giveen/Basalt.Forge/actions/workflows/ci.yml) and download the artifact for your platform. Extract the ZIP.
@@ -19,11 +33,11 @@ To add the AppImage to your Linux applications menu, move it to a permanent loca
 
 Opening Forge again requests focus for the existing window. Only one copy can run per Forge data folder.
 
-![Basalt Forge Optimize screen](docs/screenshots/02-optimize.png)
+![Basalt Forge result page](docs/screenshots/08-optimized-result.png)
 
 ## Screenshots
 
-The screenshots use a demo Basalt install and demo model packs.
+The screenshots use a demo Basalt install and demo data. The result screenshots show how Forge presents a saved profile, trial warnings and selected-trial notes.
 
 ### First run: choose the Basalt install
 
@@ -41,9 +55,27 @@ The screenshots use a demo Basalt install and demo model packs.
 
 ![Settings screen](docs/screenshots/04-settings.png)
 
-### Runs history
+### Profiles & runs
 
-![Runs screen](docs/screenshots/05-runs.png)
+![Profiles and runs screen](docs/screenshots/05-runs.png)
+
+### Optimized profile result
+
+The result page shows the saved profile, speed comparison, alternatives and warnings. Select **Open report** for the standalone HTML report.
+
+![Optimized profile result](docs/screenshots/08-optimized-result.png)
+
+### Trial warnings and rerun controls
+
+Each warning has its own row. Use **Rerun unstable trials** in the header to re-measure all flagged trials, or **Rerun trial** on one row to re-measure that trial alone.
+
+![Trial warnings and rerun controls](docs/screenshots/09-result-warnings.png)
+
+### Selected-trial details
+
+Select any trial row to show its settings, warnings, wave measurements, prefill depths and repeat speeds below the table.
+
+![Selected trial details](docs/screenshots/10-selected-trial.png)
 
 ### Preview plan result
 
@@ -129,7 +161,8 @@ Forge stores its data in the operating system data folder under `Basalt Forge`:
 The folder contains:
 
 - `settings.json`: install path, Python override, models folder, model path, runs folder, and saved window position and size.
-- `recent-runs.json`: run history.
+- `recent-runs.json`: legacy run history index. Forge reads it when `recent-runs.history/` is missing.
+- `recent-runs.history/`: one run history record file per entry.
 - `runs/`: one folder per run.
 - `optimizer/`: extracted built-in optimizer files.
 - `forge.lock`: single-instance lock file.
@@ -204,7 +237,7 @@ The optimizer CLI accepts `--quick --use-case single --compare-config /path/to/p
 
 **Longest tested** compares successful benchmark trials. A single trial can also win Fastest and Balanced. Forge shows that trial once. For a longer serving context, choose the Max context goal and check the saved limit after benchmarking.
 
-Confidence is a heuristic. Clean measurements start at Medium. Three valid repetitions or a successful early stop with corroborating community data can raise it to High. A warning lowers it to Low. Forge flags missing or inconsistent measurements, throughput spread above 15%, large GPU clock changes and possible RAM spill. The HTML report lists individual trial warnings and retry reasons.
+Confidence is a heuristic. Clean measurements start at Medium. Three valid repetitions or a successful early stop with corroborating community data can raise it to High. A warning lowers it to Low. Forge flags missing or inconsistent measurements, throughput spread above 15%, large GPU clock changes and possible RAM spill. The result page and HTML report share the same pick cards, labels, trial warnings and retry reasons. The optimizer selects the picks and saves them to `summary.json` and the trial ledger. For an older run with no saved view, Forge rebuilds the display picks and notes from its saved trials.
 
 Spread is the fastest rate minus the slowest, divided by the median. Forge rounds the percentage to one decimal place for both retry decisions and warnings. For variable server trials with at least three scored batches, the warning also shows the first batch and the spread of the remaining batches. The first batch still counts toward the score. Diagnostic replay is excluded.
 
@@ -242,13 +275,15 @@ The **Run summary** shows **Install**, **Model**, **Goal**, **Mode**, **Depth**,
 
 For **Run optimizer**, Forge opens **Run the optimizer?** with **Cancel** and **Run optimizer** before it starts because the optimizer uses the GPU heavily. The **Running optimizer** page (sidebar **Current run**) shows **Elapsed**, **Trials**, **Best decode**, **Best prefill**, **Max context**, the **Trials** table (with **TTFT** for server trials), and **Output**.
 
-Select **Stop run** and confirm to stop the benchmark. Open **Profiles & runs → Details** to review completed trials, or select **Resume** to continue. Forge marks older measurements **Before resume** and explains when an unstable result needs another measurement. Total elapsed time adds recorded sessions and excludes pauses. For a stopped run, **Details** shows the trials saved in the ledger and display-only picks for the last goal.
+Select **Stop run** and confirm to stop the benchmark. Open **Profiles & runs → Details** to review completed trials, or select **Resume** to continue. Forge marks older measurements **Before resume** and explains when an unstable result needs another measurement. Total elapsed time adds recorded sessions and excludes pauses. For a stopped run, **Details** shows the trials saved in the ledger and picks from the last saved pick event.
+
+On a result, trial rows with warnings or an unstable measurement show **Rerun trial**. Use **Rerun unstable trials** in the result header to re-measure all flagged trials, or **Rerun trial** on one row to re-measure that trial alone. Forge resumes the same run, reruns only the selected configurations with the same settings, and writes a new summary and HTML report. Other rows stay read-only. The CLI equivalent is `--run --resume <run> --retry-flagged`, or add `--retry-trial <trial_id>` to select one trial.
 
 ### 7. Profiles & runs
 
 - **Plan preview** summarizes GPU modes, KV formats, context limits and the settings that differ between candidates. **Show technical details** reveals the sampling method, factor levels and raw configuration. **Run this plan** starts the confirmation flow if the model and settings still match.
 - **Instant profile** shows the engine check, saved profile and launch command.
-- **Optimized profile** groups the saved pick, alternatives and context estimates under **Why this profile**. **Decode** shows how fast the model generated tokens on a short prompt. **Prefill** shows how fast it processed input tokens. These speeds can change at the saved context limit. For concurrent streams, Forge highlights total throughput and median decode speed per stream. Select a trial for detailed measurements. **Open report** opens the standalone HTML report. Use **Show technical details** for the full saved configuration.
+- **Optimized profile** groups the saved pick, alternatives and context estimates under **Why this profile**. **Decode** shows how fast the model generated tokens on a short prompt. **Prefill** shows how fast it processed input tokens. These speeds can change at the saved context limit. For concurrent streams, Forge highlights total throughput and median decode speed per stream. **Open report** opens the standalone HTML report. Use **Show technical details** for the full saved configuration. Warning rows appear under each flagged trial in the table. Select any trial row to show its full settings, warnings, wave measurements, prefill depths and repeat speeds below the table.
 
 For results with a saved profile, select **Verify profile** to check the saved config with 3 short fixed prompts (code, prose, and chat). Forge starts `basalt serve --config <profile>`, sends the prompts with reasoning off, and shows decode t/s and TTFT for each prompt. Decode speed counts the tokens after the first token. The check does not change the run files.
 
@@ -258,7 +293,7 @@ The built-in optimizer sets `reasoning_effort: "none"` for raw speed trials and 
 
 Runs are grouped by model path, most recent first. Forge initially shows five runs per model. Select **Show older runs** to reveal up to 20 more at a time, or select a model heading to collapse or expand its runs.
 
-If the history index is damaged, Forge shows any entries it can recover and saves the original index as a timestamped `.bak` file before replacing it. This leaves the individual run folders intact.
+If a history record file is damaged, Forge keeps that file, shows any entries it can recover, and leaves the individual run folders intact. If the legacy `recent-runs.json` index is damaged, Forge leaves the original file in place and writes any recovered entries to the new record folder.
 
 **Delete** opens a confirmation for one entry. **Remove from history** keeps its files on disk. **Move to Trash** also removes the run folder, including any saved profile, report and logs. Update commands that point to that profile before moving it. Forge leaves the model pack alone. If the folder is missing, contains extra files (including leftover temporary files) or cannot be verified, only history removal is available.
 
@@ -278,9 +313,10 @@ Each run gets its own folder under the runs folder. Depending on the mode and op
 - `forge-result.json`: the JSON result returned by the optimizer
 - `forge-output.log`: captured optimizer output
 - `basalt_config.json`: the generated profile
-- `report.html`: the optimizer report for live runs
-- `summary.json`, `probe.json`, `baseline.json`: optimizer artifacts when written
-- the optimizer's trial ledger for resuming live runs
+- `report.html`: the standalone report with picks, trial notes, warnings and out-of-bounds levels
+- `summary.json`: results, shared `views` (picks, labels, trial notes), saved analysis for retries and pick data
+- `probe.json`, `baseline.json`: hardware and baseline data when written
+- `trials.jsonl`: the trial ledger with `RESULT` and `PICKS` events for resume, pick display and retries
 
 Forge writes its own JSON files atomically with a temporary file and rename.
 

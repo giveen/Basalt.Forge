@@ -67,6 +67,13 @@ pub const WINDOW_MIN_WIDTH: f32 = 960.0;
 pub const WINDOW_MIN_HEIGHT: f32 = 640.0;
 pub const WINDOW_MARGIN: f32 = 48.0;
 
+#[derive(Clone, Copy)]
+enum RunResume<'a> {
+    Continue,
+    RetryFlagged,
+    RetryTrial(&'a str),
+}
+
 pub struct Forge {
     pub s: ForgeState,
     pub inputs: HashMap<&'static str, Entity<Input>>,
@@ -847,27 +854,6 @@ impl Forge {
                 self.s.models_root = key;
                 cx.notify();
             }
-            AppEvent::TrialUpdate { run_id, trial } => {
-                if let Some(active) = self.s.active_run.as_mut()
-                    && active.id == run_id
-                {
-                    if let Some(existing) = active.live_trials.iter_mut().find(|t| t.id == trial.id)
-                    {
-                        let started_at = existing.started_at;
-                        let retry = existing.retry.take().or(trial.retry.clone());
-                        let anomalies = existing.anomalies || trial.anomalies;
-                        if trial.status != "RUNNING" {
-                            *existing = trial;
-                        }
-                        existing.started_at = started_at;
-                        existing.retry = retry;
-                        existing.anomalies = anomalies;
-                    } else {
-                        active.live_trials.push(trial);
-                    }
-                    cx.notify();
-                }
-            }
             AppEvent::Process { run_id, event } => {
                 if self.s.active_run.as_ref().map(|r| r.id.as_str()) != Some(run_id.as_str()) {
                     return;
@@ -1216,7 +1202,7 @@ impl Forge {
         };
         let log_path = Path::new(&request.run_dir).join("forge-output.log");
         let ledger = log_path.with_file_name("trials.jsonl");
-        let mut offset = fs::metadata(&ledger).map_or(0, |m| m.len());
+        let offset = fs::metadata(&ledger).map_or(0, |m| m.len());
         let live_trials = optimizer::prior_trials(&ledger, offset);
         let (tx, rx) = async_channel::unbounded::<ProcessEvent>();
         let control = match process::spawn_streaming(&program, &args, &root, tx, Some(log_path)) {
@@ -1238,28 +1224,6 @@ impl Forge {
         };
         let app_tx = self.events.clone();
         let run_id = request.id.clone();
-        if request.mode == Mode::Run {
-            let weak = std::sync::Arc::downgrade(&control);
-            let sender = app_tx.clone();
-            let id = run_id.clone();
-            // Some installs delay progress on stderr. Follow new ledger entries only.
-            std::thread::spawn(move || {
-                while weak.strong_count() > 0 {
-                    for trial in optimizer::live_trial_updates(&ledger, &mut offset) {
-                        if sender
-                            .send_blocking(AppEvent::TrialUpdate {
-                                run_id: id.clone(),
-                                trial,
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(750));
-                }
-            });
-        }
         std::thread::spawn(move || {
             while let Ok(event) = rx.recv_blocking() {
                 if app_tx
@@ -1338,6 +1302,30 @@ impl Forge {
     }
 
     pub fn resume_record(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_stopped_run(id, RunResume::Continue, window, cx);
+    }
+
+    pub fn rerun_trial(
+        &mut self,
+        id: &str,
+        trial_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_stopped_run(id, RunResume::RetryTrial(trial_id), window, cx);
+    }
+
+    pub fn rerun_flagged(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_stopped_run(id, RunResume::RetryFlagged, window, cx);
+    }
+
+    fn start_stopped_run(
+        &mut self,
+        id: &str,
+        resume: RunResume<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.clear_notice();
         if self.verify_control.is_some() {
             self.notice(
@@ -1366,7 +1354,10 @@ impl Forge {
             return;
         }
         if request.mode != Mode::Run {
-            self.notice("Only live optimizer runs can be resumed.", true);
+            self.notice(
+                "Only live optimizer runs can resume or re-measure trials.",
+                true,
+            );
             return;
         }
         if let Err(e) = install::check_resume_paths(
@@ -1377,7 +1368,14 @@ impl Forge {
             self.notice(e, true);
             return;
         }
-        let args = match optimizer::resume_args(&request) {
+        let args = match resume {
+            RunResume::Continue => optimizer::resume_args(&request),
+            RunResume::RetryFlagged => optimizer::retry_flagged_args(&request, None),
+            RunResume::RetryTrial(trial_id) => {
+                optimizer::retry_flagged_args(&request, Some(trial_id))
+            }
+        };
+        let args = match args {
             Ok(args) => args,
             Err(e) => {
                 self.notice(e, true);
@@ -1387,9 +1385,14 @@ impl Forge {
         let mut resume_request = request;
         resume_request.args = args;
         let now = chrono::Local::now().to_rfc3339();
+        let detail = match resume {
+            RunResume::Continue => "Resuming…".into(),
+            RunResume::RetryFlagged => "Re-measuring unstable trials…".into(),
+            RunResume::RetryTrial(trial_id) => format!("Re-measuring trial {trial_id}…"),
+        };
         if let Some(slot) = self.s.recent.iter_mut().find(|r| r.id == id) {
             slot.status = "running".into();
-            slot.detail = "Resuming…".into();
+            slot.detail = detail;
             slot.previous_secs = slot
                 .previous_secs
                 .saturating_add(slot.elapsed_secs.unwrap_or_default());
@@ -1458,18 +1461,18 @@ impl Forge {
             return;
         }
         self.history_saved(true);
-        if self
+        let removed_open = self
             .s
             .result
             .as_ref()
             .and_then(|r| r.record.as_ref())
-            .is_some_and(|r| r.id == id)
-        {
+            .is_some_and(|r| r.id == id);
+        if removed_open {
             self.s.result = None;
             self.s.selected_trial = None;
             self.reset_verify();
-            if self.s.page == Page::Result {
-                self.navigate(Page::Runs, window, cx);
+            if let Some(page) = crate::state::page_after_result_delete(self.s.page) {
+                self.navigate(page, window, cx);
             }
         }
         self.notice(

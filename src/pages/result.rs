@@ -1,6 +1,7 @@
 use crate::app::{Forge, json_pretty};
 use crate::optimizer::{
-    Mode, context_of, metric_key, rate_of, saved_pick, select_picks, ttft_ms_of,
+    Mode, card_warnings, context_of, has_anomalies, metric_key, picks_from_cards, rate_of,
+    ttft_ms_of,
 };
 use crate::settings::grouped_number;
 use crate::state::Page;
@@ -84,6 +85,7 @@ fn setting(key: &str, value: Option<&Value>) -> String {
         "adapt_every" => "Expert swaps".into(),
         "conversation_cache_mib" => "Conversation cache".into(),
         "no_prompt_split" => "Disable prompt splitting".into(),
+        "ple_io" => "PLE I/O".into(),
         other => other.replace('_', " "),
     };
     format!(
@@ -459,12 +461,13 @@ fn context_value(tokens: Option<u64>) -> String {
 fn grouped_picks<'a>(
     picks: &'a crate::optimizer::Picks,
     saved: Option<&str>,
+    titles: [&str; 3],
 ) -> Vec<(String, &'a Value, bool)> {
     let mut groups: Vec<(String, &Value, bool)> = Vec::new();
     for (key, title, trial) in [
-        ("fastest", "Fastest", &picks.fastest),
-        ("balanced", "Balanced", &picks.balanced),
-        ("max_context", "Longest tested", &picks.max_context),
+        ("fastest", titles[0], &picks.fastest),
+        ("balanced", titles[1], &picks.balanced),
+        ("max_context", titles[2], &picks.max_context),
     ] {
         let Some(trial) = trial else { continue };
         if let Some((labels, _, marked)) = groups.iter_mut().find(|(_, other, _)| *other == trial) {
@@ -476,6 +479,21 @@ fn grouped_picks<'a>(
         }
     }
     groups
+}
+
+fn result_has_anomalies(res: &crate::artifacts::ResultData) -> bool {
+    let any_in = |trials: &Value| {
+        trials
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(has_anomalies))
+    };
+    if res.outcome["trials"].is_array() {
+        return any_in(&res.outcome["trials"]);
+    }
+    if let Some(workloads) = res.summary["use_cases"].as_object() {
+        return workloads.values().any(any_in);
+    }
+    res.ledger.iter().any(has_anomalies)
 }
 
 fn speed_text(rate: f64) -> String {
@@ -562,15 +580,225 @@ fn pick_title(title: &str, single_context: bool) -> String {
         .join(" · ")
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ResultActions {
+    resume: bool,
+    verify: bool,
+    verifying: bool,
+    rerun_trial: bool,
+}
+
+fn result_actions(
+    mode: Mode,
+    status: &str,
+    has_record: bool,
+    active_run: bool,
+    verifying: bool,
+    can_verify: bool,
+    flagged: bool,
+) -> ResultActions {
+    let stopped = matches!(status, "cancelled" | "interrupted");
+    ResultActions {
+        resume: mode == Mode::Run && stopped && has_record && !active_run && !verifying,
+        verify: can_verify && !verifying,
+        verifying: can_verify && verifying,
+        rerun_trial: mode == Mode::Run && has_record && !active_run && !verifying && flagged,
+    }
+}
+
+fn anomaly_values(trial: &Value) -> Vec<String> {
+    let value_text = |value: &Value| -> Option<String> {
+        let text = match value {
+            Value::String(text) => text.clone(),
+            other => other.to_string().trim_matches('"').to_owned(),
+        };
+        (!text.is_empty()).then_some(text)
+    };
+    match trial.get("anomalies") {
+        Some(Value::Array(items)) => items.iter().filter_map(value_text).collect(),
+        Some(Value::Null) | None => Vec::new(),
+        Some(other) => value_text(other).into_iter().collect(),
+    }
+}
+
+fn warning_texts(trial: &Value) -> Vec<String> {
+    let mut warnings = anomaly_values(trial);
+    if let Some(reason) = trial
+        .get("retry_reason")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+    {
+        warnings.push(reason.to_owned());
+    }
+    warnings
+}
+
+fn legacy_pick_cards(trials: &[Value], metric: &str) -> Option<Value> {
+    let picks = crate::optimizer::select_picks(trials, metric);
+    if picks.fastest.is_none() && picks.balanced.is_none() && picks.max_context.is_none() {
+        return None;
+    }
+    let card = |title: &str, trial: Option<&Value>| -> Value {
+        match trial {
+            Some(trial) => serde_json::json!({
+                "trial_id": trial.get("trial_id").cloned().unwrap_or(Value::Null),
+                "title": title,
+                "warnings": warning_texts(trial),
+            }),
+            None => Value::Null,
+        }
+    };
+    Some(serde_json::json!({
+        "fastest": card("Fastest", picks.fastest.as_ref()),
+        "balanced": card("Balanced", picks.balanced.as_ref()),
+        "max_context": card("Longest tested", picks.max_context.as_ref()),
+    }))
+}
+
+fn pick_cards_for(
+    res: &crate::artifacts::ResultData,
+    use_case: &str,
+    trials: &[Value],
+) -> Option<Value> {
+    let has_pick = |cards: &Value| {
+        cards.as_object().is_some_and(|cards| {
+            ["fastest", "balanced", "max_context"]
+                .iter()
+                .any(|key| cards.get(*key).is_some_and(|entry| !entry.is_null()))
+        })
+    };
+    if let Some(cards) = res
+        .summary
+        .get("views")
+        .and_then(|views| views.get(use_case))
+        .and_then(|view| view.get("picks"))
+        && has_pick(cards)
+    {
+        return Some(cards.clone());
+    }
+    if let Some(cards) = res.ledger_picks.get(use_case)
+        && has_pick(cards)
+    {
+        return Some(cards.clone());
+    }
+    legacy_pick_cards(trials, metric_key(use_case))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TrialNote {
+    text: String,
+    warning: bool,
+}
+
+fn saved_trial_notes(
+    res: &crate::artifacts::ResultData,
+    use_case: &str,
+    trial: &Value,
+) -> Option<Vec<TrialNote>> {
+    let id = trial["trial_id"].as_str()?;
+    let raw = res
+        .summary
+        .get("views")?
+        .get(use_case)?
+        .get("trial_notes")?
+        .get(id)?
+        .as_array()?;
+    Some(
+        raw.iter()
+            .filter_map(|item| {
+                let text = item.get("text")?.as_str()?.to_owned();
+                Some(TrialNote {
+                    text,
+                    warning: item
+                        .get("warning")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn legacy_trial_notes(trial: &Value) -> Vec<TrialNote> {
+    let mut notes: Vec<TrialNote> = warning_texts(trial)
+        .into_iter()
+        .map(|text| TrialNote {
+            text,
+            warning: true,
+        })
+        .collect();
+    let mut add = |text: String| {
+        notes.push(TrialNote {
+            text,
+            warning: false,
+        });
+    };
+    if let Some(factor) = trial["refinement"]["factor"].as_str() {
+        add(format!(
+            "Changed {factor} from {}.",
+            compact_value(&trial["refinement"]["from"])
+        ));
+    }
+    if let Some(extra) = trial["extra_reps"].as_u64().filter(|value| *value > 0) {
+        add(format!("Added {extra} passes due to variation."));
+    }
+    if let Some(waves) = trial["waves"].as_array() {
+        for wave in waves {
+            let phase = match wave["phase"].as_str() {
+                Some("cold") => "First batch",
+                Some("warm") => "Warm, fresh input",
+                Some("replay") => "Replay (unscored)",
+                _ => "Fresh follow-up",
+            };
+            let hit = wave["cache_hit_pct"]
+                .as_f64()
+                .map_or_else(|| "unknown".into(), |n| format!("{n:.1}%"));
+            add(format!(
+                "{phase} · {} total t/s, {} t/s per stream, {} ms to first token, cache hit {hit}.",
+                compact_value(&wave["agg_tps"]),
+                compact_value(&wave["tg_tps"]),
+                compact_value(&wave["ttft_ms"])
+            ));
+        }
+    }
+    if let Some(depths) = trial["pp_by_depth"].as_object() {
+        let mut rows: Vec<_> = depths
+            .iter()
+            .filter_map(|(k, v)| Some((k.parse::<u64>().ok()?, v.as_f64()?)))
+            .collect();
+        rows.sort_by_key(|row| row.0);
+        if !rows.is_empty() {
+            add("Prefill ".to_owned()
+                + &rows
+                    .iter()
+                    .map(|(depth, rate)| format!("at {depth} tokens {rate:.2} t/s"))
+                    .collect::<Vec<_>>()
+                    .join(", "));
+        }
+    }
+    if let Some(repeat) = trial["repeat_tg_tps"].as_f64() {
+        add(format!(
+            "First pass {} t/s, repeat median {repeat:.2} t/s.",
+            compact_value(&trial["first_tg_tps"])
+        ));
+    }
+    notes
+}
+
 fn profile_summary(
     res: &crate::artifacts::ResultData,
+    use_case: &str,
     trials: &[Value],
     metric: &str,
     saved: bool,
     goal: &str,
 ) -> Option<Div> {
     let info = recommendation(res).filter(|_| res.status == "done");
-    let picks = select_picks(trials, metric);
+    let cards_value = pick_cards_for(res, use_case, trials);
+    let picks = cards_value
+        .as_ref()
+        .map(|cards| picks_from_cards(cards, trials))
+        .unwrap_or_default();
     if picks.fastest.is_none() && info.is_none() {
         return None;
     }
@@ -582,11 +810,25 @@ fn profile_summary(
     let saved_key = if saved {
         key("pick")
             .map(str::to_owned)
-            .or_else(|| saved_pick(trials, metric).map(|p| p.0))
+            .or_else(|| crate::optimizer::saved_pick(trials, metric).map(|pick| pick.0))
     } else {
         None
     };
-    let cards = grouped_picks(&picks, saved_key.as_deref());
+    let pick_titles = [
+        cards_value
+            .as_ref()
+            .and_then(|cards| cards["fastest"]["title"].as_str())
+            .unwrap_or("Fastest"),
+        cards_value
+            .as_ref()
+            .and_then(|cards| cards["balanced"]["title"].as_str())
+            .unwrap_or("Balanced"),
+        cards_value
+            .as_ref()
+            .and_then(|cards| cards["max_context"]["title"].as_str())
+            .unwrap_or("Longest tested"),
+    ];
+    let cards = grouped_picks(&picks, saved_key.as_deref(), pick_titles);
     let winner = match (saved, key("trial_id")) {
         (false, _) => None,
         (true, Some(id)) => trials
@@ -597,12 +839,16 @@ fn profile_summary(
             .find(|(_, _, marked)| *marked)
             .map(|(_, t, _)| *t),
     };
-    let single_context = picks.fastest.as_ref().is_some_and(|first| {
-        trials
-            .iter()
-            .filter(|t| t["status"] == "OK")
-            .all(|t| context_of(t) == context_of(first))
-    });
+    let single_context = res.summary["views"][use_case]["single_context"]
+        .as_bool()
+        .unwrap_or_else(|| {
+            picks.fastest.as_ref().is_some_and(|first| {
+                trials
+                    .iter()
+                    .filter(|t| t["status"] == "OK")
+                    .all(|t| context_of(t) == context_of(first))
+            })
+        });
     let mut header = row().w_full().gap(px(8.)).child(
         section_title(
             if saved {
@@ -730,12 +976,14 @@ fn profile_summary(
     } else if goal == "auto" {
         card = card.child(label("Auto saves the longest successful context if it reaches at least 97% of the balanced pick’s throughput. Otherwise it saves the balanced pick.", 12., MUTED));
     }
-    let picked_warning = !saved
-        && [&picks.fastest, &picks.balanced, &picks.max_context]
-            .into_iter()
-            .flatten()
-            .any(crate::optimizer::has_anomalies);
-    if picked_warning {
+    let picked_warning = cards_value
+        .as_ref()
+        .is_some_and(|cards| !card_warnings(cards).is_empty())
+        || cards.iter().any(|(_, trial, _)| has_anomalies(trial));
+    let other_pick_warning = cards
+        .iter()
+        .any(|(_, trial, _)| Some(*trial) != winner && has_anomalies(trial));
+    if picked_warning && (!saved || other_pick_warning) {
         card = card.child(label(
             "Some picks have measurement warnings. Check the trial table.",
             12.,
@@ -950,6 +1198,14 @@ impl Forge {
     ) -> Div {
         let metric = metric_key(&use_case);
         let server = metric == "agg_tps";
+        let stored_heading = self
+            .s
+            .result
+            .as_ref()
+            .and_then(|res| res.summary.get("views"))
+            .and_then(|views| views.get(&use_case))
+            .and_then(|view| view["labels"]["goal"].as_str())
+            .map(str::to_owned);
         let heading = if use_case == "single"
             && self
                 .s
@@ -960,11 +1216,36 @@ impl Forge {
         {
             "Auto · single-stream trials".to_string()
         } else {
-            crate::optimizer::Goal::ALL
-                .iter()
-                .find(|g| g.value() == use_case)
-                .map_or_else(|| use_case.clone(), |g| g.label().to_owned())
+            stored_heading.unwrap_or_else(|| {
+                crate::optimizer::Goal::ALL
+                    .iter()
+                    .find(|g| g.value() == use_case)
+                    .map_or_else(|| use_case.clone(), |g| g.label().to_owned())
+            })
         };
+        let (rerun_id, can_rerun) = self
+            .s
+            .result
+            .as_ref()
+            .and_then(|res| {
+                let record = res.record.as_ref()?;
+                let mode = res
+                    .request
+                    .as_ref()
+                    .map(|request| request.mode)
+                    .unwrap_or_else(|| Mode::parse(&record.mode));
+                let actions = result_actions(
+                    mode,
+                    &res.status,
+                    true,
+                    self.s.active_run.is_some(),
+                    self.verify_running(),
+                    false,
+                    true,
+                );
+                Some((record.id.clone(), actions.rerun_trial))
+            })
+            .map_or((None, false), |(id, allowed)| (Some(id), allowed));
         let mut group = panel().child(section_title(
             heading,
             if server {
@@ -1077,26 +1358,45 @@ impl Forge {
             if trial["earlier"] == true {
                 table = table.child(label(format!("{id} · Before resume"), 12., SOFT).px(px(6.)));
             }
-            if let Some(reason) = trial["retry_reason"].as_str() {
-                table = table.child(label(reason.to_owned(), 12., AMBER).w_full().px(px(6.)));
-            }
-            if crate::optimizer::has_anomalies(trial) {
-                let text = trial["anomalies"]
-                    .as_array()
-                    .map(|notes| {
-                        notes
-                            .iter()
-                            .filter_map(|value| value.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" · ")
-                    })
-                    .filter(|text| !text.is_empty())
-                    .unwrap_or_else(|| "Measurement warning".into());
-                table = table.child(
+            let saved_notes = self
+                .s
+                .result
+                .as_ref()
+                .and_then(|res| saved_trial_notes(res, &use_case, trial));
+            let error_text = trial["error"].as_str().filter(|text| !text.is_empty());
+            let warnings: Vec<String> = match &saved_notes {
+                Some(notes) => notes
+                    .iter()
+                    .filter(|note| note.warning && error_text != Some(note.text.as_str()))
+                    .map(|note| note.text.clone())
+                    .collect(),
+                None => warning_texts(trial),
+            };
+            let mut rerun_added = false;
+            for text in warnings {
+                let mut warning_row = row().w_full().items_center().gap(px(8.)).px(px(6.)).child(
                     label(format!("{id} · {text}"), 12., AMBER)
-                        .w_full()
-                        .px(px(6.)),
+                        .flex_1()
+                        .min_w_0(),
                 );
+                if !rerun_added
+                    && has_anomalies(trial)
+                    && can_rerun
+                    && let Some(record_id) = &rerun_id
+                {
+                    let record_id = record_id.clone();
+                    let trial_id = id.clone();
+                    warning_row = warning_row.child(action(
+                        cx,
+                        SharedString::from(format!("rerun-trial-{group_index}-{row_index}")),
+                        secondary_button("Rerun trial").flex_none(),
+                        move |ui, window, cx| {
+                            ui.rerun_trial(&record_id, &trial_id, window, cx);
+                        },
+                    ));
+                    rerun_added = true;
+                }
+                table = table.child(warning_row);
             }
             if let Some(bytes) = trial["spill_bytes"].as_u64().filter(|n| *n > 0) {
                 table = table.child(label(
@@ -1256,6 +1556,15 @@ impl Forge {
         let profile_path = res.config_path.as_ref().filter(|_| res.status == "done");
         let can_verify = profile_path.is_some_and(|path| path.is_file()) && res.request.is_some();
         let verifying = self.verify_running();
+        let actions = result_actions(
+            mode,
+            &res.status,
+            res.record.is_some(),
+            self.s.active_run.is_some(),
+            verifying,
+            can_verify,
+            result_has_anomalies(res),
+        );
         let mut header_actions = row().gap(px(8.));
         if mode == Mode::Plan
             && res.status == "done"
@@ -1276,10 +1585,7 @@ impl Forge {
                 },
             ));
         }
-        if mode == Mode::Run
-            && matches!(res.status.as_str(), "cancelled" | "interrupted")
-            && self.s.active_run.is_none()
-            && !verifying
+        if actions.resume
             && let Some(record) = &res.record
         {
             let id = record.id.clone();
@@ -1290,7 +1596,18 @@ impl Forge {
                 move |ui, window, cx| ui.resume_record(&id, window, cx),
             ));
         }
-        if can_verify && !verifying {
+        if actions.rerun_trial
+            && let Some(record) = &res.record
+        {
+            let id = record.id.clone();
+            header_actions = header_actions.child(action(
+                cx,
+                "result-retry-flagged",
+                secondary_button("Rerun unstable trials"),
+                move |ui, window, cx| ui.rerun_flagged(&id, window, cx),
+            ));
+        }
+        if actions.verify {
             header_actions = header_actions.child(action(
                 cx,
                 "result-verify",
@@ -1308,7 +1625,7 @@ impl Forge {
                 ),
                 |ui, _, cx| ui.verify_profile(cx),
             ));
-        } else if can_verify {
+        } else if actions.verifying {
             header_actions = header_actions.child(disabled_button("Verifying profile…"));
         }
         header_actions = header_actions
@@ -1463,11 +1780,16 @@ impl Forge {
                     }
                 }
 
-                let (metric, trials) = groups.last().map_or(("tg_tps", &[][..]), |(uc, trials)| {
-                    (metric_key(uc), trials.as_slice())
+                let mut summary = groups.last().and_then(|(uc, trials)| {
+                    profile_summary(
+                        res,
+                        uc,
+                        trials,
+                        metric_key(uc),
+                        profile_path.is_some(),
+                        &goal,
+                    )
                 });
-                let mut summary =
-                    profile_summary(res, trials, metric, profile_path.is_some(), &goal);
                 if summary.is_none() {
                     // A stopped run has no summary. Show display-only picks from the ledger.
                     let mut merged = groups.clone();
@@ -1475,6 +1797,7 @@ impl Forge {
                     if let Some((uc, trials)) = merged.last() {
                         summary = profile_summary(
                             res,
+                            uc,
                             trials,
                             metric_key(uc),
                             profile_path.is_some(),
@@ -1672,6 +1995,15 @@ impl Forge {
                         .cloned()
                         .unwrap_or_else(|| trial.clone());
                     let failure = trial["error"].as_str().unwrap_or("").to_string();
+                    let notes: Vec<TrialNote> = self
+                        .s
+                        .result
+                        .as_ref()
+                        .and_then(|res| saved_trial_notes(res, uc, trial))
+                        .unwrap_or_else(|| legacy_trial_notes(trial))
+                        .into_iter()
+                        .filter(|note| failure.is_empty() || note.text != failure)
+                        .collect();
                     body = body.child(
                         panel()
                             .child(section_title(
@@ -1696,44 +2028,12 @@ impl Forge {
                                     },
                                 ))
                             })
-                            .when_some(trial["pp_by_depth"].as_object(), |d, depths| {
-                                let mut rows: Vec<_> = depths
-                                    .iter()
-                                    .filter_map(|(k, v)| {
-                                        Some((k.parse::<u64>().ok()?, v.as_f64()?))
-                                    })
-                                    .collect();
-                                rows.sort_by_key(|row| row.0);
-                                d.children(rows.into_iter().map(|(depth, rate)| {
-                                    summary_line("Prefill", format!("pp{depth} · {rate:.2} t/s"))
+                            .when_some((!notes.is_empty()).then_some(notes), |d, notes| {
+                                d.children(notes.into_iter().map(|note| {
+                                    label(note.text, 13., if note.warning { AMBER } else { SOFT })
+                                        .w_full()
+                                        .min_w_0()
                                 }))
-                            })
-                    .when_some(trial["refinement"]["factor"].as_str(), |d, factor| {
-                        d.child(summary_line("Refinement", format!("Changed {factor} from {}", compact_value(&trial["refinement"]["from"]))))
-                    })
-                    .when_some(trial["extra_reps"].as_u64().filter(|v| *v > 0), |d, extra| {
-                        d.child(summary_line("Additional passes", format!("{extra} due to speed variation")))
-                    })
-                    .when_some(trial["waves"].as_array(), |d, waves| {
-                        d.children(waves.iter().map(|wave| {
-                            let phase = match wave["phase"].as_str() {
-                                Some("cold") => "First batch",
-                                Some("replay") => "Replay (unscored)",
-                                _ => "Fresh follow-up",
-                            };
-                            let hit = wave["cache_hit_pct"].as_f64().map_or_else(|| "unknown".into(), |n| format!("{n:.1}%"));
-                            summary_line(phase, format!("{} t/s total · {} t/s per stream · {} ms to first token · cache hit {hit}",
-                                compact_value(&wave["agg_tps"]), compact_value(&wave["tg_tps"]), compact_value(&wave["ttft_ms"])))
-                        }))
-                    })
-                    .when_some(trial["repeat_tg_tps"].as_f64(), |d, repeat| {
-                                d.child(summary_line(
-                                    "First pass / repeat median",
-                                    format!(
-                                        "{} / {repeat:.2} t/s",
-                                        compact_value(&trial["first_tg_tps"])
-                                    ),
-                                ))
                             })
                             .child(config_json_block(&config, 220., "selected-trial-json")),
                     );
@@ -2164,6 +2464,7 @@ mod tests {
             ]
         );
         assert_eq!(super::grouped_number(1048576), "1,048,576");
+        assert_eq!(super::setting("ple_io", Some(&json!("ram"))), "PLE I/O ram");
     }
 
     #[test]
@@ -2269,12 +2570,169 @@ mod tests {
 
     #[test]
     fn tied_picks_keep_one_saved_card() {
-        let trial = json!({"status":"OK","context":16384,"tg_tps":232.7});
-        let picks = super::select_picks(&[trial], "tg_tps");
-        let cards = super::grouped_picks(&picks, Some("max_context"));
+        let trial = json!({"trial_id":"t1","status":"OK","context":16384,"tg_tps":232.7});
+        let cards = json!({
+            "fastest": {"trial_id": "t1", "title": "Fastest", "warnings": []},
+            "balanced": {"trial_id": "t1", "title": "Balanced", "warnings": []},
+            "max_context": {"trial_id": "t1", "title": "Longest tested", "warnings": []}
+        });
+        let picks = crate::optimizer::picks_from_cards(&cards, &[trial]);
+        let cards = super::grouped_picks(
+            &picks,
+            Some("max_context"),
+            ["Fastest", "Balanced", "Longest tested"],
+        );
         assert_eq!(cards.len(), 1);
         assert!(cards[0].2);
         assert_eq!(cards[0].1["context"], 16384);
+    }
+
+    #[test]
+    fn saved_runs_use_summary_picks_and_stopped_runs_fall_back_to_ledger_picks() {
+        let mut res = ResultData {
+            ledger_picks: json!({"single": {
+                "fastest": {"trial_id": "t1", "warnings": []},
+                "balanced": null,
+                "max_context": null
+            }}),
+            ..Default::default()
+        };
+        let no_trials: Vec<serde_json::Value> = Vec::new();
+        assert_eq!(
+            super::pick_cards_for(&res, "single", &no_trials).unwrap()["fastest"]["trial_id"],
+            "t1"
+        );
+        res.summary = json!({"views": {"single": {"picks": {
+            "fastest": {"trial_id": "t2", "warnings": []},
+            "balanced": null,
+            "max_context": null
+        }}}});
+        assert_eq!(
+            super::pick_cards_for(&res, "single", &no_trials).unwrap()["fastest"]["trial_id"],
+            "t2"
+        );
+        assert!(super::pick_cards_for(&res, "agents", &no_trials).is_none());
+    }
+
+    #[test]
+    fn old_runs_fall_back_to_pick_cards_from_trials() {
+        let trials = vec![
+            json!({"trial_id":"t1","status":"OK","tg_tps":120.0,"context":65536,"config":{"kv":"int8"}}),
+            json!({"trial_id":"t2","status":"OK","tg_tps":90.0,"context":131072,"config":{"kv":"fp16"},"anomalies":["Noisy"]}),
+        ];
+        let mut res = ResultData::default();
+        let cards = super::pick_cards_for(&res, "single", &trials).unwrap();
+        assert_eq!(cards["fastest"]["trial_id"], "t1");
+        assert_eq!(cards["fastest"]["title"], "Fastest");
+        assert_eq!(cards["balanced"]["trial_id"], "t1");
+        assert_eq!(cards["max_context"]["trial_id"], "t2");
+        assert_eq!(cards["max_context"]["warnings"], json!(["Noisy"]));
+        let picks = crate::optimizer::picks_from_cards(&cards, &trials);
+        assert_eq!(picks.fastest.unwrap()["trial_id"], "t1");
+
+        // Empty saved cards still fall back for an older run.
+        res.summary = json!({"views": {"single": {"picks": {
+            "fastest": null, "balanced": null, "max_context": null
+        }}}});
+        assert_eq!(
+            super::pick_cards_for(&res, "single", &trials).unwrap()["fastest"]["trial_id"],
+            "t1"
+        );
+    }
+
+    #[test]
+    fn result_page_reads_shared_trial_notes_from_saved_view() {
+        let res = ResultData {
+            summary: json!({"views": {"multi-user": {"trial_notes": {"t2": [
+                {"text": "Throughput varied by 40%.", "warning": true},
+                {"text": "Replay (unscored) · 1.0 total t/s.", "warning": false}
+            ]}}}}),
+            ..Default::default()
+        };
+        let trial = json!({"trial_id": "t2"});
+        let notes = super::saved_trial_notes(&res, "multi-user", &trial).unwrap();
+        assert_eq!(
+            notes,
+            vec![
+                super::TrialNote {
+                    text: "Throughput varied by 40%.".into(),
+                    warning: true
+                },
+                super::TrialNote {
+                    text: "Replay (unscored) · 1.0 total t/s.".into(),
+                    warning: false
+                }
+            ]
+        );
+        assert!(super::saved_trial_notes(&res, "single", &trial).is_none());
+        assert!(super::saved_trial_notes(&res, "multi-user", &json!({"trial_id": "t3"})).is_none());
+    }
+
+    #[test]
+    fn flagged_detection_prefers_saved_trials_over_old_ledger_rows() {
+        let mut res = crate::artifacts::ResultData {
+            ledger: vec![json!({"status":"OK","anomalies":["Old noise"]})],
+            ..Default::default()
+        };
+        assert!(super::result_has_anomalies(&res));
+        res.summary = json!({"use_cases": {"single": [
+            {"status":"OK","anomalies":["Retried noise"]},
+            {"status":"OK"}
+        ]}});
+        assert!(super::result_has_anomalies(&res));
+        res.outcome = json!({"trials": [{"status":"OK"}]});
+        assert!(!super::result_has_anomalies(&res));
+    }
+
+    #[test]
+    fn action_state_gates_resume_verify_and_trial_rerun() {
+        let stopped = super::result_actions(
+            crate::optimizer::Mode::Run,
+            "cancelled",
+            true,
+            false,
+            false,
+            true,
+            true,
+        );
+        assert!(stopped.resume);
+        assert!(stopped.verify);
+        assert!(stopped.rerun_trial);
+        let busy = super::result_actions(
+            crate::optimizer::Mode::Run,
+            "cancelled",
+            true,
+            true,
+            true,
+            true,
+            true,
+        );
+        assert!(!busy.resume);
+        assert!(!busy.verify);
+        assert!(busy.verifying);
+        assert!(!busy.rerun_trial);
+        let done = super::result_actions(
+            crate::optimizer::Mode::Run,
+            "done",
+            true,
+            false,
+            false,
+            true,
+            true,
+        );
+        assert!(!done.resume);
+        assert!(done.rerun_trial);
+        let plan = super::result_actions(
+            crate::optimizer::Mode::Plan,
+            "done",
+            true,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert!(!plan.resume);
+        assert!(!plan.rerun_trial);
     }
     use crate::artifacts::ResultData;
     use serde_json::json;

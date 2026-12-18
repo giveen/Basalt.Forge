@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import socket
 import subprocess
@@ -12,10 +13,13 @@ import time
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from .baselines import comparable_reference, match_baseline
 from .doe import (
     ARRAYS,
+    MainEffect,
+    MorrisEffect,
     analyze_morris,
     detect_out_of_bounds,
     generate_morris_design,
@@ -41,7 +45,15 @@ from .factors import (
     resolve_model_max_context,
 )
 from .probe import context_limits, get_largest_context, mode_plan, probe_system, probe_system_summary
-from .report import describe_selection, format_terminal_report, select_picks, write_basalt_config, write_html_report
+from .report import (
+    build_result_view,
+    describe_selection,
+    format_terminal_report,
+    select_picks,
+    select_retry_targets,
+    write_basalt_config,
+    write_html_report,
+)
 from .state import MeasurementCache, TrialLedger
 
 
@@ -367,6 +379,10 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-fit-prune", action="store_true")
     ap.add_argument("--out", default="")
     ap.add_argument("--resume", default="")
+    ap.add_argument("--retry-flagged", action="store_true",
+                    help="Re-measure only trials with measurement warnings in the existing ledger")
+    ap.add_argument("--retry-trial", action="append", default=[],
+                    help="Limit the flagged-trial re-measurement to this trial id")
     ap.add_argument("--html", default="")
     ap.add_argument("--config-out", default="")
     ap.add_argument("--json", action="store_true")
@@ -382,6 +398,49 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _host_memory_failed(trials):
     return any(HOST_MEMORY_ERROR.search(str(t.get("error", ""))) for t in trials)
+
+
+def _load_effects(raw: Any) -> list[MainEffect]:
+    effects: list[MainEffect] = []
+    if not isinstance(raw, list):
+        return effects
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("factor"), str):
+            continue
+        means = item.get("level_means")
+        if not isinstance(means, dict):
+            continue
+        try:
+            level_means = {str(k): float(v) for k, v in means.items()}
+            delta = float(item.get("delta", 0))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(delta) or not all(math.isfinite(v) for v in level_means.values()):
+            continue
+        effects.append(MainEffect(factor=item["factor"], level_means=level_means,
+                                  delta=delta, best_level=item.get("best_level")))
+    return effects
+
+
+def _load_morris(raw: Any) -> list[MorrisEffect]:
+    effects: list[MorrisEffect] = []
+    if not isinstance(raw, list):
+        return effects
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("factor"), str):
+            continue
+        try:
+            mu_star = float(item["mu_star"])
+            mu = float(item["mu"])
+            sigma = float(item["sigma"])
+            n_effects = int(item.get("n_effects", 0))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not all(math.isfinite(v) for v in (mu_star, mu, sigma)):
+            continue
+        effects.append(MorrisEffect(factor=item["factor"], mu_star=mu_star, mu=mu,
+                                    sigma=sigma, n_effects=n_effects))
+    return effects
 
 
 def _comparison_candidate(path, model, anchor, probe, pins):
@@ -808,21 +867,55 @@ def main(argv: list[str] | None = None) -> int:
     ceiling_info = None
     trial_counter = 0
 
-    def execute_cfg(cfg: dict[str, Any], uc: Any, context: dict[str, Any], *, confirm=False) -> dict[str, Any]:
+    def context_for(uc: Any) -> dict[str, Any]:
+        return {
+            "measurement_version": 2,
+            "fingerprint": fingerprint,
+            "workload": asdict(uc),
+            "model": resolved_model,
+            "use_case": uc.name,
+            "driver": uc.driver,
+            "fixtures": uc.fixtures,
+            "reps": reps,
+            "parallel": a.parallel or None,
+            "min_tgs": a.min_tgs,
+            "timeout": a.timeout,
+            "engine_bin": engine_bin,
+            "bench_bin": bench_bin,
+            "community_dir": community_dir,
+            "min_kv": a.min_kv,
+            "include_experimental": a.include_experimental,
+            "allow_lossy": a.allow_lossy,
+            "max_ctx": a.max_ctx,
+            "max_levels": max_levels,
+            "no_fit_prune": a.no_fit_prune,
+            "factor_overrides": factor_overrides,
+            "pins": pins,
+        }
+
+    def refresh_picks(uc: Any) -> None:
+        current = [row for row in ledger.all_results() if row.get("use_case") == uc.name]
+        view = build_result_view(current, uc.objective, use_case=uc.name)
+        ledger.record_picks(uc.name, uc.objective, view["picks"])
+
+    def execute_cfg(cfg: dict[str, Any], uc: Any, context: dict[str, Any], *,
+                    confirm=False, retry_key="") -> dict[str, Any]:
         nonlocal trial_counter
         if not (a.compare_config or a.isolate):
             cfg = _size_context(cfg, probe, uc, a)
         if probe.pack.has_vision and "vision" not in cfg:
             cfg = {"media_cache": True, **cfg, "vision": "dynamic"}
-        ckey = config_key({"config": cfg, "context": context})
+        ckey = retry_key or config_key({"config": cfg, "context": context})
         existing = ledger.get(ckey)
         if (not a.compare_config and not a.isolate and not confirm and existing is not None and existing.get("status") == "OK"
                 and not existing.get("anomalies")):
+            refresh_picks(uc)
             return existing
 
         trial_counter += 1
         tid = f"t{offset + trial_counter:03d}"
-        if fit_cache is not None:
+        retrying = bool(confirm and (a.retry_flagged or a.retry_trial))
+        if fit_cache is not None and not retrying:
             fv = fit_cache.check(cfg)
             if not fv.ok:
                 rec = {
@@ -837,30 +930,37 @@ def main(argv: list[str] | None = None) -> int:
                     "error": fv.why or "fit_pruner rejected",
                 }
                 ledger.record_result(rec)
+                refresh_picks(uc)
                 print(f"[{tid}] SKIP_PRED tg=0 pp=0 ctx={rec['context']} (0s) · {rec['error']}",
                       file=sys.stderr if a.json else sys.stdout, flush=True)
                 return rec
 
         res = None if confirm or a.compare_config or a.isolate else cache.get(ckey, uc)
         retry_reason = ""
-        if (res is None and existing and existing.get("anomalies") and not confirm
-                and not a.compare_config and not a.isolate):
-            retry_reason = f"Re-measuring {existing['trial_id']} as {tid}. {existing['anomalies'][0]}"
+        if (res is None and existing and existing.get("anomalies")
+                and (not confirm or retrying)):
+            note = existing.get("anomalies")
+            first_note = str(note[0]) if isinstance(note, list) and note else str(note)
+            retry_reason = f"Re-measuring {existing['trial_id']} as {tid}. {first_note}"
             print(retry_reason, file=sys.stderr, flush=True)
+        retry_field = f" retry={quote(retry_reason, safe='')}" if retry_reason else ""
         ledger.record_pending(tid, ckey, cfg, retry_reason)
         if res is not None:
             print(f"Reusing a matching measurement for {tid}.", file=sys.stderr)
         elif uc.driver == "server":
-            print(f"[{tid}] RUNNING tg=0 pp=0 ctx={cfg.get('max_context') or 0} (0s)", file=sys.stderr, flush=True)
+            print(f"[{tid}] RUNNING tg=0 pp=0 ctx={cfg.get('max_context') or 0} (0s){retry_field}", file=sys.stderr, flush=True)
             res = run_server_trial(
                 engine_bin, resolved_model, cfg, probe, uc,
                 parallel=a.parallel or None, reps=reps, timeout_s=a.timeout, min_tgs=a.min_tgs,
             )
         else:
-            print(f"[{tid}] RUNNING tg=0 pp=0 ctx={cfg.get('max_context') or 0} (0s)", file=sys.stderr, flush=True)
+            print(f"[{tid}] RUNNING tg=0 pp=0 ctx={cfg.get('max_context') or 0} (0s){retry_field}", file=sys.stderr, flush=True)
             res = run_bench_trial(
                 bench_bin, resolved_model, cfg, probe, uc,
-                contender_tps=max((t["tg_tps"] for t in uc_trials if t["status"] == "OK"), default=0.0),
+                contender_tps=max((float(t.get("tg_tps") or 0.0)
+                                   for t in ledger.all_results()
+                                   if t.get("use_case") == uc.name and t.get("status") == "OK"),
+                                  default=0.0),
                 reps=reps, timeout_s=a.timeout, min_tgs=a.min_tgs, trial_id=tid if a.json else "",
             )
         if uc.driver == "bench" and res.get("status") == "OK":
@@ -871,15 +971,161 @@ def main(argv: list[str] | None = None) -> int:
         if retry_reason:
             rec["retry_reason"] = retry_reason
         ledger.record_result(rec)
+        refresh_picks(uc)
         metrics = f" ttft={rec['ttft_ms']:.1f}ms" if rec.get("ttft_ms") is not None else ""
         if a.json and rec.get("agg_tps"):
             metrics += f" agg={rec['agg_tps']:.2f}"
         depths = " depths=" + json.dumps(rec["pp_by_depth"], separators=(",", ":")) if a.json and rec.get("pp_by_depth") else ""
+        warn_field = (" warnings=" + quote(json.dumps(rec.get("anomalies") or [], separators=(",", ":")), safe="")
+                      if rec.get("anomalies") else "")
         print(
-            f"[{tid}] {rec['status']} tg={rec.get('tg_tps', 0.0):.1f} pp={rec.get('pp_tps', 0.0):.1f} ctx={rec.get('context', 0)} ({rec.get('elapsed_s', 0)}s){metrics}{depths}" + (f" · {rec['error']}" if rec.get("error") else ""),
+            f"[{tid}] {rec['status']} tg={rec.get('tg_tps', 0.0):.1f} pp={rec.get('pp_tps', 0.0):.1f} ctx={rec.get('context', 0)} ({rec.get('elapsed_s', 0)}s){metrics}{depths}{retry_field}{warn_field}" + (f" · {rec['error']}" if rec.get("error") else ""),
             file=sys.stderr if a.json else sys.stdout,
         )
         return rec
+
+    def objective_for(name: str) -> str:
+        return "agg_tps" if name in ("agents", "multi-user") else "tg_tps"
+
+    def finalize(uc_final, final_trials, effects_last, morris_last, ceiling_info, oob_final):
+        report_txt = format_terminal_report(
+            probe, baseline, final_trials, effects_last, morris_last, oob_final,
+            engine_bin=engine_bin, model_path=resolved_model,
+            metric_key=uc_final.objective, ceiling_info=ceiling_info,
+        )
+        picks = select_picks(final_trials, metric_key=uc_final.objective)
+        best = picks.get("balanced") or picks.get("fastest")
+        reason = "Highest measured throughput among eligible profiles."
+        mc_pick = picks.get("max_context")
+        if mc_pick and uc_final.name == "max-context":
+            best = mc_pick
+            reason = "Largest successful measured context, using throughput to break ties."
+        elif best and mc_pick and float(mc_pick.get(uc_final.objective, 0) or 0) >= float(best.get(uc_final.objective, 0) or 0) * 0.97:
+            if mc_pick is not best:
+                reason = "Largest measured context within 3% of the balanced profile's throughput."
+            best = mc_pick
+        if a.compare_config and best:
+            other = next((t for t in final_trials if t is not best and t["status"] == "OK"), None)
+            name = "Saved profile" if best["config"].get("source") == "saved" else "Forge"
+            reason = (f"{name} selected at {best['tg_tps']:.2f} vs {other['tg_tps']:.2f} t/s "
+                      f"at {best['context']} tokens. Requested repetitions per profile: {reps}."
+                      if other else f"{name} was the only successful trial. No speed comparison is available.")
+        cfg_path: Path | None = None
+        recommendation = None
+        publish_errors = []
+        if a.isolate and best:
+            pair = [t for t in final_trials if t["status"] == "OK"]
+            if len(pair) == 2:
+                first, second = pair
+                left, right = (("One GPU", "Peer GPUs") if a.isolate == "gpu"
+                               else (f"Spec {first['config']['spec']}", "Spec off"))
+                rate_a, rate_b = first[uc_final.objective], second[uc_final.objective]
+                reason += (f" {left} {rate_a:.1f} t/s vs {right} {rate_b:.1f} t/s."
+                           f" {right} changed throughput by {(rate_b / rate_a - 1) * 100:+.1f}%."
+                           if rate_a > 0 else " No measurable comparison.")
+                if any(t.get("anomalies") for t in pair):
+                    reason += " Measurements varied. Retest before relying on this difference."
+            else:
+                reason += " Only one configuration passed. No speed comparison is available."
+        if best:
+            cfg_path = _publish_config(engine_bin, a.config_out or (out_dir / "basalt_config.json"),
+                                       best["config"], resolved_model, probe, a.serve_port, publish_errors)
+            if cfg_path:
+                recommendation = describe_selection(best, probe, baseline, reason)
+                recommendation["pick"] = "max_context" if best is mc_pick else "balanced"
+        views = {
+            name: build_result_view(rows, objective_for(name), use_case=name)
+            for name, rows in trials_by_uc.items()
+        }
+        views[uc_final.name] = build_result_view(
+            final_trials, uc_final.objective, recommendation, use_case=uc_final.name,
+        )
+        html_path = Path(a.html) if a.html else (out_dir / "report.html")
+        write_html_report(html_path, probe, baseline, final_trials, effects_last,
+                          metric_key=uc_final.objective, recommendation=recommendation,
+                          view=views[uc_final.name], oob=oob_final)
+        outcome = {"trials": all_trials, "ceiling": ceiling_info, "recommendation": recommendation,
+                   "valid": bool(cfg_path), "config_path": str(cfg_path) if cfg_path else None,
+                   "html_path": str(html_path)}
+        if not cfg_path:
+            if best:
+                outcome["error"] = publish_errors[0] if publish_errors else "Profile validation failed."
+            else:
+                failures = [t for t in reversed(final_trials) if t.get("error")]
+                cause = next((t for t in failures if t["status"] != "SKIP_PRED"), None)
+                cause = cause or next(iter(failures), None)
+                outcome["error"] = "No successful benchmark trials."
+                if cause:
+                    outcome["error"] += f" [{cause['trial_id']}] {cause['error']}"
+            print(outcome["error"], file=sys.stderr)
+        ledger.save_json("summary.json", {
+            **outcome, "use_cases": trials_by_uc, "views": views,
+            "analysis_use_case": uc_final.name,
+            "effects": [asdict(e) for e in effects_last],
+            "morris": [asdict(m) for m in morris_last],
+            "out_of_bounds": oob_final,
+        })
+
+        if a.json:
+            print(json.dumps(outcome, indent=2))
+        else:
+            print(report_txt)
+            if cfg_path:
+                print(recommendation["reason"], "Confidence:", recommendation["confidence"])
+                print(f"Saved config: {cfg_path}")
+                print(f"Saved report: {html_path}")
+                print(f"Start serving with:\n  {engine_bin} serve --config {cfg_path}")
+        return 0 if cfg_path else 1
+
+    if a.retry_flagged or a.retry_trial:
+        target_names = set(uc_names)
+        targets = select_retry_targets(
+            [row for row in previous if row.get("use_case") in target_names],
+            only_ids=a.retry_trial or None,
+        )
+        if not targets:
+            print("No flagged trials need a new measurement.", file=sys.stderr if a.json else sys.stdout)
+            if a.json:
+                summary_path = out_dir / "summary.json"
+                if summary_path.is_file():
+                    print(summary_path.read_text(encoding="utf-8"))
+            return 0
+        for row in targets:
+            uc = workload(str(row.get("use_case")))
+            execute_cfg(dict(row["config"]), uc, context_for(uc), confirm=True,
+                        retry_key=str(row.get("config_key") or ""))
+        current = ledger.all_results()
+        for name in uc_names:
+            rows = [t for t in current if t.get("use_case") == name]
+            if rows:
+                trials_by_uc[name] = rows
+        uc_final = workload(uc_names[-1])
+        if not trials_by_uc.get(uc_final.name):
+            for name in reversed(uc_names):
+                if trials_by_uc.get(name):
+                    uc_final = workload(name)
+                    break
+        final_trials = trials_by_uc.get(uc_final.name, [])
+        all_trials = [t for name in uc_names for t in trials_by_uc.get(name, [])]
+        ceiling_info = None
+        previous_summary: dict[str, Any] = {}
+        summary_path = out_dir / "summary.json"
+        if summary_path.is_file():
+            try:
+                loaded = json.loads(summary_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    previous_summary = loaded
+            except (OSError, ValueError):
+                pass
+        if isinstance(previous_summary.get("ceiling"), dict):
+            ceiling_info = previous_summary["ceiling"]
+        same_case = previous_summary.get("analysis_use_case") in (None, uc_final.name)
+        saved_effects = _load_effects(previous_summary.get("effects")) if same_case else []
+        saved_morris = _load_morris(previous_summary.get("morris")) if same_case else []
+        raw_oob = previous_summary.get("out_of_bounds") if same_case else {}
+        saved_oob = raw_oob if isinstance(raw_oob, dict) else {}
+        return finalize(uc_final, final_trials, saved_effects, saved_morris, ceiling_info,
+                        saved_oob)
 
     for uc_name in uc_names:
         uc = workload(uc_name)
@@ -905,30 +1151,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         anchor = _build_anchor(factors, pins, baseline, inst_seed, probe, uc, a.max_ctx)
         anchor = _size_context(anchor, probe, uc, a, anchor=True)
-        context = {
-            "measurement_version": 2,
-            "fingerprint": fingerprint,
-            "workload": asdict(uc),
-            "model": resolved_model,
-            "use_case": uc.name,
-            "driver": uc.driver,
-            "fixtures": uc.fixtures,
-            "reps": reps,
-            "parallel": a.parallel or None,
-            "min_tgs": a.min_tgs,
-            "timeout": a.timeout,
-            "engine_bin": engine_bin,
-            "bench_bin": bench_bin,
-            "community_dir": community_dir,
-            "min_kv": a.min_kv,
-            "include_experimental": a.include_experimental,
-            "allow_lossy": a.allow_lossy,
-            "max_ctx": a.max_ctx,
-            "max_levels": max_levels,
-            "no_fit_prune": a.no_fit_prune,
-            "factor_overrides": factor_overrides,
-            "pins": pins,
-        }
+        context = context_for(uc)
         uc_trials: list[dict[str, Any]] = []
         uc_effects: list[Any] = []
         uc_morris: list[Any] = []
@@ -1051,78 +1274,5 @@ def main(argv: list[str] | None = None) -> int:
     final_factors = factors_by_uc.get(uc_final.name, [])
     effects_last = effects_by_uc.get(uc_final.name, [])
     morris_last = morris_by_uc.get(uc_final.name, [])
-    oob_final = detect_out_of_bounds(final_factors, final_trials)
-    report_txt = format_terminal_report(
-        probe, baseline, final_trials, effects_last, morris_last, oob_final,
-        engine_bin=engine_bin, model_path=resolved_model,
-        metric_key=uc_final.objective, ceiling_info=ceiling_info,
-    )
-    picks = select_picks(final_trials, metric_key=uc_final.objective)
-    best = picks.get("balanced") or picks.get("fastest")
-    reason = "Highest measured throughput among eligible profiles."
-    mc_pick = picks.get("max_context")
-    if mc_pick and uc_final.name == "max-context":
-        best = mc_pick
-        reason = "Largest successful measured context, using throughput to break ties."
-    elif best and mc_pick and float(mc_pick.get(uc_final.objective, 0) or 0) >= float(best.get(uc_final.objective, 0) or 0) * 0.97:
-        if mc_pick is not best:
-            reason = "Largest measured context within 3% of the balanced profile's throughput."
-        best = mc_pick
-    if a.compare_config and best:
-        other = next((t for t in final_trials if t is not best and t["status"] == "OK"), None)
-        name = "Saved profile" if best["config"].get("source") == "saved" else "Forge"
-        reason = (f"{name} selected at {best['tg_tps']:.2f} vs {other['tg_tps']:.2f} t/s "
-                  f"at {best['context']} tokens. Requested repetitions per profile: {reps}."
-                  if other else f"{name} was the only successful trial. No speed comparison is available.")
-    cfg_path: Path | None = None
-    recommendation = None
-    publish_errors = []
-    if a.isolate and best:
-        pair = [t for t in final_trials if t["status"] == "OK"]
-        if len(pair) == 2:
-            first, second = pair
-            left, right = (("One GPU", "Peer GPUs") if a.isolate == "gpu"
-                           else (f"Spec {first['config']['spec']}", "Spec off"))
-            rate_a, rate_b = first[uc_final.objective], second[uc_final.objective]
-            reason += (f" {left} {rate_a:.1f} t/s vs {right} {rate_b:.1f} t/s."
-                       f" {right} changed throughput by {(rate_b / rate_a - 1) * 100:+.1f}%."
-                       if rate_a > 0 else " No measurable comparison.")
-            if any(t.get("anomalies") for t in pair):
-                reason += " Measurements varied. Retest before relying on this difference."
-        else:
-            reason += " Only one configuration passed. No speed comparison is available."
-    if best:
-        cfg_path = _publish_config(engine_bin, a.config_out or (out_dir / "basalt_config.json"),
-                                   best["config"], resolved_model, probe, a.serve_port, publish_errors)
-        if cfg_path:
-            recommendation = describe_selection(best, probe, baseline, reason)
-            recommendation["pick"] = "max_context" if best is mc_pick else "balanced"
-    html_path = Path(a.html) if a.html else (out_dir / "report.html")
-    write_html_report(html_path, probe, baseline, final_trials, effects_last,
-                      metric_key=uc_final.objective, recommendation=recommendation)
-    outcome = {"trials": all_trials, "ceiling": ceiling_info, "recommendation": recommendation,
-               "valid": bool(cfg_path), "config_path": str(cfg_path) if cfg_path else None,
-               "html_path": str(html_path)}
-    if not cfg_path:
-        if best:
-            outcome["error"] = publish_errors[0] if publish_errors else "Profile validation failed."
-        else:
-            failures = [t for t in reversed(final_trials) if t.get("error")]
-            cause = next((t for t in failures if t["status"] != "SKIP_PRED"), None)
-            cause = cause or next(iter(failures), None)
-            outcome["error"] = "No successful benchmark trials."
-            if cause:
-                outcome["error"] += f" [{cause['trial_id']}] {cause['error']}"
-        print(outcome["error"], file=sys.stderr)
-    ledger.save_json("summary.json", {**outcome, "use_cases": trials_by_uc})
-
-    if a.json:
-        print(json.dumps(outcome, indent=2))
-    else:
-        print(report_txt)
-        if cfg_path:
-            print(recommendation["reason"], "Confidence:", recommendation["confidence"])
-            print(f"Saved config: {cfg_path}")
-            print(f"Saved report: {html_path}")
-            print(f"Start serving with:\n  {engine_bin} serve --config {cfg_path}")
-    return 0 if cfg_path else 1
+    return finalize(uc_final, final_trials, effects_last, morris_last, ceiling_info,
+                    detect_out_of_bounds(final_factors, final_trials))

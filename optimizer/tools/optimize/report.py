@@ -43,6 +43,108 @@ def select_picks(
     return {"fastest": fastest, "balanced": balanced, "max_context": max_ctx}
 
 
+GOAL_LABELS = {"auto": "Auto", "single": "Single stream", "max-context": "Max context",
+               "agents": "Multiple agents", "multi-user": "Multi-user", "all": "All three"}
+FIXTURE_LABELS = {"conv": "Conversation", "conversation": "Conversation", "struct": "Structured output",
+                  "prose": "Prose", "coding": "Coding"}
+PICK_LABELS = {"fastest": "Fastest", "balanced": "Balanced", "max_context": "Longest tested"}
+
+
+def select_retry_targets(
+    trials: list[dict[str, Any]],
+    only_ids: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    flagged = [t for t in trials if t.get("anomalies") and isinstance(t.get("config"), dict)]
+    if only_ids:
+        wanted = set(only_ids)
+        flagged = [t for t in flagged if t.get("trial_id") in wanted]
+    return flagged
+
+
+def _anomaly_list(trial: dict[str, Any]) -> list[str]:
+    raw = trial.get("anomalies")
+    if isinstance(raw, list):
+        return [str(item) for item in raw if str(item)]
+    return [str(raw)] if raw else []
+
+
+def _trial_warnings(trial: dict[str, Any]) -> list[str]:
+    warnings = _anomaly_list(trial)
+    if trial.get("retry_reason"):
+        warnings.append(str(trial["retry_reason"]))
+    return warnings
+
+
+def trial_notes(trial: dict[str, Any]) -> list[dict[str, Any]]:
+    """One ordered list of trial notes for both HTML and Forge."""
+    notes: list[dict[str, Any]] = []
+    def add(text: str, warning: bool = False) -> None:
+        notes.append({"text": text, "warning": warning})
+
+    for warning in _trial_warnings(trial):
+        add(warning, True)
+    if trial.get("refinement"):
+        add(f"Changed {trial['refinement']['factor']} from trial {trial['refinement']['from']}.")
+    if trial.get("reference"):
+        ref = trial["reference"]
+        add(f"Matched {ref['fixtures']} reference {ref['decode_tps']:.1f} t/s on {ref['gpu']}.")
+        if gap := _reference_gap(trial):
+            add(gap)
+    if trial.get("extra_reps"):
+        add(f"Added {trial['extra_reps']} passes due to variation.")
+    for wave in trial.get("waves", []):
+        phase = {"cold": "First batch", "warm": "Warm, fresh input", "replay": "Replay (unscored)"}[wave["phase"]]
+        hit = f"{wave['cache_hit_pct']}%" if wave["cache_hit_pct"] is not None else "unknown"
+        add(f"{phase} · {wave['agg_tps']:.1f} total t/s, {wave['tg_tps']:.1f} t/s per stream, "
+            f"{wave['ttft_ms']:.1f} ms to first token, cache hit {hit}.")
+    if trial.get("pp_by_depth"):
+        add("Prefill " + ", ".join(f"at {int(depth):,} tokens {speed:,.2f} t/s"
+                                    for depth, speed in trial["pp_by_depth"].items()))
+    if trial.get("repeat_tg_tps"):
+        add(f"First pass {trial['first_tg_tps']:.2f} t/s, repeat median {trial['repeat_tg_tps']:.2f} t/s.")
+    if trial.get("error"):
+        add(str(trial["error"]), True)
+    return notes
+
+
+def build_result_view(
+    trials: list[dict[str, Any]],
+    metric_key: str = "tg_tps",
+    recommendation: dict[str, Any] | None = None,
+    *,
+    use_case: str = "",
+    single_context: bool | None = None,
+) -> dict[str, Any]:
+    """Build the picks, labels, warnings and notes shared by HTML and Forge."""
+    picks = select_picks(trials, metric_key=metric_key)
+    if single_context is None:
+        contexts = {int(t.get("context") or 0) for t in trials
+                    if t.get("status") == "OK" and float(t.get(metric_key, 0) or 0) > 0}
+        single_context = len(contexts) <= 1
+    if not use_case:
+        use_case = next((str(t.get("use_case")) for t in trials if t.get("use_case")), "")
+    pick_view: dict[str, dict[str, Any] | None] = {}
+    for key in ("fastest", "balanced", "max_context"):
+        picked = picks.get(key)
+        if not picked:
+            pick_view[key] = None
+            continue
+        pick_view[key] = {
+            "trial_id": picked.get("trial_id"),
+            "title": PICK_LABELS[key],
+            "warnings": _trial_warnings(picked),
+        }
+    return {
+        "metric": metric_key,
+        "labels": {"goal": GOAL_LABELS.get(use_case, use_case), "goals": GOAL_LABELS,
+                   "fixtures": FIXTURE_LABELS, "picks": PICK_LABELS},
+        "picks": pick_view,
+        "trial_notes": {str(t.get("trial_id")): trial_notes(t) for t in trials},
+        "single_context": bool(single_context),
+        "selected_trial": (recommendation or {}).get("trial_id"),
+    }
+
+
 def _reference_gap(trial):
     reference = trial.get("reference") or {}
     rate = reference.get("decode_tps") or 0
@@ -186,8 +288,11 @@ def format_terminal_report(
     return "\n".join(lines) + "\n"
 
 
-def _speed_charts(trials, selected_id, metric_key):
+def _speed_charts(trials, selected_id, metric_key, labels=None):
     """Keep each comparison on one workload, goal and rate unit."""
+    labels = labels or {}
+    goal_labels = labels.get("goals") or GOAL_LABELS
+    fixture_labels = labels.get("fixtures") or FIXTURE_LABELS
     groups = {}
     for trial in trials:
         goal = trial.get("use_case", "")
@@ -203,9 +308,8 @@ def _speed_charts(trials, selected_id, metric_key):
         rows.sort(key=lambda pair: pair[0], reverse=True)
         peak, fastest = rows[0]
         unit = "Total throughput" if metric == "agg_tps" else "Decode speed"
-        goal_label = {"single": "Single stream", "agents": "Multiple agents", "max-context": "Max context",
-                      "multi-user": "Multi-user"}.get(goal, goal)
-        workload_label = {"conv": "Conversation", "struct": "Structured output"}.get(workload, workload)
+        goal_label = goal_labels.get(goal, goal)
+        workload_label = fixture_labels.get(workload, workload)
         heading = " · ".join(filter(None, [unit, goal_label, workload_label]))
         bars = []
         for rate, trial in rows:
@@ -241,9 +345,15 @@ def write_html_report(
     *,
     metric_key: str = "tg_tps",
     recommendation: dict[str, Any] | None = None,
+    view: dict[str, Any] | None = None,
+    oob: dict[str, list[Any]] | None = None,
 ) -> Path:
     p = Path(out_path)
     p.parent.mkdir(parents=True, exist_ok=True)
+    view = view or build_result_view(trials, metric_key, recommendation)
+    labels = view.get("labels") or {}
+    fixture_labels = labels.get("fixtures") or FIXTURE_LABELS
+    goal_labels = labels.get("goals") or GOAL_LABELS
 
     frontier = pareto_frontier(trials, x_key="context", y_key=metric_key)
     max_delta = max((e.delta for e in effects), default=1.0) or 1.0
@@ -275,8 +385,6 @@ def write_html_report(
     details = []
     show_spill = any(t.get("spill_bytes", 0) for t in trials)
     spill_heading = "<th>Experts on disk (GiB)</th>" if show_spill else ""
-    fixture_labels = {"conv": "Conversation", "conversation": "Conversation", "struct": "Structured output",
-                      "prose": "Prose", "coding": "Coding"}
     for t in trials:
         cfg = html.escape(json.dumps(t.get("config") or {}, sort_keys=True, indent=2))
         tid = html.escape(str(t.get("trial_id", "")))
@@ -289,32 +397,11 @@ def write_html_report(
         fixtures = (" · ".join(fixture_labels.get(f, f) for f in raw_fixtures.split(","))
                     if raw_fixtures else "—")
         if t.get("use_case") in ("agents", "multi-user"):
-            goal_label = "Multiple agents" if t["use_case"] == "agents" else "Multi-user"
+            goal_label = goal_labels.get(t["use_case"], t["use_case"])
             fixtures = f"{goal_label} · {fixtures} prompts" if raw_fixtures else goal_label
-        notes = [*t.get("anomalies", [])]
-        if t.get("retry_reason"):
-            notes.append(str(t["retry_reason"]))
-        if t.get("refinement"):
-            notes.append(f"Changed {t['refinement']['factor']} from trial {t['refinement']['from']}.")
-        if t.get("reference"):
-            ref = t["reference"]
-            notes.append(f"Matched {ref['fixtures']} reference {ref['decode_tps']:.1f} t/s on {ref['gpu']}.")
-            if gap := _reference_gap(t):
-                notes.append(gap)
-        if t.get("extra_reps"):
-            notes.append(f"Added {t['extra_reps']} passes due to variation.")
-        for wave in t.get("waves", []):
-            phase = {"cold": "First batch", "warm": "Warm, fresh input", "replay": "Replay (unscored)"}[wave["phase"]]
-            hit = f"{wave['cache_hit_pct']}%" if wave["cache_hit_pct"] is not None else "unknown"
-            notes.append(f"{phase} · {wave['agg_tps']:.1f} total t/s, {wave['tg_tps']:.1f} t/s per stream, "
-                         f"{wave['ttft_ms']:.1f} ms to first token, cache hit {hit}.")
-        if t.get("pp_by_depth"):
-            notes.append("Prefill " + ", ".join(f"at {int(depth):,} tokens {speed:,.2f} t/s"
-                                               for depth, speed in t["pp_by_depth"].items()))
-        if t.get("repeat_tg_tps"):
-            notes.append(f"First pass {t['first_tg_tps']:.2f} t/s, repeat median {t['repeat_tg_tps']:.2f} t/s.")
-        if t.get("error"):
-            notes.append(str(t["error"]))
+        note_items = view.get("trial_notes", {}).get(str(t.get("trial_id", ""))) or trial_notes(t)
+        notes = [item["text"] for item in note_items]
+        warnings = [item["text"] for item in note_items if item.get("warning")]
         source = "Cached" if t.get("cached") else "Skipped" if t.get("status") == "SKIP_PRED" else "Local"
         if (t.get("config") or {}).get("source") == "saved":
             source = "Saved settings"
@@ -326,11 +413,16 @@ def write_html_report(
         status = {"OK": "Passed", "SKIP_PRED": "Skipped", "ERROR": "Failed", "OOM": "Out of memory",
                   "TIMEOUT": "Timed out"}.get(t.get("status"), str(t.get("status","")))
         if notes:
-            items = "".join(f"<li>{html.escape(str(note))}</li>" for note in notes)
+            items = "".join(
+                f'<li class="warn">{html.escape(str(note["text"]))}</li>' if note.get("warning")
+                else f'<li>{html.escape(str(note["text"]))}</li>'
+                for note in note_items
+            )
             details.append(f"<details><summary>{tid} · Measurements and notes</summary><ul>{items}</ul></details>")
+        warn_html = "".join(f'<div class="warn">{html.escape(str(text))}</div>' for text in warnings)
         marker = ' class="saved"' if saved else ''
         rows_html.append(
-            f"<tr{marker}><td>{tid}{' · Saved' if saved else ''}</td>"
+            f"<tr{marker}><td>{tid}{' · Saved' if saved else ''}{warn_html}</td>"
             f"<td>{html.escape(status)}</td><td>{source}</td>"
             f"<td>{html.escape(fixtures)}</td>"
             f"<td>{measurement(t, 'tg_tps')}</td>"
@@ -352,6 +444,14 @@ def write_html_report(
         analysis_html += f"<h2>Context / throughput trade-offs</h2><ul>{pareto_rows}</ul>"
     if effects:
         analysis_html += f"<h2>Estimated setting effects</h2>{effects_svg}"
+    if oob:
+        oob_items = "".join(
+            f"<li>{html.escape(str(factor))}: "
+            f"{html.escape(', '.join(str(level) for level in levels))}</li>"
+            for factor, levels in oob.items() if isinstance(levels, list) and levels
+        )
+        if oob_items:
+            analysis_html += f"<h2>Out-of-bounds levels</h2><ul>{oob_items}</ul>"
 
     selection = "<p>No validated profile was saved.</p>"
     if recommendation:
@@ -372,6 +472,20 @@ def write_html_report(
         if r.get("startup_context"):
             selection += f"<p>Estimated startup limit · {r['startup_context']:,} tokens</p>"
         selection += "".join(f'<p class="warn">{html.escape(note)}</p>' for note in r["anomalies"])
+    pick_parts = []
+    pick_labels = labels.get("picks") or PICK_LABELS
+    for key in ("fastest", "balanced", "max_context"):
+        entry = (view.get("picks") or {}).get(key)
+        if not entry or not entry.get("trial_id"):
+            continue
+        title = pick_labels.get(key, key)
+        warns = "".join(f'<p class="warn">{html.escape(str(warning))}</p>'
+                        for warning in entry.get("warnings") or [])
+        pick_parts.append(
+            f'<p><strong style="display:inline;font-size:15px">{html.escape(str(title))} · '
+            f'{html.escape(str(entry["trial_id"]))}</strong></p>{warns}'
+        )
+    picks_html = f'<h2>Trial picks</h2>{"".join(pick_parts)}' if pick_parts else ""
     doc = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -412,7 +526,8 @@ svg {{ max-width:100%; height:auto }}
 <h1>{html.escape(probe.pack.model or probe.pack.arch)} · {html.escape(probe.pack.quant)}</h1>
 <p>{html.escape(" + ".join(g.name for g in probe.hardware.gpus))} · {html.escape(probe.hardware.cpu_name)} · RAM: {probe.hardware.ram_total_mib / 1024:.0f} GiB</p>
 <section>{selection}</section>
-{_speed_charts(trials, selected_id, metric_key)}
+{picks_html}
+{_speed_charts(trials, selected_id, metric_key, labels)}
 <h2>Trial comparison ({len(trials)})</h2>
 <div class="scroll" tabindex="0" aria-label="Trial comparison"><table>
 <thead><tr><th>Trial</th><th>Status</th><th>Source</th><th>Workload</th><th>Decode / stream t/s</th>{aggregate_heading}<th>Prefill t/s</th><th>TTFT ms</th><th>Context</th>{spill_heading}<th>Settings</th></tr></thead>

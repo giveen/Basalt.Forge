@@ -11,6 +11,7 @@ pub struct ResultData {
     pub outcome: Value,
     pub summary: Value,
     pub ledger: Vec<Value>,
+    pub ledger_picks: Value,
     pub probe: Value,
     pub baseline: Value,
     pub config: Value,
@@ -130,8 +131,10 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
         &dir.join("trials.jsonl"),
         record.as_ref().map_or(0, |r| r.previous_ledger_bytes),
     );
+    let ledger_picks = crate::optimizer::ledger_picks(&dir.join("trials.jsonl"));
     ResultData {
         ledger,
+        ledger_picks,
         record,
         request,
         outcome,

@@ -171,7 +171,130 @@ fn recover_records(bytes: &[u8]) -> Vec<RunRecord> {
     records
 }
 
+fn history_dir(index: &Path) -> PathBuf {
+    index.with_extension("history")
+}
+
+fn record_file_name(id: &str) -> String {
+    let safe: String = id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect();
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{safe}-{hash:016x}.json")
+}
+
+fn write_record(dir: &Path, record: &RunRecord) -> Result<()> {
+    write_json_atomic(&dir.join(record_file_name(&record.id)), record)
+}
+
+// One atomic file per run. Damaged files stay in place for inspection; files for
+// records that are no longer in the list are removed.
+fn write_records(dir: &Path, records: &[RunRecord]) -> Result<()> {
+    fs::create_dir_all(dir).with_context(|| format!("Could not create {}", dir.display()))?;
+    for record in records {
+        write_record(dir, record)?;
+    }
+    let wanted = records
+        .iter()
+        .map(|record| record_file_name(&record.id))
+        .collect::<std::collections::HashSet<_>>();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            if wanted.contains(&entry.file_name().to_string_lossy().into_owned()) {
+                continue;
+            }
+            if let Ok(bytes) = fs::read(&path)
+                && let Ok(record) = serde_json::from_slice::<RunRecord>(&bytes)
+                && !record.id.is_empty()
+            {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_records_dir(dir: &Path) -> (Vec<RunRecord>, Option<String>) {
+    let mut records = Vec::new();
+    let mut damaged = None;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (records, None);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let parsed = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<RunRecord>(&bytes).ok())
+            .filter(|record| !record.id.is_empty());
+        match parsed {
+            Some(record) => records.push(record),
+            None => {
+                damaged.get_or_insert_with(|| {
+                    format!(
+                        "Some history entries could not be read from {}. Damaged files were kept.",
+                        path.display()
+                    )
+                });
+            }
+        }
+    }
+    (records, damaged)
+}
+
+fn mark_interrupted(records: &mut [RunRecord]) -> Vec<String> {
+    let mut changed = Vec::new();
+    for record in records {
+        if record.status == "running" {
+            record.status = "interrupted".into();
+            record.detail = "The app closed before this run finished.".into();
+            record.updated = chrono::Local::now().to_rfc3339();
+            changed.push(record.id.clone());
+        }
+    }
+    changed
+}
+
+fn sort_records(records: &mut Vec<RunRecord>) {
+    records.sort_by(|a, b| b.updated.cmp(&a.updated));
+    records.dedup_by(|a, b| a.id == b.id);
+}
+
 fn read_history(path: &Path) -> (Vec<RunRecord>, Option<String>) {
+    let dir = history_dir(path);
+    if dir.is_dir() {
+        let (mut records, mut notice) = read_records_dir(&dir);
+        let changed = mark_interrupted(&mut records);
+        sort_records(&mut records);
+        for record in records.iter().filter(|record| changed.contains(&record.id)) {
+            if let Err(e) = write_record(&dir, record)
+                && notice.is_none()
+            {
+                notice = Some(format!("Could not save interrupted run status. {e}"));
+            }
+        }
+        return (records, notice);
+    }
+    // Old versions kept all runs in one JSON array. Read it as a fallback and
+    // copy valid entries into the per-run folder.
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (vec![], None),
@@ -180,26 +303,17 @@ fn read_history(path: &Path) -> (Vec<RunRecord>, Option<String>) {
     let mut notice = None;
     let mut records: Vec<RunRecord> = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
         notice = Some(format!(
-            "Some history entries could not be read from {}. Forge will back up the index before the next change.",
+            "Some history entries could not be read from {}. Damaged entries were recovered.",
             path.display()
         ));
         recover_records(&bytes)
     });
-    let mut interrupted = false;
-    for record in &mut records {
-        if record.status == "running" {
-            interrupted = true;
-            record.status = "interrupted".into();
-            record.detail = "The app closed before this run finished.".into();
-            record.updated = chrono::Local::now().to_rfc3339();
-        }
-    }
-    records.sort_by(|a, b| b.updated.cmp(&a.updated));
-    if interrupted
+    mark_interrupted(&mut records);
+    sort_records(&mut records);
+    if let Err(e) = write_records(&dir, &records)
         && notice.is_none()
-        && let Err(e) = write_json_atomic(path, &records)
     {
-        notice = Some(format!("Could not save interrupted run status. {e}"));
+        notice = Some(format!("Could not save run history. {e}"));
     }
     (records, notice)
 }
@@ -209,17 +323,7 @@ pub fn load_recent() -> (Vec<RunRecord>, Option<String>) {
 }
 
 pub fn save_recent_file(path: &Path, records: &[RunRecord]) -> Result<()> {
-    // Don't replace a damaged index unless we can preserve its original bytes.
-    match fs::read(path) {
-        Ok(bytes) if serde_json::from_slice::<Vec<RunRecord>>(&bytes).is_err() => {
-            let backup =
-                path.with_extension(format!("{}.bak", chrono::Utc::now().timestamp_micros()));
-            write_atomic(&backup, &bytes).context("Could not back up damaged run history")?;
-        }
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
-    }
-    write_json_atomic(path, records)
+    write_records(&history_dir(path), records)
 }
 
 pub fn save_recent(records: &[RunRecord]) -> Result<()> {
@@ -450,10 +554,13 @@ mod tests {
         let temp = Temp::new("blocked");
         let run = disposable_run(&temp);
         let mut records = vec![run.clone()];
-        assert!(remove_run_from(temp.path(), &mut records, &run.id, true, |_| panic!()).is_err());
+        let index = temp.path().join("blocked.json");
+        fs::write(history_dir(&index), b"x").unwrap();
+        assert!(remove_run_from(&index, &mut records, &run.id, true, |_| panic!()).is_err());
+        assert_eq!(records.len(), 1);
         records[0].status = "running".into();
-        let index = temp.path().join("index.json");
-        assert!(remove_run_from(&index, &mut records, &run.id, false, |_| panic!()).is_err());
+        let open = temp.path().join("open.json");
+        assert!(remove_run_from(&open, &mut records, &run.id, false, |_| panic!()).is_err());
         assert_eq!(records.len(), 1);
     }
 
@@ -553,6 +660,24 @@ mod tests {
     }
 
     #[test]
+    fn damaged_record_file_is_kept_and_does_not_hide_other_runs() {
+        let temp = Temp::new("damaged-record");
+        let path = temp.path().join("recent-runs.json");
+        let records = vec![
+            record("good", "done", "2026-02-01T00:00:00+00:00"),
+            record("bad", "done", "2026-01-01T00:00:00+00:00"),
+        ];
+        save_recent_file(&path, &records).unwrap();
+        let bad_file = history_dir(&path).join(record_file_name("bad"));
+        fs::write(&bad_file, b"{broken").unwrap();
+        let (rows, notice) = read_history(&path);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "good");
+        assert!(notice.is_some());
+        assert!(bad_file.is_file());
+    }
+
+    #[test]
     fn damaged_history_preserves_original_and_recovers_valid_entries() {
         let temp = Temp::new("recover");
         let path = temp.path().join("recent-runs.json");
@@ -564,11 +689,12 @@ mod tests {
         assert_eq!(rows[0].id, "keep");
         assert_eq!(fs::read(&path).unwrap(), original);
         save_recent_file(&path, &rows).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
         assert!(
-            fs::read_dir(temp.path())
+            fs::read_dir(history_dir(&path))
                 .unwrap()
                 .flatten()
-                .any(|f| fs::read(f.path()).unwrap() == original)
+                .any(|f| f.path().extension().is_some_and(|ext| ext == "json"))
         );
     }
 
@@ -618,7 +744,7 @@ mod tests {
             loaded.iter().find(|r| r.id == "done-new").unwrap().status,
             "done"
         );
-        let saved: Vec<RunRecord> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let saved = load_recent_file(&path);
         assert_eq!(
             saved.iter().find(|r| r.id == "running-old").unwrap().status,
             "interrupted"
@@ -715,16 +841,35 @@ mod tests {
             ],
         )
         .unwrap();
-        let saved: Vec<RunRecord> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved.len(), 2);
-        assert_eq!(saved[0].id, "second");
         let loaded = load_recent_file(&path);
+        assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].id, "second");
         assert_eq!(loaded[1].id, "first");
-        let entries = fs::read_dir(&data)
+        let dir = history_dir(&path);
+        let files = fs::read_dir(&dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        assert_eq!(entries, vec!["recent-runs.json"]);
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|name| name.ends_with(".json")));
+        save_recent_file(
+            &path,
+            &[record("second", "failed", "2026-03-01T00:00:00+00:00")],
+        )
+        .unwrap();
+        let remaining = load_recent_file(&path);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "second");
+        let files = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), 1);
+        assert!(
+            !fs::read_dir(&data)
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+        );
     }
 }

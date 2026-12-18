@@ -21,6 +21,21 @@ pub enum Page {
     Settings,
 }
 
+pub fn page_after_result_delete(page: Page) -> Option<Page> {
+    (page == Page::Result).then_some(Page::Runs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Page, page_after_result_delete};
+
+    #[test]
+    fn deleting_the_open_result_returns_to_runs() {
+        assert_eq!(page_after_result_delete(Page::Result), Some(Page::Runs));
+        assert_eq!(page_after_result_delete(Page::Runs), None);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickPurpose {
     ConfirmRun,
@@ -94,10 +109,6 @@ pub struct Notice {
 }
 
 pub enum AppEvent {
-    TrialUpdate {
-        run_id: String,
-        trial: LiveTrial,
-    },
     Validated {
         serial: u64,
         result: Result<InstallReport, String>,

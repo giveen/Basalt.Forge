@@ -717,6 +717,18 @@ pub fn resume_args(request: &RunRequest) -> Result<Vec<String>, String> {
     )
 }
 
+pub fn retry_flagged_args(
+    request: &RunRequest,
+    trial_id: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let mut args = resume_args(request)?;
+    args.push("--retry-flagged".into());
+    if let Some(id) = trial_id.map(str::trim).filter(|id| !id.is_empty()) {
+        push_value(&mut args, "--retry-trial", id);
+    }
+    Ok(args)
+}
+
 #[derive(Clone, Debug)]
 pub struct LiveTrial {
     pub earlier: bool,
@@ -790,46 +802,38 @@ pub fn prior_trials(path: &Path, boundary: u64) -> Vec<LiveTrial> {
         .collect()
 }
 
-/// Read new complete ledger lines. PENDING rows start a running trial.
-/// RESULT rows carry the final status and measurement warnings.
-pub fn live_trial_updates(path: &Path, offset: &mut u64) -> Vec<LiveTrial> {
-    use std::io::{BufRead, BufReader, Seek, SeekFrom};
-    let mut trials = Vec::new();
-    let Ok(mut file) = fs::File::open(path) else {
-        return trials;
-    };
-    if file.seek(SeekFrom::Start(*offset)).is_err() {
-        return trials;
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
-    let mut reader = BufReader::new(file);
-    let mut line = Vec::new();
-    while let Ok(n) = reader.read_until(b'\n', &mut line) {
-        if n == 0 || !line.ends_with(b"\n") {
-            break;
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+        {
+            out.push(high * 16 + low);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
         }
-        *offset += n as u64;
-        if let Ok(row) = serde_json::from_slice::<Value>(&line) {
-            if row["event"] == "PENDING"
-                && let Some(id) = row["trial_id"].as_str()
-            {
-                let ctx = row["config"]["max_context"].as_u64().unwrap_or_default();
-                if let Some(mut trial) =
-                    parse_trial_line(&format!("[{id}] RUNNING tg=0 pp=0 ctx={ctx} (0s)"))
-                {
-                    trial.started_at = Some(std::time::Instant::now());
-                    trial.retry = row["retry_reason"].as_str().map(str::to_owned);
-                    trials.push(trial);
-                }
-            } else if row["event"] == "RESULT"
-                && row["trial_id"].is_string()
-                && row["status"].is_string()
-            {
-                trials.push(live_trial_from_row(&row, false));
-            }
-        }
-        line.clear();
     }
-    trials
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn line_field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let (_, raw) = line.split_once(&format!(" {name}="))?;
+    Some(raw.split_whitespace().next().unwrap_or(""))
 }
 
 pub fn parse_trial_line(line: &str) -> Option<LiveTrial> {
@@ -840,10 +844,27 @@ pub fn parse_trial_line(line: &str) -> Option<LiveTrial> {
     .expect("trial progress expression"));
     let line = line.trim();
     let caps = re.captures(line)?;
+    let prefix = line
+        .split_once(" stage=")
+        .map_or(line, |(prefix, _)| prefix);
+    let structure = prefix
+        .split_once(" · ")
+        .map_or(prefix, |(prefix, _)| prefix);
+    let retry = line_field(structure, "retry")
+        .filter(|raw| !raw.is_empty())
+        .map(percent_decode);
+    let anomalies = line_field(structure, "warnings")
+        .filter(|raw| !raw.is_empty())
+        .and_then(|raw| serde_json::from_str::<Value>(&percent_decode(raw)).ok())
+        .is_some_and(|value| match value {
+            Value::Array(items) => !items.is_empty(),
+            Value::Null => false,
+            _ => true,
+        });
     Some(LiveTrial {
         earlier: false,
-        retry: None,
-        anomalies: false,
+        retry,
+        anomalies,
         id: caps.get(1)?.as_str().to_string(),
         status: caps.get(2)?.as_str().to_string(),
         tg: caps.get(3)?.as_str().parse().ok()?,
@@ -951,6 +972,8 @@ fn config_signature(trial: &Value) -> Option<String> {
     serde_json::to_string(&entries).ok()
 }
 
+// Legacy runs have no saved view or pick events. Use the old selection rule
+// only as a display fallback so their result page still has pick cards.
 pub fn select_picks(trials: &[Value], metric: &str) -> Picks {
     let ok_trials: Vec<(&Value, Option<String>)> = trials
         .iter()
@@ -1021,6 +1044,61 @@ pub fn saved_pick(trials: &[Value], metric: &str) -> Option<(String, Value)> {
         }
     }
     Some(best)
+}
+
+// Trial selection lives in the Python optimizer for new runs. Forge resolves
+// persisted pick cards to trial rows and uses the legacy rule only for old runs.
+pub fn picks_from_cards(cards: &Value, trials: &[Value]) -> Picks {
+    let pick = |key: &str| -> Option<Value> {
+        let id = cards.get(key)?.get("trial_id")?.as_str()?;
+        trials
+            .iter()
+            .find(|trial| trial.get("trial_id").and_then(Value::as_str) == Some(id))
+            .cloned()
+    };
+    Picks {
+        fastest: pick("fastest"),
+        balanced: pick("balanced"),
+        max_context: pick("max_context"),
+    }
+}
+
+pub fn card_warnings(cards: &Value) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for key in ["fastest", "balanced", "max_context"] {
+        let Some(items) = cards
+            .get(key)
+            .and_then(|entry| entry.get("warnings"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for item in items {
+            if let Some(text) = item.as_str().filter(|text| !text.is_empty())
+                && !warnings.iter().any(|known| known == text)
+            {
+                warnings.push(text.to_owned());
+            }
+        }
+    }
+    warnings
+}
+
+pub fn ledger_picks(path: &Path) -> Value {
+    use std::io::{BufRead, BufReader};
+    let mut picks = serde_json::Map::new();
+    if let Ok(file) = fs::File::open(path) {
+        for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
+            if let Ok(row) = serde_json::from_slice::<Value>(&line)
+                && row["event"] == "PICKS"
+                && let Some(use_case) = row["use_case"].as_str()
+                && row["picks"].is_object()
+            {
+                picks.insert(use_case.to_owned(), row["picks"].clone());
+            }
+        }
+    }
+    Value::Object(picks)
 }
 
 pub fn rate_of(trial: &Value, metric: &str) -> f64 {
@@ -1833,104 +1911,40 @@ mod tests {
     }
 
     #[test]
-    fn picks_prefer_a_clean_remeasurement_of_the_same_config() {
-        let trials = vec![
-            json!({"trial_id": "flagged", "status": "OK", "tg_tps": 200.0, "context": 16384,
-                   "config": {"kv": "int8"}, "anomalies": ["Throughput varied by 40%."]}),
-            json!({"trial_id": "clean", "status": "OK", "tg_tps": 180.0, "context": 16384,
-                   "config": {"kv": "int8"}}),
-            json!({"trial_id": "other-flagged", "status": "OK", "tg_tps": 150.0, "context": 8192,
-                   "config": {"kv": "fp16"}, "anomalies": ["Noisy"]}),
-            json!({"trial_id": "only-flagged", "status": "OK", "tg_tps": 100.0, "context": 32768,
-                   "config": {"kv": "fp8"}, "anomalies": ["Noisy"]}),
-        ];
-        let picks = select_picks(&trials, "tg_tps");
-        assert_eq!(picks.fastest.unwrap()["trial_id"], "clean");
-        assert_eq!(picks.balanced.unwrap()["trial_id"], "clean");
-        assert_eq!(picks.max_context.unwrap()["trial_id"], "only-flagged");
-
-        // A clean duplicate with no positive metric does not displace a flagged trial.
-        let zero = vec![
-            json!({"trial_id": "flagged", "status": "OK", "tg_tps": 200.0, "context": 16384,
-                   "config": {"kv": "int8"}, "anomalies": ["Noisy"]}),
-            json!({"trial_id": "zero", "status": "OK", "tg_tps": 0.0, "context": 16384,
-                   "config": {"kv": "int8"}}),
-        ];
-        assert_eq!(
-            select_picks(&zero, "tg_tps").fastest.unwrap()["trial_id"],
-            "flagged"
-        );
-
-        // A malformed truthy anomalies value still counts as a warning.
-        let malformed = vec![
-            json!({"trial_id": "flagged", "status": "OK", "tg_tps": 200.0, "context": 16384,
-                   "config": {"kv": "int8"}, "anomalies": "Noisy"}),
-            json!({"trial_id": "clean", "status": "OK", "tg_tps": 180.0, "context": 16384,
-                   "config": {"kv": "int8"}}),
-        ];
-        assert_eq!(
-            select_picks(&malformed, "tg_tps").fastest.unwrap()["trial_id"],
-            "clean"
-        );
-    }
-
-    #[test]
-    fn live_updates_include_final_status_and_anomalies() {
-        let temp = Temp::new("live-result");
-        let path = temp.path().join("trials.jsonl");
-        let row = json!({
-            "event": "RESULT", "trial_id": "t003", "status": "OK", "tg_tps": 100.0,
-            "context": 16384, "anomalies": ["Throughput varied by 40%."]
+    fn picks_from_cards_resolve_trial_ids_and_collect_warnings() {
+        let cards = json!({
+            "fastest": {"trial_id": "t1", "title": "Fastest", "warnings": ["Noisy"]},
+            "balanced": {"trial_id": "t1", "title": "Balanced", "warnings": ["Noisy"]},
+            "max_context": {"trial_id": "missing", "title": "Longest tested", "warnings": []}
         });
-        fs::write(&path, format!("{row}\n")).unwrap();
-        let mut offset = 0;
-        let trials = live_trial_updates(&path, &mut offset);
-        assert_eq!(trials.len(), 1);
-        assert_eq!(trials[0].status, "OK");
-        assert!(trials[0].anomalies);
-        assert!(!trials[0].earlier);
+        let rows = vec![json!({"trial_id": "t1", "status": "OK", "tg_tps": 100.0})];
+        let picks = picks_from_cards(&cards, &rows);
+        assert_eq!(picks.fastest.unwrap()["trial_id"], "t1");
+        assert_eq!(picks.balanced.unwrap()["trial_id"], "t1");
+        assert!(picks.max_context.is_none());
+        assert_eq!(card_warnings(&cards), vec!["Noisy".to_string()]);
     }
 
     #[test]
-    fn corrupted_bytes_do_not_block_later_live_updates() {
-        let tmp = Temp::new("pending");
-        let path = tmp.path().join("trials.jsonl");
+    fn ledger_picks_keep_the_latest_snapshot_per_use_case() {
+        let temp = Temp::new("ledger-picks");
+        let path = temp.path().join("trials.jsonl");
+        let lines = [
+            json!({"event": "PICKS", "use_case": "single", "picks": {"fastest": {"trial_id": "t1"}}}),
+            json!({"event": "PICKS", "use_case": "agents", "picks": {"fastest": {"trial_id": "t2"}}}),
+            json!({"event": "PICKS", "use_case": "single", "picks": {"fastest": {"trial_id": "t3"}}}),
+        ];
         fs::write(
             &path,
-            b"\xff\n{\"event\":\"PENDING\",\"trial_id\":\"t003\"}\n",
+            lines
+                .iter()
+                .map(|line| format!("{line}\n"))
+                .collect::<String>(),
         )
         .unwrap();
-        let mut offset = 0;
-        assert_eq!(live_trial_updates(&path, &mut offset)[0].id, "t003");
-        assert_eq!(offset, fs::metadata(path).unwrap().len());
-    }
-
-    #[test]
-    fn ledger_skips_previous_sessions_and_waits_for_complete_lines() {
-        use std::io::Write;
-        let temp = Temp::new("ledger");
-        let path = temp.path().join("trials.jsonl");
-        let mut f = fs::File::create(&path).unwrap();
-        writeln!(
-            f,
-            "{}",
-            serde_json::json!({"event":"PENDING","trial_id":"t001"})
-        )
-        .unwrap();
-        let mut offset = f.metadata().unwrap().len();
-        write!(
-            f,
-            "{}",
-            serde_json::json!({"event":"PENDING","trial_id":"t002","config":{"max_context":32768}})
-        )
-        .unwrap();
-        assert!(live_trial_updates(&path, &mut offset).is_empty());
-        writeln!(f).unwrap();
-        let rows = live_trial_updates(&path, &mut offset);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].id, "t002");
-        assert_eq!(rows[0].ctx, 32768);
-        assert!(live_trial_updates(&path, &mut offset).is_empty());
+        let picks = ledger_picks(&path);
+        assert_eq!(picks["single"]["fastest"]["trial_id"], "t3");
+        assert_eq!(picks["agents"]["fastest"]["trial_id"], "t2");
     }
 
     #[test]
@@ -1953,6 +1967,19 @@ mod tests {
         assert_eq!(failed.id, "t12");
         assert_eq!(failed.status, "FAIL");
 
+        let flagged = parse_trial_line(
+            "[t003] OK tg=50.0 pp=0.0 ctx=16384 (4s) retry=Re-measuring%20t001%20as%20t003.%20Noisy warnings=%5B%22Throughput%20varied%20by%2040%25.%22%5D",
+        )
+        .unwrap();
+        assert_eq!(
+            flagged.retry.as_deref(),
+            Some("Re-measuring t001 as t003. Noisy")
+        );
+        assert!(flagged.anomalies);
+        let clean =
+            parse_trial_line("[t004] OK tg=50.0 pp=0.0 ctx=16384 (4s) warnings=%5B%5D").unwrap();
+        assert!(!clean.anomalies);
+
         assert!(parse_trial_line("probing machine").is_none());
         assert!(parse_trial_line("[t001] OK tg=bad pp=1 ctx=1 (1s)").is_none());
         assert!(parse_trial_line("[t001] OK tg=1 pp=1 ctx=-1 (1s)").is_none());
@@ -1966,12 +1993,55 @@ mod tests {
     }
 
     #[test]
-    fn picks_use_decode_for_single_and_aggregate_for_server_goals() {
+    fn legacy_picks_prefer_a_clean_remeasurement_of_the_same_config() {
+        let trials = vec![
+            json!({"trial_id": "flagged", "status": "OK", "tg_tps": 200.0, "context": 16384,
+                   "config": {"kv": "int8"}, "anomalies": ["Throughput varied by 40%."]}),
+            json!({"trial_id": "clean", "status": "OK", "tg_tps": 180.0, "context": 16384,
+                   "config": {"kv": "int8"}}),
+            json!({"trial_id": "other-flagged", "status": "OK", "tg_tps": 150.0, "context": 8192,
+                   "config": {"kv": "fp16"}, "anomalies": ["Noisy"]}),
+            json!({"trial_id": "only-flagged", "status": "OK", "tg_tps": 100.0, "context": 32768,
+                   "config": {"kv": "fp8"}, "anomalies": ["Noisy"]}),
+        ];
+        let picks = select_picks(&trials, "tg_tps");
+        assert_eq!(picks.fastest.unwrap()["trial_id"], "clean");
+        assert_eq!(picks.balanced.unwrap()["trial_id"], "clean");
+        assert_eq!(picks.max_context.unwrap()["trial_id"], "only-flagged");
+    }
+
+    #[test]
+    fn legacy_picks_use_decode_for_single_and_aggregate_for_server_goals() {
         let trials = vec![
             json!({"trial_id": "t1", "status": "OK", "tg_tps": 100.0, "agg_tps": 1000.0, "context": 8192}),
             json!({"trial_id": "t2", "status": "OK", "tg_tps": 90.0, "agg_tps": 2000.0, "context": 131072}),
             json!({"trial_id": "t3", "status": "FAIL", "tg_tps": 500.0, "agg_tps": 5000.0, "context": 200000}),
         ];
+        let single = select_picks(&trials, metric_key("single"));
+        assert_eq!(single.fastest.unwrap()["trial_id"], "t1");
+        assert_eq!(single.balanced.unwrap()["trial_id"], "t1");
+        assert_eq!(single.max_context.unwrap()["trial_id"], "t2");
+
+        let server = select_picks(&trials, metric_key("agents"));
+        assert_eq!(server.fastest.unwrap()["trial_id"], "t2");
+        assert_eq!(server.balanced.unwrap()["trial_id"], "t2");
+        assert_eq!(server.max_context.unwrap()["trial_id"], "t2");
+        assert!(select_picks(&trials[2..], "tg_tps").fastest.is_none());
+
+        let near = vec![
+            json!({"trial_id": "fast", "status": "OK", "tg_tps": 100.0, "context": 65536}),
+            json!({"trial_id": "long", "status": "OK", "tg_tps": 98.0, "context": 131072}),
+        ];
+        assert_eq!(saved_pick(&near, "tg_tps").unwrap().0, "max_context");
+        let slow_long = vec![
+            json!({"trial_id": "fast", "status": "OK", "tg_tps": 100.0, "context": 65536}),
+            json!({"trial_id": "long", "status": "OK", "tg_tps": 80.0, "context": 131072}),
+        ];
+        assert_eq!(saved_pick(&slow_long, "tg_tps").unwrap().0, "balanced");
+    }
+
+    #[test]
+    fn metrics_and_use_case_order_stay_stable() {
         assert_eq!(metric_key("single"), "tg_tps");
         assert_eq!(metric_key("max-context"), "tg_tps");
         assert_eq!(metric_key("auto"), "tg_tps");
@@ -1984,32 +2054,6 @@ mod tests {
                 .map(String::from),
         );
         assert_eq!(ordered, vec!["single", "max-context", "agents", "custom"]);
-
-        let single = select_picks(&trials, metric_key("single"));
-        assert_eq!(single.fastest.unwrap()["trial_id"], "t1");
-        assert_eq!(single.balanced.unwrap()["trial_id"], "t1");
-        assert_eq!(single.max_context.unwrap()["trial_id"], "t2");
-
-        let server = select_picks(&trials, metric_key("agents"));
-        assert_eq!(server.fastest.unwrap()["trial_id"], "t2");
-        assert_eq!(server.balanced.unwrap()["trial_id"], "t2");
-        assert_eq!(server.max_context.unwrap()["trial_id"], "t2");
-
-        assert!(select_picks(&trials[2..], "tg_tps").fastest.is_none());
-
-        let near = vec![
-            json!({"trial_id": "fast", "status": "OK", "tg_tps": 100.0, "context": 65536}),
-            json!({"trial_id": "long", "status": "OK", "tg_tps": 98.0, "context": 131072}),
-        ];
-        let (pick, _) = saved_pick(&near, "tg_tps").unwrap();
-        assert_eq!(pick, "max_context");
-
-        let slow_long = vec![
-            json!({"trial_id": "fast", "status": "OK", "tg_tps": 100.0, "context": 65536}),
-            json!({"trial_id": "long", "status": "OK", "tg_tps": 80.0, "context": 131072}),
-        ];
-        let (pick, _) = saved_pick(&slow_long, "tg_tps").unwrap();
-        assert_eq!(pick, "balanced");
     }
 
     #[test]
@@ -2086,5 +2130,33 @@ mod tests {
         assert_eq!(resumed[0], "--basalt-root");
         assert_eq!(resumed[1], path_string(temp.path()));
         assert!(!resumed.contains(&"--python".to_string()));
+    }
+
+    #[test]
+    fn retry_flagged_args_resume_the_same_run_and_select_a_trial() {
+        let temp = Temp::new("retry-args");
+        let model = write_model(&temp);
+        let runs = temp.path().join("runs");
+        let request = prepare_request(
+            temp.path(),
+            &model,
+            &FormOptions {
+                mode: Mode::Run,
+                ..Default::default()
+            },
+            "",
+            &runs,
+        )
+        .unwrap();
+        let args = retry_flagged_args(&request, Some("t003")).unwrap();
+        assert!(args.contains(&"--retry-flagged".to_string()));
+        assert_eq!(flag_value(&args, "--retry-trial").as_deref(), Some("t003"));
+        assert_eq!(
+            flag_value(&args, "--resume").as_deref(),
+            Some(request.run_dir.as_str())
+        );
+        let all = retry_flagged_args(&request, None).unwrap();
+        assert!(all.contains(&"--retry-flagged".to_string()));
+        assert!(flag_value(&all, "--retry-trial").is_none());
     }
 }

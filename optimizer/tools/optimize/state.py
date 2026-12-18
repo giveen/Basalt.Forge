@@ -215,6 +215,17 @@ class TrialLedger:
         self._append(payload)
         self._trials[str(result["config_key"])] = payload
 
+    def record_picks(self, use_case: str, metric_key: str, picks: dict[str, Any]) -> None:
+        self._append(
+            {
+                "event": "PICKS",
+                "ts": time.time(),
+                "use_case": use_case,
+                "metric": metric_key,
+                "picks": picks,
+            }
+        )
+
     def get(self, config_key: str) -> dict[str, Any] | None:
         return self._trials.get(config_key)
 

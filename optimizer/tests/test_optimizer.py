@@ -70,7 +70,12 @@ from tools.optimize.probe import (  # noqa: E402
     get_largest_context,
     parse_nvidia_smi_csv,
 )
-from tools.optimize.report import select_picks, write_html_report  # noqa: E402
+from tools.optimize.report import (  # noqa: E402
+    build_result_view,
+    select_picks,
+    select_retry_targets,
+    write_html_report,
+)
 from tools.optimize.state import TrialLedger  # noqa: E402
 
 
@@ -390,6 +395,112 @@ class QuickComparisonTests(unittest.TestCase):
                 shorter = dict(anchor, max_context=65536)
                 ranked = cli._quick_candidates(anchor, [shorter, peer], p, USE_CASES["max-context"])
                 self.assertEqual(ranked[0], peer if record["plans"]["peer"]["starts"] else shorter)
+
+    def test_retry_flagged_reruns_only_the_selected_trial_and_refreshes_picks(self):
+        machine = make_probe()
+        calls = []
+        outcomes = [
+            {"status": "OK", "tg_tps": 100.0, "pp_tps": 1500.0, "pp_by_depth": {"16384": 1500},
+             "fixtures": "conv", "anomalies": ["Throughput varied by 40%."]},
+            {"status": "OK", "tg_tps": 110.0, "pp_tps": 1500.0, "pp_by_depth": {"16384": 1500},
+             "fixtures": "conv"},
+        ]
+
+        def measure(_bench, _model, config, _probe, uc, **kwargs):
+            calls.append(config)
+            outcome = dict(outcomes[len(calls) - 1])
+            outcome["context"] = config.get("max_context", 8192)
+            if uc.driver == "server":
+                outcome.update(agg_tps=210, min_stream_tps=95, pp_tps=0)
+            return outcome
+
+        base = ["test.basalt", "--json", "--run", "--quick", "--use-case", "single",
+                "--no-fit-prune", "--no-probe-ceiling"]
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(cli, "probe_system", return_value=machine),
+            patch.object(cli, "run_bench_trial", side_effect=measure),
+            patch.object(cli, "_validate_config", return_value=True),
+        ):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = cli.main([*base, "--max-runs", "1", "--community-dir", tmp, "--out", tmp])
+            self.assertEqual(code, 0)
+            first = json.loads(out.getvalue())
+            flagged = first["trials"][0]
+            self.assertEqual(flagged["trial_id"], "t001")
+            self.assertEqual(flagged["anomalies"], ["Throughput varied by 40%."])
+            out2, err2 = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
+                code = cli.main([*base, "--community-dir", tmp, "--resume", tmp,
+                                 "--retry-flagged", "--retry-trial", "t001"])
+            self.assertEqual(code, 0)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1], flagged["config"])
+            doc = json.loads(out2.getvalue())
+            self.assertEqual(len(doc["trials"]), 1)
+            retried = doc["trials"][0]
+            self.assertEqual(retried["trial_id"], "t002")
+            self.assertEqual(retried["tg_tps"], 110.0)
+            self.assertNotIn("anomalies", retried)
+            self.assertIn("Re-measuring t001 as t002", retried["retry_reason"])
+            summary = json.loads((Path(tmp) / "summary.json").read_text())
+            self.assertEqual(summary["views"]["single"]["picks"]["fastest"]["trial_id"], "t002")
+            self.assertIn("retry=Re-measuring", err2.getvalue())
+            report = (Path(tmp) / "report.html").read_text()
+            self.assertIn("Trial picks", report)
+            self.assertIn("Re-measuring t001 as t002", report)
+
+    def test_retry_keeps_saved_effects_and_out_of_bounds_in_rewritten_report(self):
+        machine = make_probe()
+        outcomes = [
+            {"status": "OK", "tg_tps": 100.0, "pp_tps": 1500.0, "pp_by_depth": {"16384": 1500},
+             "fixtures": "conv", "anomalies": ["Throughput varied by 40%."]},
+            {"status": "OK", "tg_tps": 110.0, "pp_tps": 1500.0, "pp_by_depth": {"16384": 1500},
+             "fixtures": "conv"},
+        ]
+        calls = []
+
+        def measure(_bench, _model, config, _probe, uc, **kwargs):
+            calls.append(config)
+            outcome = dict(outcomes[len(calls) - 1])
+            outcome["context"] = config.get("max_context", 8192)
+            return outcome
+
+        saved_analysis = {
+            "factor": "kv",
+            "level_means": {"int8": 120.0, "fp16": 80.0},
+            "delta": 40.0,
+            "best_level": "int8",
+        }
+        base = ["test.basalt", "--json", "--run", "--quick", "--use-case", "single",
+                "--no-fit-prune", "--no-probe-ceiling"]
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(cli, "probe_system", return_value=machine),
+            patch.object(cli, "run_bench_trial", side_effect=measure),
+            patch.object(cli, "_validate_config", return_value=True),
+        ):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main([*base, "--max-runs", "1", "--community-dir", tmp,
+                                           "--out", tmp]), 0)
+            summary_path = Path(tmp) / "summary.json"
+            summary = json.loads(summary_path.read_text())
+            summary.update(analysis_use_case="single", effects=[saved_analysis], morris=[],
+                           out_of_bounds={"max_context": [262144]})
+            summary_path.write_text(json.dumps(summary))
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main([*base, "--community-dir", tmp, "--resume", tmp,
+                                           "--retry-flagged", "--retry-trial", "t001"]), 0)
+            report = (Path(tmp) / "report.html").read_text()
+            self.assertIn("<h2>Estimated setting effects</h2>", report)
+            self.assertIn("kv", report)
+            self.assertIn("Out-of-bounds levels", report)
+            self.assertIn("max_context: 262144", report)
+            saved = json.loads(summary_path.read_text())
+            self.assertEqual(saved["effects"], [saved_analysis])
+            self.assertEqual(saved["out_of_bounds"], {"max_context": [262144]})
+            self.assertEqual(saved["analysis_use_case"], "single")
 
     def test_rejected_config_preserves_existing_profile(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(cli, "_validate_config", return_value=False):
@@ -949,6 +1060,43 @@ class MeasurementTests(unittest.TestCase):
         self.assertIn("How to read the measurements", doc)
         self.assertIn("Measurements and notes", self.render_report([dict(row, anomalies=["Noisy"])]))
 
+    def test_result_view_shares_picks_warnings_notes_and_labels(self) -> None:
+        clean = trial("t1", tg=120.0, pp=0.0, ctx=65536, config={"kv": "int8"})
+        flagged = trial("t2", tg=200.0, pp=0.0, ctx=32768, config={"kv": "fp8"})
+        flagged["anomalies"] = ["Throughput varied by 40%."]
+        flagged["retry_reason"] = "Re-measuring t0 as t2. Noisy"
+        view = build_result_view([clean, flagged], metric_key="tg_tps", use_case="multi-user")
+        self.assertEqual(view["labels"]["goal"], "Multi-user")
+        self.assertEqual(view["picks"]["fastest"]["trial_id"], "t2")
+        self.assertIn("Throughput varied by 40%.", view["picks"]["fastest"]["warnings"])
+        self.assertTrue(view["trial_notes"]["t2"][0]["warning"])
+        doc = self.render_report([clean, flagged])
+        self.assertIn("Trial picks", doc)
+        self.assertIn("Fastest · t2", doc)
+        self.assertIn("Throughput varied by 40%.", doc)
+        self.assertIn("Re-measuring t0 as t2. Noisy", doc)
+
+    def test_retry_targets_only_include_flagged_trials(self) -> None:
+        clean = trial("t1", tg=100.0, pp=0.0, ctx=16384, config={"kv": "int8"})
+        flagged = trial("t2", tg=200.0, pp=0.0, ctx=16384, config={"kv": "fp8"})
+        flagged["anomalies"] = ["Noisy"]
+        malformed = trial("t3", tg=150.0, pp=0.0, ctx=16384, config={"kv": "fp16"})
+        malformed["anomalies"] = "Noisy"
+        self.assertEqual(
+            [t["trial_id"] for t in select_retry_targets([clean, flagged, malformed])],
+            ["t2", "t3"],
+        )
+        self.assertEqual(select_retry_targets([clean, flagged], only_ids=["t1"]), [])
+        self.assertEqual(
+            [t["trial_id"] for t in select_retry_targets([clean, flagged], only_ids=["t2"])],
+            ["t2"],
+        )
+        args = cli._build_parser().parse_args(
+            ["--run", "--resume", "/tmp/run", "--retry-flagged", "--retry-trial", "t002"]
+        )
+        self.assertTrue(args.retry_flagged)
+        self.assertEqual(args.retry_trial, ["t002"])
+
     def test_report_uses_multi_user_label_and_shows_retry_reason(self) -> None:
         row = trial("t2", tg=50.0, pp=0.0, ctx=65536, config={"kv": "int8"})
         row.update(use_case="multi-user", fixtures="conversation",
@@ -1342,6 +1490,17 @@ class ProbeAndLedgerTests(unittest.TestCase):
                 ledger.save_json("summary.json", {"incomplete": object()})
             self.assertEqual(json.loads(path.read_text()), {"complete": True})
             self.assertEqual(list(Path(tmp).iterdir()), [path])
+
+    def test_ledger_records_pick_snapshots_without_changing_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = TrialLedger(tmp)
+            ledger.record_result({"trial_id": "t1", "config_key": "k1", "status": "OK", "tg_tps": 100})
+            picks = {"fastest": {"trial_id": "t1", "title": "Fastest", "warnings": []}}
+            ledger.record_picks("single", "tg_tps", picks)
+            self.assertEqual([r["trial_id"] for r in TrialLedger(tmp).all_results()], ["t1"])
+            lines = (Path(tmp) / "trials.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(json.loads(lines[-1])["event"], "PICKS")
+            self.assertEqual(json.loads(lines[-1])["picks"], picks)
 
     def test_resume_after_torn_record_keeps_next_pending_event(self):
         with tempfile.TemporaryDirectory() as tmp:
