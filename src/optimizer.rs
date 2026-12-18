@@ -83,7 +83,7 @@ impl Goal {
             Goal::Single => "Speed for one conversation",
             Goal::MaxContext => "Longer inputs, possibly slower",
             Goal::Agents => "Total speed across 4 streams",
-            Goal::MultiUser => "Share capacity across 8 streams",
+            Goal::MultiUser => "Share memory across 8 streams by default",
             Goal::All => "Single, context and agents",
         }
     }

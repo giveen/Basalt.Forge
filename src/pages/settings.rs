@@ -386,7 +386,7 @@ impl Forge {
             .child(section_title("About", concat!("Basalt Forge ", env!("CARGO_PKG_VERSION"))))
             .when_some(self.s.report.as_ref().filter(|r| !r.engine_version.is_empty()), |d,r| d.child(label(format!("Basalt {}",r.engine_version),13.,SOFT)))
             .child(label(
-                "Forge is a GUI with the basalt-optimize optimizer built in. It probes the machine, runs a designed set of trials and saves the profile from the optimizer. It does not install Basalt, download models or edit your active basalt_config.json.",
+                "Forge checks your hardware, compares settings and saves a separate profile. It does not install Basalt, download models or edit your active basalt_config.json.",
                 13.,
                 SOFT,
             ))

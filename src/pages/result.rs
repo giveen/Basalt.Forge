@@ -1720,20 +1720,25 @@ impl Forge {
                 } else {
                     doc.get("config").cloned().unwrap_or(Value::Null)
                 };
-                let mut instant = panel().child(section_title(
-                    "Instant profile",
-                    "Built from the hardware probe and fit check, with no benchmarks.",
-                ));
-                instant = instant.child(
-                    row()
-                        .gap(px(8.))
-                        .child(label("Engine config check", 13., MUTED))
-                        .child(match valid {
-                            Some(true) => status_badge("PASSED", GREEN),
-                            Some(false) => status_badge("FAILED", RED),
-                            None => status_badge("NOT REPORTED", AMBER),
-                        }),
-                );
+                let mut instant = if res.status == "done" && valid != Some(false) {
+                    panel()
+                        .child(section_title(
+                            "Instant profile",
+                            "Built from the hardware probe and fit check, with no benchmarks.",
+                        ))
+                        .child(
+                            row()
+                                .gap(px(8.))
+                                .child(label("Engine configuration check", 13., MUTED))
+                                .child(if valid == Some(true) {
+                                    status_badge("Passed", GREEN)
+                                } else {
+                                    status_badge("Not reported", AMBER)
+                                }),
+                        )
+                } else {
+                    panel().child(section_title("Run files", "No instant profile was saved."))
+                };
                 if let Some(path) = &config_path {
                     instant = instant.child(label(saved_limits(&config), 13., FG));
                     instant = instant.child(mono(path.clone(), 11.5, SOFT).w_full().min_w_0());

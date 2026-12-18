@@ -144,7 +144,7 @@ impl Forge {
                         } else if run.request.mode == Mode::Plan {
                             "Probing the machine and building the plan…"
                         } else {
-                            "Probing the machine and planning the trial set. The first trial can take a while to load and benchmark."
+                            "Checking hardware and choosing settings. The first trial can take a while to load and benchmark."
                         },
                         13.5,
                         SOFT,

@@ -135,9 +135,9 @@ fn goal_chip(cx: &Context<Forge>, index: usize, goal: Goal, selected: bool) -> S
 
 fn mode_chip(cx: &Context<Forge>, index: usize, mode: Mode, selected: bool) -> Stateful<Div> {
     let hint = match mode {
-        Mode::Instant => "Probe the machine and write a fitting config. No benchmarks.",
-        Mode::Plan => "Show the factors and planned trial set. No GPU runs.",
-        Mode::Run => "Benchmark a designed set of configs and save the best profile.",
+        Mode::Instant => "Save a profile based on your hardware. No benchmarks.",
+        Mode::Plan => "Review the settings Forge will test. No benchmarks.",
+        Mode::Run => "Test settings and save the best profile for your goal.",
     };
     let chip = col()
         .min_w(px(155.))
