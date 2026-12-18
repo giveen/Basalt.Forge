@@ -251,6 +251,8 @@ The built-in optimizer sets `reasoning_effort: "none"` for raw speed trials and 
 
 **Profiles & runs** lists saved profiles, plan previews and run history. Use **Open profile**, **View plan** or **Details** to review an entry. **View run** returns to a running benchmark. **Resume** is available for stopped and interrupted live runs.
 
+Runs are grouped by model path, most recent first. Select a model heading to collapse or expand its runs. **Delete** opens a confirmation for one entry. **Remove from history** keeps its files on disk. **Move to Trash** also removes the run folder, including any saved profile, report and logs. Update commands that point to that profile before moving it. Forge leaves the model pack alone. If the folder is missing, contains extra files or cannot be verified, only history removal is available.
+
 ### 8. Settings
 
 The **Settings** page has **Basalt install** with **Browse**, **Check install**, and **Save settings**; **Python override**; **Models folder** with **Browse**; **Output folder** with **Browse** and **Open folder**; and **About**.

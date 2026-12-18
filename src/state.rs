@@ -32,6 +32,7 @@ pub enum PickPurpose {
 pub enum Modal {
     Picker,
     Confirm(PickPurpose),
+    DeleteRun { id: String, warning: Option<String> },
 }
 
 #[derive(Clone, Debug)]
@@ -142,6 +143,7 @@ pub struct ForgeState {
     pub advanced_open: bool,
     pub install_details: Option<bool>,
     pub recent: Vec<RunRecord>,
+    pub collapsed_models: std::collections::HashSet<String>,
     pub active_run: Option<ActiveRun>,
     pub result: Option<ResultData>,
     pub selected_trial: Option<(String, Value)>,
@@ -177,6 +179,7 @@ impl Default for ForgeState {
             advanced_open: false,
             install_details: None,
             recent: Vec::new(),
+            collapsed_models: Default::default(),
             active_run: None,
             result: None,
             selected_trial: None,

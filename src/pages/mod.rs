@@ -300,6 +300,9 @@ impl Forge {
     pub fn modal_view(&self, window: &mut Window, cx: &Context<Self>) -> Div {
         match self.s.modal.as_ref() {
             Some(Modal::Picker) => self.picker_view(window, cx),
+            Some(Modal::DeleteRun { id, warning }) => {
+                self.delete_run_view(id, warning.as_deref(), cx)
+            }
             Some(Modal::Confirm(PickPurpose::ConfirmRun)) => self.confirm_run_view(cx),
             Some(Modal::Confirm(PickPurpose::ConfirmStop)) => self.confirm_stop_view(cx),
             Some(Modal::Confirm(PickPurpose::DiscardSettings(_))) => modal_layer(

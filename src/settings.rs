@@ -148,6 +148,96 @@ pub fn save_recent(records: &[RunRecord]) -> Result<()> {
     save_recent_file(&data_dir().join("recent-runs.json"), records)
 }
 
+pub fn checked_run_folder(record: &RunRecord) -> Result<&Path> {
+    let dir = Path::new(&record.dir);
+    anyhow::ensure!(
+        dir.is_absolute()
+            && dir.file_name().and_then(|n| n.to_str()) == Some(&record.id)
+            && dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && dir.canonicalize().is_ok_and(|p| p == dir),
+        "The original run folder is missing or its location has changed."
+    );
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        anyhow::ensure!(
+            entry.file_type()?.is_file()
+                && matches!(
+                    entry.file_name().to_str(),
+                    Some(
+                        "forge-request.json"
+                            | "forge-output.log"
+                            | "forge-result.json"
+                            | "basalt_config.json"
+                            | "baseline.json"
+                            | "probe.json"
+                            | "report.html"
+                            | "summary.json"
+                            | "trials.jsonl"
+                    )
+                ),
+            "This folder contains extra files. Forge will leave the folder untouched."
+        );
+    }
+    let request = crate::artifacts::load_request(dir)
+        .context("Forge could not verify the original run request.")?;
+    anyhow::ensure!(
+        request.id == record.id
+            && request.run_dir == record.dir
+            && request.model == record.model
+            && request.created == record.created
+            && Path::new(&request.config_path) == dir.join("basalt_config.json")
+            && !Path::new(&request.model).starts_with(dir),
+        "The saved request does not match this run."
+    );
+    Ok(dir)
+}
+
+pub fn remove_run(records: &mut Vec<RunRecord>, id: &str, with_files: bool) -> Result<()> {
+    remove_run_from(
+        &data_dir().join("recent-runs.json"),
+        records,
+        id,
+        with_files,
+        |dir| trash::delete(dir).context("Could not move the run folder to Trash"),
+    )
+}
+
+fn remove_run_from(
+    index: &Path,
+    records: &mut Vec<RunRecord>,
+    id: &str,
+    with_files: bool,
+    move_to_trash: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let pos = records
+        .iter()
+        .position(|r| r.id == id)
+        .context("Run no longer in history")?;
+    let record = &records[pos];
+    anyhow::ensure!(
+        record.status != "running",
+        "Stop this run before deleting it."
+    );
+    let folder = if with_files {
+        Some(checked_run_folder(record)?)
+    } else {
+        None
+    };
+    let mut remaining = records.clone();
+    remaining.remove(pos);
+    // Never move files if the history index is not writable.
+    save_recent_file(index, &remaining)?;
+    if let Some(dir) = folder
+        && let Err(error) = move_to_trash(dir)
+    {
+        save_recent_file(index, records)
+            .context("Could not restore history after a Trash error")?;
+        return Err(error);
+    }
+    *records = remaining;
+    Ok(())
+}
+
 pub fn upsert_in(records: &mut Vec<RunRecord>, record: RunRecord) {
     if let Some(slot) = records.iter_mut().find(|item| item.id == record.id) {
         *slot = record;
@@ -225,6 +315,91 @@ mod tests {
             detail: format!("{id} {status}"),
             ..Default::default()
         }
+    }
+
+    fn disposable_run(temp: &Temp) -> RunRecord {
+        let model = temp.path().join("test.basalt");
+        fs::write(&model, "model").unwrap();
+        let req = crate::optimizer::prepare_request(
+            temp.path(),
+            &model,
+            &Default::default(),
+            "",
+            &temp.path().join("runs"),
+        )
+        .unwrap();
+        fs::write(&req.config_path, "{}").unwrap();
+        RunRecord {
+            dir: req.run_dir,
+            created: req.created,
+            model: req.model,
+            config_path: req.config_path,
+            ..record(&req.id, "done", "now")
+        }
+    }
+
+    #[test]
+    fn removing_history_preserves_the_folder_and_other_records() {
+        let temp = Temp::new("keep-files");
+        let index = temp.path().join("index.json");
+        let run = disposable_run(&temp);
+        let mut records = vec![run.clone(), record("other", "done", "now")];
+        remove_run_from(&index, &mut records, &run.id, false, |_| panic!()).unwrap();
+        assert!(Path::new(&run.config_path).is_file());
+        assert_eq!(records.len(), 1);
+        assert_eq!(load_recent_file(&index)[0].id, "other");
+    }
+
+    #[test]
+    fn trash_requires_matching_request_and_only_forge_files() {
+        let temp = Temp::new("folder-guard");
+        let mut run = disposable_run(&temp);
+        assert_eq!(checked_run_folder(&run).unwrap(), Path::new(&run.dir));
+        let mut mismatched = run.clone();
+        mismatched.created = "other".into();
+        assert!(checked_run_folder(&mismatched).is_err());
+        fs::write(Path::new(&run.dir).join("my notes"), "do not touch").unwrap();
+        assert!(checked_run_folder(&run).is_err());
+        run.dir = temp.path().join("missing").to_string_lossy().into_owned();
+        assert!(checked_run_folder(&run).is_err());
+    }
+
+    #[test]
+    fn running_or_unwritable_history_never_moves_files() {
+        let temp = Temp::new("blocked");
+        let run = disposable_run(&temp);
+        let mut records = vec![run.clone()];
+        assert!(remove_run_from(temp.path(), &mut records, &run.id, true, |_| panic!()).is_err());
+        records[0].status = "running".into();
+        let index = temp.path().join("index.json");
+        assert!(remove_run_from(&index, &mut records, &run.id, false, |_| panic!()).is_err());
+        assert_eq!(records.len(), 1);
+    }
+
+    #[test]
+    fn trash_failure_restores_history_and_success_targets_just_one_run() {
+        let temp = Temp::new("trash");
+        let index = temp.path().join("index.json");
+        let run = disposable_run(&temp);
+        let mut records = vec![run.clone()];
+        assert!(
+            remove_run_from(&index, &mut records, &run.id, true, |_| anyhow::bail!(
+                "busy"
+            ))
+            .is_err()
+        );
+        assert_eq!(records.len(), 1);
+        assert_eq!(load_recent_file(&index)[0].id, run.id);
+        let trash = temp.path().join("trash");
+        remove_run_from(&index, &mut records, &run.id, true, |dir| {
+            fs::rename(dir, &trash)?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(trash.join("basalt_config.json").is_file());
+        assert!(Path::new(&run.model).is_file());
+        assert!(records.is_empty());
+        assert!(load_recent_file(&index).is_empty());
     }
 
     #[test]

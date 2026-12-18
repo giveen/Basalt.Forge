@@ -71,7 +71,7 @@ pub struct Forge {
     pub s: ForgeState,
     pub inputs: HashMap<&'static str, Entity<Input>>,
     events: Sender<AppEvent>,
-    verify_control: Option<std::sync::Arc<process::ChildControl>>,
+    verify_control: Option<(String, std::sync::Arc<process::ChildControl>)>,
     pub focus: FocusHandle,
     window_dirty: bool,
     _subs: Vec<Subscription>,
@@ -209,7 +209,7 @@ pub(crate) fn run() {
                     let close_view = view.clone();
                     window.on_window_should_close(cx, move |window, cx| {
                         close_view.update(cx, |ui, _| {
-                            if let Some(control) = ui.verify_control.take() {
+                            if let Some((_, control)) = ui.verify_control.take() {
                                 control.stop();
                             }
                             ui.capture_window_bounds(window);
@@ -500,7 +500,8 @@ impl Forge {
             self.notice("Stop the active run before checking a profile.", true);
             return;
         }
-        if self.s.verify.as_ref().is_some_and(|verify| verify.running) {
+        if self.verify_control.is_some() {
+            self.notice("A profile check is already running.", false);
             return;
         }
         let Some(res) = self.s.result.as_ref() else {
@@ -561,7 +562,7 @@ impl Forge {
         let (tx, rx) = async_channel::unbounded();
         let args = verify::verify_args(&script, &root, &config_path);
         match process::spawn_streaming(&python, &args, &root, tx, None) {
-            Ok(control) => self.verify_control = Some(control),
+            Ok(control) => self.verify_control = Some((request.id, control)),
             Err(error) => {
                 if let Some(state) = self.s.verify.as_mut() {
                     state.running = false;
@@ -888,10 +889,12 @@ impl Forge {
                 }
             }
             AppEvent::Verified { serial, result } => {
+                // The user may have opened another result during this check.
+                self.verify_control = None;
                 if self.s.verify.as_ref().map(|verify| verify.serial) != Some(serial) {
+                    cx.notify();
                     return;
                 }
-                self.verify_control = None;
                 if let Some(verify) = self.s.verify.as_mut() {
                     verify.running = false;
                     match result {
@@ -1051,7 +1054,7 @@ impl Forge {
 
     pub fn request_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_notice();
-        if self.s.verify.as_ref().is_some_and(|verify| verify.running) {
+        if self.verify_control.is_some() {
             self.notice(
                 "Wait for the profile check to finish before starting a run.",
                 true,
@@ -1296,7 +1299,7 @@ impl Forge {
 
     pub fn resume_record(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_notice();
-        if self.s.verify.as_ref().is_some_and(|verify| verify.running) {
+        if self.verify_control.is_some() {
             self.notice(
                 "Wait for the profile check to finish before resuming a run.",
                 true,
@@ -1345,6 +1348,82 @@ impl Forge {
         }
         settings::save_recent(&self.s.recent).ok();
         self.spawn_request(resume_request, window, cx);
+    }
+
+    pub fn run_in_use(&self, record: &RunRecord) -> bool {
+        record.status == "running"
+            || self.s.active_run.as_ref().is_some_and(|run| {
+                run.id == record.id
+                    || (!record.config_path.is_empty()
+                        && run.request.options.compare_config.trim() == record.config_path)
+            })
+            || self
+                .verify_control
+                .as_ref()
+                .is_some_and(|(id, _)| id == &record.id)
+    }
+
+    pub fn ask_delete_run(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(record) = self.s.recent.iter().find(|r| r.id == id) else {
+            return;
+        };
+        if self.run_in_use(record) {
+            self.notice(
+                "This run is in use. Wait for it to finish before deleting it.",
+                true,
+            );
+            return;
+        }
+        let warning = settings::checked_run_folder(record)
+            .err()
+            .map(|e| e.to_string());
+        self.s.modal = Some(Modal::DeleteRun {
+            id: id.to_owned(),
+            warning,
+        });
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    pub fn delete_run(&mut self, with_files: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Modal::DeleteRun { id, warning }) = self.s.modal.take() else {
+            return;
+        };
+        window.focus(&self.focus);
+        if (with_files && warning.is_some())
+            || self
+                .s
+                .recent
+                .iter()
+                .any(|r| r.id == id && self.run_in_use(r))
+        {
+            self.notice("This run can no longer be deleted.", true);
+            return;
+        }
+        if let Err(err) = settings::remove_run(&mut self.s.recent, &id, with_files) {
+            self.notice(format!("Could not remove run. {err:#}"), true);
+            return;
+        }
+        if self
+            .s
+            .result
+            .as_ref()
+            .and_then(|r| r.record.as_ref())
+            .is_some_and(|r| r.id == id)
+        {
+            self.s.result = None;
+            self.s.selected_trial = None;
+            self.reset_verify();
+        }
+        self.notice(
+            if with_files {
+                "Run folder moved to Trash."
+            } else {
+                "Removed from history. Files kept."
+            },
+            false,
+        );
+        cx.notify();
     }
 
     pub fn open_record(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
