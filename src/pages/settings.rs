@@ -12,14 +12,14 @@ pub(super) fn with_launcher(panel: Div, cx: &Context<Forge>) -> Div {
         panel.child(action(
             cx,
             "add-launcher",
-            secondary_button("Add to applications menu"),
+            secondary_button("Add or update applications menu entry"),
             move |ui, _, _| {
                 let result = dirs::data_dir()
                     .ok_or_else(|| anyhow::anyhow!("No user data folder"))
                     .and_then(|data| install_launcher(&data, std::path::Path::new(&app)));
                 match result {
                     Ok(()) => ui.notice(
-                        "Launcher added. Keep the AppImage in its current location.",
+                        "Launcher updated. Repeat this step if the AppImage name or location changes.",
                         false,
                     ),
                     Err(e) => ui.notice(format!("Could not add launcher: {e}"), true),
@@ -73,9 +73,24 @@ fn install_launcher(data: &std::path::Path, app: &std::path::Path) -> anyhow::Re
         .replace('\\', "\\\\");
     let entry = include_str!("../../packaging/basalt-forge.desktop")
         .replace("Exec=AppRun", &format!("Exec=\"{escaped}\""));
+    // Plasma can cache the list of icon directories at login. Also install
+    // into the common fixed-size directory when scalable/apps is new.
+    let svg = include_bytes!("../../packaging/basalt-forge.svg");
+    let tree = resvg::usvg::Tree::from_data(svg, &Default::default())?;
+    let mut icon = resvg::tiny_skia::Pixmap::new(256, 256)
+        .ok_or_else(|| anyhow::anyhow!("Could not allocate the launcher icon"))?;
+    let transform = resvg::tiny_skia::Transform::from_scale(
+        256. / tree.size().width(),
+        256. / tree.size().height(),
+    );
+    resvg::render(&tree, transform, &mut icon.as_mut());
+    crate::settings::write_atomic(
+        &data.join("icons/hicolor/256x256/apps/basalt-forge.png"),
+        &icon.encode_png()?,
+    )?;
     crate::settings::write_atomic(
         &data.join("icons/hicolor/scalable/apps/basalt-forge.svg"),
-        include_bytes!("../../packaging/basalt-forge.svg"),
+        svg,
     )?;
     crate::settings::write_atomic(
         &data.join("applications/dev.giveen.basalt-forge.desktop"),
@@ -95,6 +110,12 @@ fn launcher_uses_stable_app_id_and_quoted_appimage_path() {
         fs::read_to_string(data.join("applications/dev.giveen.basalt-forge.desktop")).unwrap();
     assert!(desktop.contains(&format!("Exec=\"{}/Forge 100%%.AppImage\"", data.display())));
     assert!(desktop.contains("StartupWMClass=dev.giveen.basalt-forge"));
+    let icon = resvg::tiny_skia::Pixmap::load_png(
+        data.join("icons/hicolor/256x256/apps/basalt-forge.png"),
+    )
+    .unwrap();
+    assert_eq!((icon.width(), icon.height()), (256, 256));
+    assert!(icon.pixels().iter().any(|p| p.alpha() > 0));
     assert!(
         data.join("icons/hicolor/scalable/apps/basalt-forge.svg")
             .is_file()

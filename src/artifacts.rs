@@ -10,6 +10,7 @@ pub struct ResultData {
     pub request: Option<RunRequest>,
     pub outcome: Value,
     pub summary: Value,
+    pub ledger: Vec<Value>,
     pub probe: Value,
     pub baseline: Value,
     pub config: Value,
@@ -125,7 +126,12 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
         })
         .or_else(|| rejected.then(|| "The generated profile failed validation.".into()));
 
+    let ledger = crate::optimizer::ledger_results(
+        &dir.join("trials.jsonl"),
+        record.as_ref().map_or(0, |r| r.previous_ledger_bytes),
+    );
     ResultData {
+        ledger,
         record,
         request,
         outcome,

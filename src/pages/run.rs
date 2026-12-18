@@ -52,15 +52,26 @@ impl Forge {
             );
         };
         let elapsed = run.started.elapsed().as_secs();
+        let previous = self
+            .s
+            .recent
+            .iter()
+            .find(|r| r.id == run.id)
+            .map_or(0, |r| r.previous_secs);
         let model_name = run
             .request
             .model_path()
             .file_name()
             .map(|v| v.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Model".into());
+        let model_name = crate::models::display_name(&model_name);
+        let goal = crate::optimizer::Goal::ALL
+            .iter()
+            .find(|g| g.value() == run.request.goal)
+            .map_or(run.request.goal.as_str(), |g| g.label());
         let detail = format!(
             "{model_name} · {} · {} · {}",
-            run.request.goal,
+            goal,
             run.request.mode.label(),
             fmt_duration(elapsed)
         );
@@ -90,7 +101,15 @@ impl Forge {
             .w_full()
             .flex_wrap()
             .gap(px(10.))
-            .child(stat_card("Elapsed", fmt_duration(elapsed), "Wall clock"))
+            .child(if previous > 0 {
+                stat_card(
+                    "Total elapsed",
+                    fmt_duration(previous.saturating_add(elapsed)),
+                    "Excludes pauses",
+                )
+            } else {
+                stat_card("Elapsed", fmt_duration(elapsed), "Wall clock")
+            })
             .child(stat_card(
                 "Trials",
                 trial_count.to_string(),
@@ -127,7 +146,7 @@ impl Forge {
                 } else {
                     "—".into()
                 },
-                "Tokens seen in a passing trial",
+                "Largest passing context setting",
             ));
 
         let mut trials_panel =
@@ -243,6 +262,12 @@ impl Forge {
                             .flex_1(),
                         ),
                 );
+                if trial.earlier {
+                    table = table.child(label(format!("{} · Before resume", trial.id), 12., SOFT));
+                }
+                if let Some(reason) = &trial.retry {
+                    table = table.child(label(reason.clone(), 12., AMBER).w_full());
+                }
                 if let Some(error) = &trial.error {
                     let copied = error.clone();
                     table = table.child(

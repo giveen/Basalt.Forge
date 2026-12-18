@@ -15,7 +15,9 @@ Forge is a GUI with the optimizer built in. It uses the selected Basalt install 
 
 If Linux blocks FUSE mounts, use the portable Linux artifact or run `./Basalt-Forge-x86_64.AppImage --appimage-extract-and-run`.
 
-To add the AppImage to your Linux applications menu, move it to a permanent location, then open **Settings → About → Add to applications menu**. Repeat this after moving the file.
+To add the AppImage to your Linux applications menu, move it to a permanent location, then open **Settings → About → Add or update applications menu entry**. Repeat this if you move the file or download an update under a different name.
+
+Opening Forge again requests focus for the existing window. Only one copy can run per Forge data folder.
 
 ![Basalt Forge Optimize screen](docs/screenshots/02-optimize.png)
 
@@ -237,7 +239,7 @@ The **Run summary** shows **Install**, **Model**, **Goal**, **Mode**, **Depth**,
 
 For **Run optimizer**, Forge opens **Run the optimizer?** with **Cancel** and **Run optimizer** before it starts because the optimizer uses the GPU heavily. The **Running optimizer** page (sidebar **Current run**) shows **Elapsed**, **Trials**, **Best decode**, **Best prefill**, **Max context**, the **Trials** table (with **TTFT** for server trials), and **Output**.
 
-Select **Stop run** and confirm to stop the benchmark. The trial ledger stays in the run folder so you can resume from **Profiles & runs**.
+Select **Stop run** and confirm to stop the benchmark. Open **Profiles & runs → Details** to review completed trials, or select **Resume** to continue. Forge marks older measurements **Before resume** and explains when an unstable result needs another measurement. Total elapsed time adds recorded sessions and excludes pauses.
 
 ### 7. Profiles & runs
 

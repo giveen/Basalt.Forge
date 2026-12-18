@@ -719,6 +719,8 @@ pub fn resume_args(request: &RunRequest) -> Result<Vec<String>, String> {
 
 #[derive(Clone, Debug)]
 pub struct LiveTrial {
+    pub earlier: bool,
+    pub retry: Option<String>,
     pub id: String,
     pub status: String,
     pub tg: f64,
@@ -731,6 +733,52 @@ pub struct LiveTrial {
     pub depths: std::collections::BTreeMap<u64, f64>,
     pub ttft_ms: Option<f64>,
     pub error: Option<String>,
+}
+
+pub fn ledger_results(path: &Path, previous_bytes: u64) -> Vec<Value> {
+    use std::io::{BufRead, BufReader};
+    let Ok(file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut offset = 0;
+    for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
+        let earlier = offset < previous_bytes;
+        offset += line.len() as u64 + 1;
+        if let Ok(mut row) = serde_json::from_slice::<Value>(&line)
+            && row["event"] == "RESULT"
+            && let Some(id) = row["trial_id"].as_str()
+            && row["status"].is_string()
+            && seen.insert(id.to_owned())
+        {
+            row["earlier"] = Value::Bool(earlier);
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+pub fn prior_trials(path: &Path, boundary: u64) -> Vec<LiveTrial> {
+    ledger_results(path, boundary)
+        .into_iter()
+        .map(|row| LiveTrial {
+            earlier: row["earlier"] == true,
+            retry: row["retry_reason"].as_str().map(str::to_owned),
+            id: row["trial_id"].as_str().unwrap_or_default().into(),
+            status: row["status"].as_str().unwrap_or_default().into(),
+            tg: rate_of(&row, "tg_tps"),
+            aggregate: row["agg_tps"].as_f64(),
+            pp: rate_of(&row, "pp_tps"),
+            ctx: context_of(&row),
+            elapsed: rate_of(&row, "elapsed_s") as u64,
+            started_at: None,
+            stage: None,
+            depths: serde_json::from_value(row["pp_by_depth"].clone()).unwrap_or_default(),
+            ttft_ms: ttft_ms_of(&row),
+            error: row["error"].as_str().map(str::to_owned),
+        })
+        .collect()
 }
 
 pub fn pending_trials(path: &Path, offset: &mut u64) -> Vec<LiveTrial> {
@@ -758,6 +806,7 @@ pub fn pending_trials(path: &Path, offset: &mut u64) -> Vec<LiveTrial> {
                 parse_trial_line(&format!("[{id}] RUNNING tg=0 pp=0 ctx={ctx} (0s)"))
             {
                 trial.started_at = Some(std::time::Instant::now());
+                trial.retry = row["retry_reason"].as_str().map(str::to_owned);
                 trials.push(trial);
             }
         }
@@ -775,6 +824,8 @@ pub fn parse_trial_line(line: &str) -> Option<LiveTrial> {
     let line = line.trim();
     let caps = re.captures(line)?;
     Some(LiveTrial {
+        earlier: false,
+        retry: None,
         id: caps.get(1)?.as_str().to_string(),
         status: caps.get(2)?.as_str().to_string(),
         tg: caps.get(3)?.as_str().parse().ok()?,
@@ -1694,6 +1745,34 @@ mod tests {
                 .unwrap_err()
                 .contains("Parallel streams")
         );
+    }
+
+    #[test]
+    fn previous_trials_ignore_pending_and_damaged_records() {
+        let temp = Temp::new("prior-ledger");
+        let path = temp.path().join("trials.jsonl");
+        let old = concat!(
+            "{bad}\n",
+            r#"{"event":"RESULT","trial_id":"t001","status":"OK","agg_tps":217.2,"context":16384}"#,
+            "\n",
+            r#"{"event":"PENDING","trial_id":"t002"}"#,
+            "\n"
+        );
+        fs::write(&path, old).unwrap();
+        let offset = old.len() as u64;
+        let trials = prior_trials(&path, offset);
+        assert_eq!(trials.len(), 1);
+        assert!(trials[0].earlier);
+        assert_eq!(trials[0].aggregate, Some(217.2));
+        assert_eq!(trials[0].ctx, 16384);
+        fs::write(
+            &path,
+            format!(r#"{old}{{"event":"RESULT","trial_id":"t003","status":"OK"}}"#),
+        )
+        .unwrap();
+        let rows = ledger_results(&path, offset);
+        assert_eq!(rows[0]["earlier"], true);
+        assert_eq!(rows[1]["earlier"], false);
     }
 
     #[test]

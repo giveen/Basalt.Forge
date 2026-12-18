@@ -492,6 +492,7 @@ dependencies = [
  "gpui",
  "libc",
  "regex",
+ "resvg",
  "serde",
  "serde_json",
  "trash",

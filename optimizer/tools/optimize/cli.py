@@ -841,8 +841,13 @@ def main(argv: list[str] | None = None) -> int:
                       file=sys.stderr if a.json else sys.stdout, flush=True)
                 return rec
 
-        ledger.record_pending(tid, ckey, cfg)
         res = None if confirm or a.compare_config or a.isolate else cache.get(ckey, uc)
+        retry_reason = ""
+        if (res is None and existing and existing.get("anomalies") and not confirm
+                and not a.compare_config and not a.isolate):
+            retry_reason = f"Re-measuring {existing['trial_id']} as {tid}. {existing['anomalies'][0]}"
+            print(retry_reason, file=sys.stderr, flush=True)
+        ledger.record_pending(tid, ckey, cfg, retry_reason)
         if res is not None:
             print(f"Reusing a matching measurement for {tid}.", file=sys.stderr)
         elif uc.driver == "server":
@@ -863,6 +868,8 @@ def main(argv: list[str] | None = None) -> int:
         if not res.get("cached") and not res.get("anomalies") and not a.isolate:
             cache.put(ckey, uc, res)
         rec = {"trial_id": tid, "config_key": ckey, "config": cfg, "use_case": uc.name, **res}
+        if retry_reason:
+            rec["retry_reason"] = retry_reason
         ledger.record_result(rec)
         metrics = f" ttft={rec['ttft_ms']:.1f}ms" if rec.get("ttft_ms") is not None else ""
         if a.json and rec.get("agg_tps"):

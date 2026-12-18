@@ -78,6 +78,8 @@ fn setting(key: &str, value: Option<&Value>) -> String {
         "ram_reserve_mib" => "RAM reserve".into(),
         "vram_reserve_mib" => "GPU memory reserve".into(),
         "kv_pool" => "KV pool".into(),
+        "kv_resident" => "Resident KV".into(),
+        "suffix_draft" => "Suffix draft".into(),
         "ple_row_cache" => "Row cache".into(),
         "adapt_every" => "Expert swaps".into(),
         "conversation_cache_mib" => "Conversation cache".into(),
@@ -121,6 +123,18 @@ fn plan_values(doc: &Value, key: &str) -> String {
     } else {
         values.join(" · ")
     }
+}
+
+fn plan_field(doc: &Value, key: &str, singular: &'static str, plural: &'static str) -> Div {
+    let values = plan_values(doc, key);
+    summary_line(
+        if values.contains(" · ") {
+            plural
+        } else {
+            singular
+        },
+        values,
+    )
 }
 
 fn preview_scope(doc: &Value) -> String {
@@ -330,12 +344,44 @@ fn reference_text(reference: &Value) -> Option<String> {
     ))
 }
 
+// Merge only for display. Earlier attempts must never change the optimizer's picks.
+fn include_history(groups: &mut Vec<(String, Vec<Value>)>, ledger: &[Value]) {
+    for row in ledger {
+        let Some(goal) = row["use_case"].as_str() else {
+            continue;
+        };
+        if let Some((_, trials)) = groups.iter_mut().find(|(uc, _)| uc == goal) {
+            if let Some(existing) = trials.iter_mut().find(|t| t["trial_id"] == row["trial_id"]) {
+                existing["earlier"] = row["earlier"].clone();
+            } else {
+                trials.push(row.clone());
+            }
+        } else {
+            groups.push((goal.to_owned(), vec![row.clone()]));
+        }
+    }
+    for (_, trials) in groups {
+        trials.sort_by_key(|t| {
+            t["trial_id"]
+                .as_str()
+                .and_then(|s| s.strip_prefix('t')?.parse::<u64>().ok())
+        });
+    }
+}
+
 fn elapsed_text(res: &crate::artifacts::ResultData) -> Option<String> {
     let record = res.record.as_ref()?;
     if matches!(record.status.as_str(), "running" | "interrupted") {
         return None;
     }
     if let Some(secs) = record.elapsed_secs {
+        if record.previous_secs > 0 {
+            return Some(format!(
+                "{} this session · {} total",
+                crate::pages::run::fmt_duration(secs),
+                crate::pages::run::fmt_duration(record.previous_secs.saturating_add(secs))
+            ));
+        }
         return Some(crate::pages::run::fmt_duration(secs));
     }
     // Older records include time spent stopped between attempts.
@@ -475,6 +521,35 @@ fn speed_tiles(trial: &Value, metric: &str) -> Div {
     )
 }
 
+fn speed_comparison(winner: &Value, trials: &[Value], metric: &str) -> Option<String> {
+    let rate = rate_of(winner, metric);
+    let other = trials
+        .iter()
+        .filter(|t| {
+            t["status"] == "OK"
+                && t["trial_id"] != winner["trial_id"]
+                && t["fixtures"] == winner["fixtures"]
+        })
+        .map(|t| rate_of(t, metric))
+        .fold(0., f64::max);
+    if rate <= 0. || other <= 0. {
+        return None;
+    }
+    Some(if rate == other {
+        "The saved profile tied for the highest measured speed.".into()
+    } else if rate > other {
+        format!(
+            "The saved profile was {:.1}% faster than the next fastest profile.",
+            (rate / other - 1.) * 100.
+        )
+    } else {
+        format!(
+            "The saved profile was {:.1}% slower than the fastest trial.",
+            (1. - rate / other) * 100.
+        )
+    })
+}
+
 fn profile_summary(
     res: &crate::artifacts::ResultData,
     trials: &[Value],
@@ -560,6 +635,9 @@ fn profile_summary(
         card = card
             .child(badges.child(label(source, 12., MUTED)))
             .child(speed_tiles(trial, metric))
+            .when_some(speed_comparison(trial, trials, metric), |d, comparison| {
+                d.child(label(comparison, 13., FG))
+            })
             .child(mono(config_brief(trial), 11.5, SOFT).w_full());
         let mut note = if metric == "agg_tps" {
             "Total throughput counts all concurrent streams.".to_owned()
@@ -584,7 +662,7 @@ fn profile_summary(
         card = card.child(label(note, 12., MUTED));
     }
     if let Some(info) = info {
-        card = card.child(label(info.reason.to_owned(), 14., FG).w_full())
+        card = card.child(label(info.reason.replace(" Select the trial for first-batch, warm and replay measurements.", ""), 14., FG).w_full())
         .child(
             row().w_full().flex_wrap().gap(px(8.)).children(
                 [
@@ -609,6 +687,11 @@ fn profile_summary(
         .child(label("The saved context sets the serving limit. Resident estimates what fits without spilling to RAM. Startup estimates what may load. Neither estimate guarantees speed at that length.", 12., MUTED))
         .when(!info.anomalies.is_empty(), |d| {
             d.child(label("What lowered confidence", 13., AMBER).font_family("BasaltMedium"))
+                .child(label(if info.anomalies.iter().any(|s| s.contains("varied")) {
+                    "Pause other GPU workloads and repeat the run with more repetitions before relying on this speed."
+                } else {
+                    "Try a shorter context and verify the profile with a representative workload."
+                }, 13., FG).w_full())
                 .children(
                     info.anomalies
                         .into_iter()
@@ -630,7 +713,7 @@ fn profile_summary(
         ));
     } else if single_context {
         card = card.child(label(
-            "Only one context limit was measured successfully.",
+            if goal == "auto" { "Auto only compared successful trials at one context limit. The resident estimate is a capacity estimate. Choose Max context to test a larger window." } else { "Only one context limit was measured successfully." },
             12.,
             MUTED,
         ));
@@ -899,8 +982,7 @@ impl Forge {
                 ))
                 .child(row_cell("TTFT".into(), 92., MUTED, false))
                 .child(row_cell("Context".into(), 86., MUTED, false))
-                .child(row_cell("Time".into(), 68., MUTED, false))
-                .child(label("Settings", 11.5, MUTED).flex_1()),
+                .child(row_cell("Time".into(), 68., MUTED, false)),
         );
         for (row_index, trial) in trials.iter().enumerate() {
             let id = trial["trial_id"].as_str().unwrap_or("—").to_string();
@@ -914,14 +996,6 @@ impl Forge {
             };
             let ctx = context_of(trial);
             let elapsed = trial["elapsed_s"].as_f64().unwrap_or(0.0);
-            let brief = config_brief(trial);
-            let brief = match trial["spill_bytes"].as_u64() {
-                Some(bytes) if bytes > 0 => format!(
-                    "{:.1} GiB of experts on disk · {brief}",
-                    bytes as f64 / 1073741824.
-                ),
-                _ => brief,
-            };
             let selected = self
                 .s
                 .selected_trial
@@ -966,8 +1040,7 @@ impl Forge {
                     true,
                 ))
                 .child(row_cell(crate::pages::run::fmt_ctx(ctx), 86., SOFT, true))
-                .child(row_cell(format!("{elapsed:.0}s"), 68., MUTED, true))
-                .child(mono(brief, 10.5, MUTED).flex_1().min_w_0().truncate());
+                .child(row_cell(format!("{elapsed:.0}s"), 68., MUTED, true));
             let uc_clone = use_case.clone();
             let trial_clone = trial.clone();
             let action_id = SharedString::from(format!("trial-{group_index}-{row_index}"));
@@ -975,6 +1048,22 @@ impl Forge {
                 ui.s.selected_trial = Some((uc_clone.clone(), trial_clone.clone()));
                 cx.notify();
             }));
+            if trial["earlier"] == true {
+                table = table.child(label(format!("{id} · Before resume"), 12., SOFT));
+            }
+            if let Some(reason) = trial["retry_reason"].as_str() {
+                table = table.child(label(reason.to_owned(), 12., AMBER).w_full());
+            }
+            if let Some(bytes) = trial["spill_bytes"].as_u64().filter(|n| *n > 0) {
+                table = table.child(label(
+                    format!(
+                        "{id} · {:.1} GiB of experts on disk",
+                        bytes as f64 / 1073741824.
+                    ),
+                    12.,
+                    SOFT,
+                ));
+            }
             if !changes[row_index].is_empty() {
                 table = table.child(
                     row()
@@ -1193,12 +1282,11 @@ impl Forge {
             ));
         let header = self.page_header(title, detail, Some(header_actions.into_any_element()));
 
-        let (status_title, status_color) = match res.status.as_str() {
-            "done" => ("Completed", GREEN),
-            "failed" => ("Run failed", RED),
-            "cancelled" => ("Run stopped", AMBER),
-            "interrupted" => ("Run interrupted", AMBER),
-            _ => ("Result", MUTED),
+        let status_color = match res.status.as_str() {
+            "done" => GREEN,
+            "failed" => RED,
+            "cancelled" | "interrupted" => AMBER,
+            _ => MUTED,
         };
         let detail_line = res
             .error
@@ -1252,7 +1340,10 @@ impl Forge {
                             .flex_1()
                             .min_w_0()
                             .gap(px(4.))
-                            .child(status_badge(status_title, status_color))
+                        .when(res.status == "done", |d| d.child(row().child(status_badge("Completed", status_color))))
+                        .when(mode == Mode::Run && matches!(res.status.as_str(), "cancelled" | "interrupted"), |d| {
+                            d.child(label("Resume can reuse matching results. Forge repeats trials flagged for unstable measurements.", 12., SOFT))
+                        })
                             .child(
                                 label(readable_error(&detail_line), 13., SOFT)
                                     .w_full()
@@ -1268,8 +1359,9 @@ impl Forge {
                                     },
                                 ))
                             }),
-                    ),
-            );
+                )
+                .when_some(res.report_path.clone(), |d, report| d.child(action(cx, "result-report", secondary_button("Open report"), move |ui, _, cx| ui.open_path(&report,cx)))),
+        );
 
         let run_folder = res
             .request
@@ -1407,36 +1499,19 @@ impl Forge {
                                 secondary_button("Open run folder"),
                                 move |ui, _, cx| ui.open_path(std::path::Path::new(&folder), cx),
                             ))
-                        })
-                        .when_some(res.report_path.clone(), |d, report| {
-                            d.child(action(
-                                cx,
-                                "config-open-report",
-                                secondary_button("Open report"),
-                                move |ui, _, cx| ui.open_path(&report, cx),
-                            ))
                         });
                     profile = profile.child(actions);
                 } else {
                     let mut actions = row().w_full().flex_wrap().gap(px(8.));
-                    actions = actions
-                        .when(!run_folder.is_empty(), |d| {
-                            let folder = run_folder.clone();
-                            d.child(action(
-                                cx,
-                                "missing-open-folder",
-                                secondary_button("Open run folder"),
-                                move |ui, _, cx| ui.open_path(std::path::Path::new(&folder), cx),
-                            ))
-                        })
-                        .when_some(res.report_path.clone(), |d, report| {
-                            d.child(action(
-                                cx,
-                                "missing-open-report",
-                                secondary_button("Open report"),
-                                move |ui, _, cx| ui.open_path(&report, cx),
-                            ))
-                        });
+                    actions = actions.when(!run_folder.is_empty(), |d| {
+                        let folder = run_folder.clone();
+                        d.child(action(
+                            cx,
+                            "missing-open-folder",
+                            secondary_button("Open run folder"),
+                            move |ui, _, cx| ui.open_path(std::path::Path::new(&folder), cx),
+                        ))
+                    });
                     profile = profile.child(actions);
                 }
                 body = body.child(profile);
@@ -1515,6 +1590,7 @@ impl Forge {
                     );
                 }
 
+                include_history(&mut groups, &res.ledger);
                 if groups.is_empty() {
                     body = body.child(panel().child(label(
                         if matches!(res.status.as_str(), "cancelled" | "interrupted") {
@@ -1620,19 +1696,44 @@ impl Forge {
                                 compact_value(&doc["quant"])
                             ),
                         ))
-                        .child(summary_line("Workload", workload_label(&doc["fixtures"])))
-                        .child(summary_line("GPU modes", plan_values(doc, "gpu_topology")))
-                        .child(summary_line("KV formats", plan_values(doc, "kv")))
                         .child(summary_line(
+                            "Workload",
+                            match doc["use_case"].as_str() {
+                                Some("agents") => format!(
+                                    "Multiple agents · {} prompts",
+                                    workload_label(&doc["fixtures"])
+                                ),
+                                Some("multi-user") => format!(
+                                    "Multiple users · {} prompts",
+                                    workload_label(&doc["fixtures"])
+                                ),
+                                _ => workload_label(&doc["fixtures"]),
+                            },
+                        ))
+                        .child(plan_field(doc, "gpu_topology", "GPU mode", "GPU modes"))
+                        .child(plan_field(doc, "kv", "KV format", "KV formats"))
+                        .child(plan_field(
+                            doc,
+                            "max_context",
+                            "Context limit",
                             "Context limits",
-                            plan_values(doc, "max_context"),
                         ))
                         .child(summary_line(
                             "Profiles to test",
                             compact_value(&doc["planned_configs"]),
                         ))
                         .when_some(doc["repetitions"].as_u64(), |d, reps| {
-                            d.child(summary_line("Initial passes per profile", reps.to_string()))
+                            d.child(summary_line(
+                                "Passes per profile",
+                                if reps >= 2 {
+                                    format!(
+                                        "{reps} initially, up to {} if speeds vary",
+                                        reps.saturating_add(2)
+                                    )
+                                } else {
+                                    reps.to_string()
+                                },
+                            ))
                         })
                         .when_some(reference_text(&doc["reference"]), |rows, text| {
                             rows.child(summary_line("Starting profile reference", text))
@@ -2041,7 +2142,7 @@ mod tests {
     }
 
     #[test]
-    fn resumed_run_uses_latest_session_duration() {
+    fn resumed_run_distinguishes_sessions_from_pauses() {
         let mut result = crate::artifacts::ResultData {
             record: Some(crate::settings::RunRecord {
                 created: "2026-12-17T09:43:00Z".into(),
@@ -2053,10 +2154,32 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(elapsed_text(&result).as_deref(), Some("1:21"));
+        result.record.as_mut().unwrap().previous_secs = 76;
+        assert_eq!(
+            elapsed_text(&result).as_deref(),
+            Some("1:21 this session · 2:37 total")
+        );
         result.record.as_mut().unwrap().elapsed_secs = None;
         assert_eq!(
             elapsed_text(&result).as_deref(),
             Some("51:21 (includes pauses)")
+        );
+    }
+
+    #[test]
+    fn ledger_recovers_stopped_trials_and_deduplicates_reused_trials() {
+        use serde_json::json;
+        let old = json!({"trial_id":"t001","use_case":"agents","earlier":true,"agg_tps":200,"status":"OK"});
+        let new = json!({"trial_id":"t003","use_case":"agents","earlier":false,"agg_tps":210,"status":"OK"});
+        let mut groups = Vec::new();
+        super::include_history(&mut groups, std::slice::from_ref(&old));
+        assert_eq!(groups[0].1[0]["trial_id"], "t001");
+        let mut groups = vec![("agents".into(), vec![new.clone()])];
+        super::include_history(&mut groups, &[old.clone(), new.clone()]);
+        assert_eq!(groups[0].1, vec![old, new.clone()]);
+        assert_eq!(
+            super::speed_comparison(&new, &groups[0].1, "agg_tps").unwrap(),
+            "The saved profile was 5.0% faster than the next fastest profile."
         );
     }
 

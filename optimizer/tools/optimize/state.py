@@ -190,10 +190,11 @@ class TrialLedger:
             f.flush()
             os.fsync(f.fileno())
 
-    def record_pending(self, trial_id: str, config_key: str, config: dict[str, Any]) -> None:
+    def record_pending(self, trial_id: str, config_key: str, config: dict[str, Any], retry_reason: str = "") -> None:
         self._append(
             {
                 "event": "PENDING",
+                **({"retry_reason": retry_reason} if retry_reason else {}),
                 "trial_id": trial_id,
                 "config_key": config_key,
                 "config": config,

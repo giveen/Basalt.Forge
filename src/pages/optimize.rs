@@ -569,7 +569,11 @@ impl Forge {
                     let model = &s.models[i];
                     let is_selected = s.settings.model_path == model.path;
                     let path = model.path.clone();
-                    let tooltip_path = path.clone();
+                    let tooltip_path = if model.description.is_empty() {
+                        path.clone()
+                    } else {
+                        format!("{}\n{path}", model.description)
+                    };
                     let face = row()
                         .flex_none()
                         .w_full()
@@ -729,6 +733,7 @@ impl Forge {
                         .map(|(i, mode)| mode_chip(cx, i, *mode, form.mode == *mode)),
                 ),
             )
+            .when(form.mode == Mode::Instant, |d| d.child(label("Instant skips benchmarks. Select Run optimizer or Preview plan to choose Quick or Full.",12.5,SOFT).w_full()))
             .when(form.mode != Mode::Instant, |d| {
                 d.child(
                     col()

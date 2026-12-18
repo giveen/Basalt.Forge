@@ -208,14 +208,20 @@ pub(crate) fn run() {
                     let view = cx.new(|cx| Forge::new(window, cx, settings));
                     let close_view = view.clone();
                     window.on_window_should_close(cx, move |window, cx| {
-                        close_view.update(cx, |ui, _| {
+                        close_view.update(cx, |ui, cx| {
+                            if ui.settings_dirty() {
+                                ui.s.modal = Some(Modal::Confirm(PickPurpose::DiscardAndClose));
+                                window.focus(&ui.focus);
+                                cx.notify();
+                                return false;
+                            }
                             if let Some((_, control)) = ui.verify_control.take() {
                                 control.stop();
                             }
                             ui.capture_window_bounds(window);
                             ui.persist_window();
-                        });
-                        true
+                            true
+                        })
                     });
                     view
                 },
@@ -326,7 +332,11 @@ impl Forge {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 Timer::after(Duration::from_millis(450)).await;
-                let result = this.update_in(cx, |ui, _window, cx| {
+                let result = this.update_in(cx, |ui, window, cx| {
+                    if fs::remove_dir(settings::data_dir().join("activate-window")).is_ok() {
+                        cx.activate(true);
+                        window.activate_window();
+                    }
                     let mut changed = false;
                     if let Some(notice) = &ui.s.notice
                         && !notice.error
@@ -828,9 +838,13 @@ impl Forge {
             AppEvent::PendingTrial { run_id, trial } => {
                 if let Some(active) = self.s.active_run.as_mut()
                     && active.id == run_id
-                    && !active.live_trials.iter().any(|t| t.id == trial.id)
                 {
-                    active.live_trials.push(trial);
+                    if let Some(existing) = active.live_trials.iter_mut().find(|t| t.id == trial.id)
+                    {
+                        existing.retry = trial.retry;
+                    } else {
+                        active.live_trials.push(trial);
+                    }
                     cx.notify();
                 }
             }
@@ -862,6 +876,7 @@ impl Forge {
                                 .find(|item| item.id == trial.id)
                             {
                                 trial.started_at = existing.started_at;
+                                trial.retry = existing.retry.take().or(trial.retry);
                                 *existing = trial;
                             } else {
                                 if trial.status == "RUNNING" {
@@ -1021,6 +1036,8 @@ impl Forge {
                 dir: active.request.run_dir.clone(),
                 created: active.request.created.clone(),
                 elapsed_secs,
+                previous_secs: 0,
+                previous_ledger_bytes: 0,
                 updated: now.clone(),
                 model: active.request.model.clone(),
                 model_name,
@@ -1144,6 +1161,8 @@ impl Forge {
             dir: request.run_dir.clone(),
             created: request.created.clone(),
             elapsed_secs: None,
+            previous_secs: 0,
+            previous_ledger_bytes: 0,
             updated: now,
             model: request.model.clone(),
             model_name: model.name.clone(),
@@ -1185,6 +1204,15 @@ impl Forge {
         let log_path = Path::new(&request.run_dir).join("forge-output.log");
         let ledger = log_path.with_file_name("trials.jsonl");
         let mut offset = fs::metadata(&ledger).map_or(0, |m| m.len());
+        let live_trials = optimizer::prior_trials(&ledger, offset);
+        let mut best_tg = 0.0_f64;
+        let mut best_pp = 0.0_f64;
+        let mut max_ctx = 0;
+        for trial in live_trials.iter().filter(|t| t.status == "OK") {
+            best_tg = best_tg.max(trial.tg);
+            best_pp = best_pp.max(trial.pp);
+            max_ctx = max_ctx.max(trial.ctx);
+        }
         let (tx, rx) = async_channel::unbounded::<ProcessEvent>();
         let control = match process::spawn_streaming(&program, &args, &root, tx, Some(log_path)) {
             Ok(control) => control,
@@ -1248,11 +1276,11 @@ impl Forge {
             request,
             control,
             started: std::time::Instant::now(),
-            live_trials: Vec::new(),
+            live_trials,
             log: Vec::new(),
-            best_tg: 0.0,
-            best_pp: 0.0,
-            max_ctx: 0,
+            best_tg,
+            best_pp,
+            max_ctx,
         });
         self.s.page = Page::Run;
         self.s.notice = None;
@@ -1264,6 +1292,14 @@ impl Forge {
         let modal = self.s.modal.take();
         self.s.pending_confirm = None;
         match modal {
+            Some(Modal::Confirm(PickPurpose::DiscardAndClose)) => {
+                if let Some((_, control)) = self.verify_control.take() {
+                    control.stop();
+                }
+                self.capture_window_bounds(window);
+                self.persist_window();
+                window.remove_window();
+            }
             Some(Modal::Confirm(PickPurpose::DiscardSettings(page))) => {
                 self.revert_settings(cx);
                 self.navigate(page, window, cx);
@@ -1318,6 +1354,13 @@ impl Forge {
             self.notice("The saved run request is missing.", true);
             return;
         };
+        if request.id != record.id || Path::new(&request.run_dir) != Path::new(&record.dir) {
+            self.notice(
+                "The saved request belongs to a different run folder. Start a new run instead.",
+                true,
+            );
+            return;
+        }
         if request.mode != Mode::Run {
             self.notice("Only live optimizer runs can be resumed.", true);
             return;
@@ -1343,6 +1386,11 @@ impl Forge {
         if let Some(slot) = self.s.recent.iter_mut().find(|r| r.id == id) {
             slot.status = "running".into();
             slot.detail = "Resuming…".into();
+            slot.previous_secs = slot
+                .previous_secs
+                .saturating_add(slot.elapsed_secs.unwrap_or_default());
+            slot.previous_ledger_bytes =
+                fs::metadata(Path::new(&slot.dir).join("trials.jsonl")).map_or(0, |m| m.len());
             slot.elapsed_secs = Some(0);
             slot.updated = now;
         }

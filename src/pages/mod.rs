@@ -132,9 +132,18 @@ impl Forge {
             .map(|r| r.engine_version.clone())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "Unknown".into());
+        let unsaved = s.settings.root != s.saved_settings.root
+            || s.settings.python != s.saved_settings.python;
         let ready = s.report.as_ref().is_some_and(|r| r.valid);
-        let status_color = if ready { GREEN } else { AMBER };
-        let status_text = if s.validating {
+        let status_color = if ready && !unsaved { GREEN } else { AMBER };
+        let root_name = if unsaved {
+            "Draft".to_string()
+        } else {
+            root_name
+        };
+        let status_text = if unsaved {
+            "Unsaved install changes"
+        } else if s.validating {
             "Checking install…"
         } else if ready {
             "Basalt install ready"
@@ -206,8 +215,7 @@ impl Forge {
                             label(short_model(&model), 11.5, FG)
                                 .font_family("BasaltMedium")
                                 .w_full()
-                                .min_w_0()
-                                .truncate(),
+                                .min_w_0(),
                         )
                         .child(
                             mono(
@@ -305,7 +313,9 @@ impl Forge {
             }
             Some(Modal::Confirm(PickPurpose::ConfirmRun)) => self.confirm_run_view(cx),
             Some(Modal::Confirm(PickPurpose::ConfirmStop)) => self.confirm_stop_view(cx),
-            Some(Modal::Confirm(PickPurpose::DiscardSettings(_))) => modal_layer(
+            Some(Modal::Confirm(
+                PickPurpose::DiscardSettings(_) | PickPurpose::DiscardAndClose,
+            )) => modal_layer(
                 col()
                     .w(px(440.))
                     .p(px(22.))
@@ -315,7 +325,14 @@ impl Forge {
                     .occlude()
                     .child(label("Discard unsaved settings?", 18., FG))
                     .child(label(
-                        "Stay on Settings to save your changes, or discard them and leave.",
+                        if matches!(
+                            self.s.modal,
+                            Some(Modal::Confirm(PickPurpose::DiscardAndClose))
+                        ) {
+                            "Stay to save your changes, or discard them and close Forge."
+                        } else {
+                            "Stay on Settings to save your changes, or discard them and leave."
+                        },
                         14.,
                         SOFT,
                     ))

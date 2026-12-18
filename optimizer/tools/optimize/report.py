@@ -86,8 +86,7 @@ def describe_selection(best, probe, baseline, reason):
         reason += f" Context is per conversation ({selected:,} tokens). Concurrent requests share memory."
     spec = f" · spec={cfg['spec']}" if "spec" in cfg else ""
     if best.get("waves"):
-        reason += (f" Ranked on {best['valid_reps']} fresh batches. "
-                   "Select the trial for first-batch, warm and replay measurements.")
+        reason += f" Forge compared median total throughput across {best['valid_reps']} batches, excluding replay."
     return dict(reason=f"{best['trial_id']} · {topology} GPU · {cfg.get('kv', 'default')} KV{spec}. {reason}",
                 reference=best.get("reference"), trial_id=best["trial_id"],
                 confidence=confidence, anomalies=issues, cached=bool(best.get("cached")),
@@ -278,6 +277,9 @@ def write_html_report(
         spill = f"{t['spill_bytes'] / 1024**3:.1f}" if t.get("spill_bytes") else "—"
         disk_cell = f"<td>{spill}</td>" if show_spill else ""
         fixtures = " · ".join(fixture_labels.get(f, f) for f in str(t.get("fixtures", "—")).split(","))
+        if t.get("use_case") in ("agents", "multi-user"):
+            goal_label = "Multiple agents" if t["use_case"] == "agents" else "Multiple users"
+            fixtures = f"{goal_label} · {fixtures} prompts"
         notes = [*t.get("anomalies", [])]
         if t.get("refinement"):
             notes.append(f"Changed {t['refinement']['factor']} from trial {t['refinement']['from']}.")
@@ -362,7 +364,7 @@ def write_html_report(
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>Basalt Forge · {html.escape(probe.pack.model or probe.pack.arch)}</title>
+<title>{html.escape(probe.pack.model or probe.pack.arch)} · {html.escape(p.parent.name)} · Basalt Forge</title>
 <style>
 body {{ color-scheme:dark; margin:auto; max-width:1260px; padding:clamp(14px,4vw,54px); background:#111418; color:#eff1f4; font:15px/1.55 system-ui,sans-serif; font-variant-numeric:tabular-nums }}
 header {{ color:#ff925e; font-size:12px; font-weight:700; letter-spacing:.13em }}

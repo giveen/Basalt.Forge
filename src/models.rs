@@ -40,6 +40,13 @@ fn pack_description(name: &str, catalog: &[serde_json::Value]) -> String {
         return String::new();
     };
     let mut parts = Vec::new();
+    if let Some(blurb) = entry["description"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(blurb.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
     match entry["type"].as_str() {
         Some("moe") => parts.push("Mixture of experts".to_string()),
         Some("dense") => parts.push("Dense model".to_string()),
@@ -174,6 +181,13 @@ mod tests {
             "Mixture of experts · 1,048,576 token limit · text, image"
         );
         assert!(pack_description("Qwen4-35B-A3B2.basalt", &catalog).is_empty());
+        assert_eq!(
+            pack_description(
+                "example.basalt",
+                &[serde_json::json!({"id":"example", "description":"Fast\n chat model"})]
+            ),
+            "Fast chat model"
+        );
         assert_eq!(display_name("model-1234.basalt"), "model-1234");
     }
 

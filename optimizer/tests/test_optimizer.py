@@ -513,6 +513,22 @@ class QuickComparisonTests(unittest.TestCase):
                 self.assertTrue(Path(doc["config_path"]).is_file())
             return calls, doc
 
+    def test_retry_explains_flagged_trial_in_ledger_and_result(self):
+        flagged = {"trial_id": "t000", "status": "OK", "anomalies": ["Throughput varied by 40%."]}
+        written = []
+        original = cli.TrialLedger._append
+
+        def capture(ledger, payload):
+            written.append(payload)
+            original(ledger, payload)
+
+        with patch.object(cli.TrialLedger, "get", return_value=flagged), patch.object(cli.TrialLedger, "_append", capture):
+            self.run_cli()
+        for event in ("PENDING", "RESULT"):
+            row = next(r for r in written if r["event"] == event)
+            self.assertIn("Re-measuring t000 as t001", row["retry_reason"])
+            self.assertIn("40%", row["retry_reason"])
+
     def test_saved_profile_comparison_matches_preview_and_preserves_input(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "saved.json"

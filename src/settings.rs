@@ -109,6 +109,9 @@ pub struct RunRecord {
     pub updated: String,
     /// Wall time for the latest optimizer invocation, excluding time paused.
     pub elapsed_secs: Option<u64>,
+    pub previous_secs: u64,
+    /// Byte boundary before the most recent resume, excluding new attempts.
+    pub previous_ledger_bytes: u64,
     pub model: String,
     pub model_name: String,
     pub mode: String,
