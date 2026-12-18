@@ -676,6 +676,7 @@ pub struct LiveTrial {
     pub id: String,
     pub status: String,
     pub tg: f64,
+    pub aggregate: Option<f64>,
     pub pp: f64,
     pub ctx: u64,
     pub elapsed: u64,
@@ -725,11 +726,17 @@ pub fn parse_trial_line(line: &str) -> Option<LiveTrial> {
         r"^\[(t\d+)\]\s+(\S+)\s+tg=([0-9]+(?:\.[0-9]+)?)\s+pp=([0-9]+(?:\.[0-9]+)?)\s+ctx=(\d+)\s+\((\d+)(?:\.\d+)?s\)(?:\s+ttft=([0-9]+(?:\.[0-9]+)?)ms)?",
     )
     .expect("trial progress expression"));
-    let caps = re.captures(line.trim())?;
+    let line = line.trim();
+    let caps = re.captures(line)?;
     Some(LiveTrial {
         id: caps.get(1)?.as_str().to_string(),
         status: caps.get(2)?.as_str().to_string(),
         tg: caps.get(3)?.as_str().parse().ok()?,
+        aggregate: line[caps.get(0)?.end()..]
+            .trim_start()
+            .strip_prefix("agg=")
+            .and_then(|rest| rest.split_whitespace().next()?.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0),
         pp: caps.get(4)?.as_str().parse().ok()?,
         ctx: caps.get(5)?.as_str().parse().ok()?,
         elapsed: caps.get(6)?.as_str().parse().ok()?,

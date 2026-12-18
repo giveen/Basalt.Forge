@@ -101,24 +101,42 @@ fn plot(scope: &str, name: &'static str, color: u32, mut values: Series) -> Div 
     )
 }
 
-fn charts(scope: &str, decode: Series, prefill: Series) -> Div {
+fn charts(scope: &str, decode: Series, second: Series, server: bool) -> Div {
     row()
         .w_full()
         .items_start()
         .flex_wrap()
         .gap(px(12.))
-        .child(plot(scope, "Decode", ACCENT, decode))
-        .child(plot(scope, "Prefill", GREEN, prefill))
+        .child(plot(
+            scope,
+            if server {
+                "Median per stream"
+            } else {
+                "Decode"
+            },
+            ACCENT,
+            decode,
+        ))
+        .child(plot(
+            scope,
+            if server { "Total" } else { "Prefill" },
+            GREEN,
+            second,
+        ))
 }
 
-pub(super) fn live(trials: &[LiveTrial]) -> Div {
+pub(super) fn live(trials: &[LiveTrial], server: bool) -> Div {
     let running = trials.last().filter(|t| t.status == "RUNNING");
     let stage = running
         .and_then(|t| t.stage.as_deref())
         .unwrap_or("Starting trial…");
     let mut pane = panel().child(section_title(
         "Live throughput",
-        "Decode generates output. Prefill reads the prompt. Each chart has its own scale.",
+        if server {
+            SERVER_NOTE
+        } else {
+            "Decode generates output. Prefill reads the prompt. Each chart has its own scale."
+        },
     ));
     if let Some(t) = running {
         let mut status = row()
@@ -139,8 +157,8 @@ pub(super) fn live(trials: &[LiveTrial]) -> Div {
         }
         pane = pane.child(status);
     }
-    let (decode, prefill) = live_series(trials);
-    pane.child(charts("live", decode, prefill))
+    let (decode, second) = live_series(trials, server);
+    pane.child(charts("live", decode, second, server))
 }
 
 fn depth_label(id: &str, depth: u64) -> String {
@@ -151,7 +169,9 @@ fn depth_label(id: &str, depth: u64) -> String {
     }
 }
 
-fn live_series(trials: &[LiveTrial]) -> (Series, Series) {
+pub(super) const SERVER_NOTE: &str = "Per stream shows the median decode rate. Total counts tokens from all streams over wall time and determines the ranking.";
+
+fn live_series(trials: &[LiveTrial], server: bool) -> (Series, Series) {
     let mut decode = Vec::new();
     let mut prefill = Vec::new();
     for t in trials
@@ -160,6 +180,12 @@ fn live_series(trials: &[LiveTrial]) -> (Series, Series) {
     {
         if t.tg > 0. {
             decode.push((t.id.clone(), t.tg));
+        }
+        if server {
+            if let Some(total) = t.aggregate {
+                prefill.push((t.id.clone(), total));
+            }
+            continue;
         }
         if t.depths.is_empty() && t.pp > 0. {
             prefill.push((t.id.clone(), t.pp));
@@ -171,13 +197,19 @@ fn live_series(trials: &[LiveTrial]) -> (Series, Series) {
     (decode, prefill)
 }
 
-pub(super) fn finished(index: usize, trials: &[Value]) -> Option<Div> {
+pub(super) fn finished(index: usize, trials: &[Value], server: bool) -> Option<Div> {
     let mut decode = Vec::new();
     let mut prefill = Vec::new();
     for t in trials.iter().filter(|t| t["status"] == "OK") {
         let id = t["trial_id"].as_str().unwrap_or("—");
         if let Some(v) = t["tg_tps"].as_f64().filter(|v| *v > 0.) {
             decode.push((id.to_string(), v));
+        }
+        if server {
+            if let Some(total) = t["agg_tps"].as_f64().filter(|v| *v > 0.) {
+                prefill.push((id.to_string(), total));
+            }
+            continue;
         }
         if let Some(depths) = t["pp_by_depth"].as_object().filter(|d| !d.is_empty()) {
             let mut sorted: Vec<_> = depths
@@ -193,13 +225,25 @@ pub(super) fn finished(index: usize, trials: &[Value]) -> Option<Div> {
         }
     }
     (!decode.is_empty() || !prefill.is_empty())
-        .then(|| charts(&format!("result-{index}"), decode, prefill))
+        .then(|| charts(&format!("result-{index}"), decode, prefill, server))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{live_series, scale};
     use crate::optimizer::parse_trial_line;
+
+    #[test]
+    fn server_stream_and_total_stay_distinct() {
+        let trial =
+            parse_trial_line("  [t002] OK tg=103.4 pp=0 ctx=65536 (12s) ttft=38ms agg=217.0")
+                .unwrap();
+        assert_eq!(trial.ttft_ms, Some(38.));
+        let legacy = parse_trial_line("[t001] OK tg=70.7 pp=0 ctx=16384 (11s)").unwrap();
+        let (streams, totals) = live_series(&[legacy, trial], true);
+        assert_eq!(streams, vec![("t001".into(), 70.7), ("t002".into(), 103.4)]);
+        assert_eq!(totals, vec![("t002".into(), 217.)]);
+    }
 
     #[test]
     fn pass_updates_keep_separate_depths_and_skip_failed_trials() {
@@ -212,7 +256,7 @@ mod tests {
             Some("Pass 2 · Prefill at 65,536 tokens")
         );
         let failed = parse_trial_line("[t001] FAIL tg=42 pp=55 ctx=4096 (0s)").unwrap();
-        let (decode, prefill) = live_series(&[failed, live]);
+        let (decode, prefill) = live_series(&[failed, live], false);
         assert_eq!(decode, vec![("t002".into(), 63.4)]);
         assert_eq!(
             prefill,

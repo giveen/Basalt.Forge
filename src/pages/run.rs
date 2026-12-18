@@ -85,6 +85,13 @@ impl Forge {
         );
 
         let trial_count = run.live_trials.len();
+        let server = crate::optimizer::metric_key(&run.request.goal) == "agg_tps";
+        let best_total = run
+            .live_trials
+            .iter()
+            .filter(|t| t.status == "OK")
+            .filter_map(|t| t.aggregate)
+            .fold(0.0, f64::max);
         let stats = row()
             .w_full()
             .flex_wrap()
@@ -96,8 +103,8 @@ impl Forge {
                 "Started so far",
             ))
             .child(stat_card(
-                if matches!(run.request.goal.as_str(), "agents" | "multi-user") {
-                    "Best stream decode"
+                if server {
+                    "Best stream median"
                 } else {
                     "Best decode"
                 },
@@ -109,8 +116,10 @@ impl Forge {
                 "From passing trials",
             ))
             .child(stat_card(
-                "Best prefill",
-                if run.best_pp > 0.0 {
+                if server { "Best total" } else { "Best prefill" },
+                if server && best_total > 0. {
+                    format!("{best_total:.1} t/s")
+                } else if !server && run.best_pp > 0.0 {
                     format!("{:.1} t/s", run.best_pp)
                 } else {
                     "—".into()
@@ -160,18 +169,10 @@ impl Forge {
                     .child(label("Trial", 11.5, MUTED).w(px(66.)))
                     .child(label("Status", 11.5, MUTED).w(px(112.)))
                     .child(
-                        label(
-                            if matches!(run.request.goal.as_str(), "agents" | "multi-user") {
-                                "Per stream"
-                            } else {
-                                "Decode"
-                            },
-                            11.5,
-                            MUTED,
-                        )
-                        .w(px(110.)),
+                        label(if server { "Per stream" } else { "Decode" }, 11.5, MUTED)
+                            .w(px(110.)),
                     )
-                    .child(label("Prefill", 11.5, MUTED).w(px(110.)))
+                    .child(label(if server { "Total" } else { "Prefill" }, 11.5, MUTED).w(px(110.)))
                     .child(label("TTFT", 11.5, MUTED).w(px(90.)))
                     .child(label("Context", 11.5, MUTED).w(px(96.)))
                     .child(label("Time", 11.5, MUTED).flex_1()),
@@ -211,7 +212,12 @@ impl Forge {
                         )
                         .child(
                             mono(
-                                if trial.pp > 0. {
+                                if server {
+                                    trial
+                                        .aggregate
+                                        .filter(|_| trial.status == "OK")
+                                        .map_or_else(|| "—".into(), |v| format!("{v:.1} t/s"))
+                                } else if trial.pp > 0. {
                                     format!("{:.1} t/s", trial.pp)
                                 } else {
                                     "—".into()
@@ -337,7 +343,7 @@ impl Forge {
                 .child(header)
                 .child(stats)
                 .when(run.request.mode == Mode::Run, |page| {
-                    page.child(super::throughput::live(&run.live_trials))
+                    page.child(super::throughput::live(&run.live_trials, server))
                 })
                 .child(trials_panel)
                 .child(log_panel),
