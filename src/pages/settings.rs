@@ -6,6 +6,29 @@ use gpui::*;
 use std::fs;
 use std::path::PathBuf;
 
+#[cfg(target_os = "linux")]
+pub(super) fn with_launcher(panel: Div, cx: &Context<Forge>) -> Div {
+    panel.when_some(std::env::var_os("APPIMAGE"), |panel, app| {
+        panel.child(action(
+            cx,
+            "add-launcher",
+            secondary_button("Add to applications menu"),
+            move |ui, _, _| {
+                let result = dirs::data_dir()
+                    .ok_or_else(|| anyhow::anyhow!("No user data folder"))
+                    .and_then(|data| install_launcher(&data, std::path::Path::new(&app)));
+                match result {
+                    Ok(()) => ui.notice(
+                        "Launcher added. Keep the AppImage in its current location.",
+                        false,
+                    ),
+                    Err(e) => ui.notice(format!("Could not add launcher: {e}"), true),
+                }
+            },
+        ))
+    })
+}
+
 fn field_button(title: &'static str) -> Div {
     secondary_button(title)
         .h(px(30.))
@@ -374,26 +397,7 @@ impl Forge {
             ));
 
         #[cfg(target_os = "linux")]
-        let about_panel = about_panel.when_some(std::env::var_os("APPIMAGE"), |panel, app| {
-            panel.child(action(
-                cx,
-                "add-launcher",
-                secondary_button("Add to applications menu"),
-                move |ui, _, cx| {
-                    let result = dirs::data_dir()
-                        .ok_or_else(|| anyhow::anyhow!("No user data folder"))
-                        .and_then(|data| install_launcher(&data, std::path::Path::new(&app)));
-                    match result {
-                        Ok(()) => ui.notice(
-                            "Launcher added. Keep the AppImage in its current location.",
-                            false,
-                        ),
-                        Err(e) => ui.notice(format!("Could not add launcher: {e}"), true),
-                    }
-                    cx.notify();
-                },
-            ))
-        });
+        let about_panel = with_launcher(about_panel, cx);
         self.page_scroll(
             "settings-scroll",
             width,

@@ -16,6 +16,29 @@ use crate::theme::*;
 use gpui::prelude::*;
 use gpui::*;
 
+fn short_model(name: &str) -> String {
+    let name = crate::models::display_name(name);
+    let n = name.chars().count();
+    if n <= 21 {
+        return name.to_owned();
+    }
+    let head: String = name.chars().take(13).collect();
+    let tail: String = name.chars().skip(n - 7).collect();
+    format!("{head}…{tail}")
+}
+
+fn trial_status(status: &str) -> &str {
+    match status {
+        "OK" => "Passed",
+        "SKIP_PRED" => "Skipped",
+        "RUNNING" => "Running",
+        "ERROR" => "Failed",
+        "TIMEOUT" => "Timed out",
+        "OOM" => "Out of memory",
+        other => other,
+    }
+}
+
 impl Forge {
     pub fn sidebar(&self, width: Pixels, cx: &Context<Self>) -> Div {
         let s = &self.s;
@@ -180,7 +203,7 @@ impl Forge {
                                 .child(label("Current run", 11., MUTED).flex_1().truncate()),
                         )
                         .child(
-                            label(crate::models::display_name(&model).to_owned(), 11.5, FG)
+                            label(short_model(&model), 11.5, FG)
                                 .font_family("BasaltMedium")
                                 .w_full()
                                 .min_w_0()
@@ -672,4 +695,13 @@ impl Forge {
                 .child(footer),
         )
     }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn sidebar_keeps_model_family_and_ending() {
+    assert_eq!(short_model("Qwen4.basalt"), "Qwen4");
+    let name = short_model("DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt");
+    assert_eq!(name, "DeepSeek-V4.1…Q8Trunk");
+    assert_eq!(trial_status("SKIP_PRED"), "Skipped");
 }

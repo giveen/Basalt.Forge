@@ -161,7 +161,7 @@ impl Forge {
                     .border_b_1()
                     .border_color(rgba(BORDER))
                     .child(label("Trial", 11.5, MUTED).w(px(66.)))
-                    .child(label("Status", 11.5, MUTED).w(px(112.)))
+                    .child(label("Status", 11.5, MUTED).w(px(122.)).flex_none())
                     .child(
                         label(if server { "Per stream" } else { "Decode" }, 11.5, MUTED)
                             .w(px(110.)),
@@ -182,14 +182,16 @@ impl Forge {
                         .border_b_1()
                         .border_color(rgba(DIVIDER))
                         .child(mono(trial.id.clone(), 12., FG).w(px(66.)))
-                        .child(row().w(px(112.)).flex_none().child(status_badge(
-                            if trial.status == "SKIP_PRED" {
-                                "Skipped".into()
-                            } else {
-                                trial.status.clone()
-                            },
-                            color,
-                        )))
+                        .child(
+                            row()
+                                .w(px(122.))
+                                .pr(px(10.))
+                                .flex_none()
+                                .child(status_badge(
+                                    super::trial_status(&trial.status).to_owned(),
+                                    color,
+                                )),
+                        )
                         .child(
                             mono(
                                 if trial.status != "OK"

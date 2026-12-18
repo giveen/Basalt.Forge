@@ -47,8 +47,18 @@ fn setting_value(key: &str, v: &Value) -> String {
         ("gpu_topology", Some("pool")) => "Pool".into(),
         ("gpu_topology", Some("split")) => "Split".into(),
         ("gpu_share", Some(ratio)) => ratio.replace(',', ":"),
-        ("max_context", _) if v.is_u64() => {
+        ("max_context" | "kv_resident" | "conversation_cache_min_tokens", _) if v.is_u64() => {
             format!("{} tokens", grouped_number(v.as_u64().unwrap()))
+        }
+        ("ple_row_cache" | "adapt_every" | "adapt_swaps", _) if v == 0 => "off".into(),
+        ("adapt_every", _) if v == 1 => "every window".into(),
+        ("adapt_every", _) if v.is_u64() => format!("every {v} windows"),
+        ("ple_row_cache", _) if v.is_u64() => {
+            format!("{} rows", grouped_number(v.as_u64().unwrap()))
+        }
+        ("resident_budget_gib", _) if v.is_number() => format!("{v} GiB"),
+        (k, _) if k.ends_with("_mib") && v.is_u64() => {
+            format!("{} MiB", grouped_number(v.as_u64().unwrap()))
         }
         ("spec", _) if v == 0 => "off".into(),
         _ if v.is_u64() => grouped_number(v.as_u64().unwrap()),
@@ -64,6 +74,13 @@ fn setting(key: &str, value: Option<&Value>) -> String {
         "kv" => "KV".into(),
         "spec" => "Draft window".into(),
         "max_running" => "Stream limit".into(),
+        "resident_budget_gib" => "Expert budget".into(),
+        "ram_reserve_mib" => "RAM reserve".into(),
+        "vram_reserve_mib" => "GPU memory reserve".into(),
+        "kv_pool" => "KV pool".into(),
+        "ple_row_cache" => "Row cache".into(),
+        "adapt_every" => "Expert swaps".into(),
+        "conversation_cache_mib" => "Conversation cache".into(),
         "no_prompt_split" => "Disable prompt splitting".into(),
         other => other.replace('_', " "),
     };
@@ -103,6 +120,27 @@ fn plan_values(doc: &Value, key: &str) -> String {
         "Engine default".into()
     } else {
         values.join(" · ")
+    }
+}
+
+fn preview_scope(doc: &Value) -> String {
+    let count = doc["factors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| f["levels"].as_array().is_some_and(|v| v.len() > 1))
+        .count();
+    let candidates = doc["candidates"].as_array().map_or(0, Vec::len);
+    if candidates == 1 {
+        "One profile is planned. This run can measure speed but cannot compare settings.".into()
+    } else if candidates > 1 {
+        "Compare the settings below. When several change together, the speed difference applies to the whole profile.".into()
+    } else if count > 1 {
+        format!(
+            "Forge samples combinations of {count} adjustable settings. A short run can identify a good profile, but may miss the effect of individual settings."
+        )
+    } else {
+        "Review the starting profile and the settings Forge will test.".into()
     }
 }
 
@@ -280,7 +318,7 @@ fn reference_text(reference: &Value) -> Option<String> {
     let rate = reference["decode_tps"].as_f64().filter(|v| *v > 0.)?;
     Some(format!(
         "{rate:.1} t/s · {} · {} · {} · {} KV · {}",
-        reference["fixtures"].as_str()?,
+        workload_label(&reference["fixtures"]),
         reference["gpu"].as_str()?,
         reference["quant"].as_str()?,
         reference["kv"].as_str()?,
@@ -637,7 +675,10 @@ impl Forge {
         {
             "Auto · single-stream trials".to_string()
         } else {
-            format!("Goal: {use_case}")
+            crate::optimizer::Goal::ALL
+                .iter()
+                .find(|g| g.value() == use_case)
+                .map_or_else(|| use_case.clone(), |g| g.label().to_owned())
         };
         let mut group = panel().child(section_title(
             heading,
@@ -663,7 +704,7 @@ impl Forge {
                 .border_b_1()
                 .border_color(rgba(BORDER))
                 .child(row_cell("Trial".into(), 64., MUTED, false))
-                .child(row_cell("Status".into(), 112., MUTED, false))
+                .child(row_cell("Status".into(), 122., MUTED, false))
                 .child(row_cell(
                     if server {
                         "Per stream".into()
@@ -683,7 +724,7 @@ impl Forge {
                 .child(row_cell("TTFT".into(), 92., MUTED, false))
                 .child(row_cell("Context".into(), 86., MUTED, false))
                 .child(row_cell("Time".into(), 68., MUTED, false))
-                .child(label("Config", 11.5, MUTED).flex_1()),
+                .child(label("Settings", 11.5, MUTED).flex_1()),
         );
         for (row_index, trial) in trials.iter().enumerate() {
             let id = trial["trial_id"].as_str().unwrap_or("—").to_string();
@@ -725,14 +766,16 @@ impl Forge {
                 .border_b_1()
                 .border_color(rgba(DIVIDER))
                 .child(row_cell(id.clone(), 64., SOFT, true))
-                .child(row().w(px(112.)).flex_none().child(status_badge(
-                    if status == "SKIP_PRED" {
-                        "Skipped".into()
-                    } else {
-                        status.clone()
-                    },
-                    status_color,
-                )))
+                .child(
+                    row()
+                        .w(px(122.))
+                        .pr(px(10.))
+                        .flex_none()
+                        .child(status_badge(
+                            super::trial_status(&status).to_owned(),
+                            status_color,
+                        )),
+                )
                 .child(row_cell(speed("tg_tps"), 116., FG, true))
                 .child(row_cell(
                     speed(if server { "agg_tps" } else { "pp_tps" }),
@@ -748,7 +791,7 @@ impl Forge {
                 ))
                 .child(row_cell(crate::pages::run::fmt_ctx(ctx), 86., SOFT, true))
                 .child(row_cell(format!("{elapsed:.0}s"), 68., MUTED, true))
-                .child(mono(brief, 10.5, MUTED).flex_1().truncate());
+                .child(mono(brief, 10.5, MUTED).flex_1().min_w_0().truncate());
             let uc_clone = use_case.clone();
             let trial_clone = trial.clone();
             let action_id = SharedString::from(format!("trial-{group_index}-{row_index}"));
@@ -758,9 +801,18 @@ impl Forge {
             }));
             if !changes[row_index].is_empty() {
                 table = table.child(
-                    label(format!("{id} · {}", changes[row_index]), 12., SOFT)
+                    row()
                         .w_full()
-                        .px(px(6.)),
+                        .items_start()
+                        .px(px(6.))
+                        .py(px(5.))
+                        .bg(rgb(WELL))
+                        .child(mono(id.clone(), 11., ACCENT).w(px(64.)).flex_none())
+                        .child(
+                            label(changes[row_index].clone(), 12., FG)
+                                .flex_1()
+                                .min_w_0(),
+                        ),
                 );
             }
             if let Some(error) = trial["error"].as_str().filter(|s| !s.is_empty())
@@ -1344,7 +1396,7 @@ impl Forge {
                         reference_text(&res.outcome["recommendation"]["reference"])
                 {
                     facts.push(fact_card("Community reference",
-                        "Matched to the saved profile and decode workload. Prompt order and engine versions can affect speed.",
+                        "Matched to the saved profile and decode workload. Context, drafting and engine versions can still differ.",
                         vec![reference]));
                 } else if show_decode_reference(&goal)
                     && res.outcome["recommendation"].get("reference").is_some()
@@ -1420,7 +1472,7 @@ impl Forge {
                 }
                 if let Some((uc, trial)) = &self.s.selected_trial {
                     let id = trial["trial_id"].as_str().unwrap_or("—");
-                    let status = trial["status"].as_str().unwrap_or("—");
+                    let status = super::trial_status(trial["status"].as_str().unwrap_or("—"));
                     let config = trial
                         .get("config")
                         .cloned()
@@ -1430,7 +1482,7 @@ impl Forge {
                         panel()
                             .child(section_title(
                                 format!("Selected trial {id} · {status} · {uc}"),
-                                match trial["spill_bytes"].as_u64() {
+                                match trial["spill_bytes"].as_u64().filter(|n| *n > 0) {
                                     Some(bytes) => format!(
                                         "{:.1} GiB of experts on disk · {} experts",
                                         bytes as f64 / 1073741824.,
@@ -1495,10 +1547,8 @@ impl Forge {
             }
             Mode::Plan => {
                 let doc = &res.outcome;
-                let mut plan = panel().child(section_title(
-                    "What Forge will test",
-                    "The plan samples possible settings. A small set of trials cannot isolate the effect of every setting.",
-                ));
+                let mut plan =
+                    panel().child(section_title("What Forge will test", preview_scope(doc)));
                 if doc.is_object() {
                     let rows = col()
                         .w_full()
@@ -1518,7 +1568,7 @@ impl Forge {
                             plan_values(doc, "max_context"),
                         ))
                         .child(summary_line(
-                            "Planned profiles",
+                            "Profiles to test",
                             compact_value(&doc["planned_configs"]),
                         ))
                         .when_some(doc["repetitions"].as_u64(), |d, reps| {
@@ -1590,7 +1640,7 @@ impl Forge {
                         ));
                         plan = plan.child(
                             label(
-                                "Possible settings · only a subset will be tested",
+                                "Available settings · Forge samples combinations",
                                 12.5,
                                 SOFT,
                             )
@@ -1818,6 +1868,26 @@ mod tests {
         }
         assert!(super::show_decode_reference("auto"));
         assert!(super::show_decode_reference("single"));
+    }
+
+    #[test]
+    fn preview_explains_sampling_and_units() {
+        let doc = json!({"factors":[{"levels":[1,2]},{"levels":[1]},{"levels":[1,3]}]});
+        assert!(super::preview_scope(&doc).contains("2 adjustable settings"));
+        assert!(super::preview_scope(&json!({"candidates":[{}]})).contains("One profile"));
+        assert_eq!(
+            super::setting_value("ple_row_cache", &json!(1048576)),
+            "1,048,576 rows"
+        );
+        assert_eq!(
+            super::setting_value("ram_reserve_mib", &json!(12288)),
+            "12,288 MiB"
+        );
+        assert_eq!(super::setting_value("adapt_every", &json!(0)), "off");
+        assert_eq!(
+            super::setting_value("resident_budget_gib", &json!("auto")),
+            "auto"
+        );
     }
 
     #[test]

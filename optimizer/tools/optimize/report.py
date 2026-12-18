@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,21 @@ def select_picks(
     return {"fastest": fastest, "balanced": balanced, "max_context": max_ctx}
 
 
+def _reference_gap(trial):
+    reference = trial.get("reference") or {}
+    rate = reference.get("decode_tps") or 0
+    local = trial.get("tg_tps") or 0
+    if (trial.get("status") != "OK" or trial.get("waves") or rate <= 0 or local <= 0
+            or not trial.get("fixtures") or trial["fixtures"] != reference.get("fixtures")):
+        return ""
+    gap = (local / rate - 1) * 100
+    comparison = "within 0.1% of" if abs(gap) < .1 else f"{abs(gap):.1f}% {'above' if gap > 0 else 'below'}"
+    note = f"Decode measured {local:,.1f} t/s, {comparison} the matched community result of {rate:,.1f} t/s."
+    if abs(gap) >= 15:
+        note += " Compare context, drafting and engine versions, then repeat with the GPU idle."
+    return note
+
+
 def describe_selection(best, probe, baseline, reason):
     cfg = best["config"]
     limits = context_limits(probe, cfg)
@@ -58,6 +74,8 @@ def describe_selection(best, probe, baseline, reason):
         confidence = "High"
     if best.get("cached"):
         reason += " Reused a recent matching measurement."
+    if gap := _reference_gap(best):
+        reason += " " + gap
     if best.get("repeat_tg_tps"):
         reason += (f" First pass {best['first_tg_tps']:.2f} t/s, "
                    f"repeat median {best['repeat_tg_tps']:.2f} t/s.")
@@ -160,6 +178,52 @@ def format_terminal_report(
     return "\n".join(lines) + "\n"
 
 
+def _speed_charts(trials, selected_id, metric_key):
+    """Keep each comparison on one workload, goal and rate unit."""
+    groups = {}
+    for trial in trials:
+        goal = trial.get("use_case", "")
+        metric = {"agents": "agg_tps", "multi-user": "agg_tps",
+                  "single": "tg_tps", "max-context": "tg_tps"}.get(goal, metric_key)
+        rate = trial.get(metric) or 0
+        if trial.get("status") == "OK" and rate > 0 and math.isfinite(rate):
+            groups.setdefault((goal, trial.get("fixtures", ""), metric), []).append((rate, trial))
+    charts = []
+    for (goal, workload, metric), rows in groups.items():
+        if len(rows) < 2:
+            continue
+        rows.sort(key=lambda pair: pair[0], reverse=True)
+        peak, fastest = rows[0]
+        unit = "Total throughput" if metric == "agg_tps" else "Decode speed"
+        goal_label = {"single": "Single stream", "agents": "Multiple agents", "max-context": "Max context",
+                      "multi-user": "Multi-user"}.get(goal, goal)
+        workload_label = {"conv": "Conversation", "struct": "Structured output"}.get(workload, workload)
+        heading = " · ".join(filter(None, [unit, goal_label, workload_label]))
+        bars = []
+        for rate, trial in rows:
+            tid = html.escape(str(trial.get("trial_id", "")))
+            saved = bool(selected_id and trial.get("trial_id") == selected_id)
+            tag = " · Saved" if saved else ""
+            ctx = int(trial.get("context") or 0)
+            bars.append(f'<div class="bar"><span>{tid}{tag}<small>{ctx:,} tokens</small></span>'
+                        f'<div class="track" aria-hidden="true"><i style="width:{100*rate/peak:.3f}%;'
+                        f'background:{"#85e1bc" if saved else "#ff925e"}"></i></div>'
+                        f'<span>{rate:,.1f} t/s</span></div>')
+        summary = ""
+        saved_rate = next((v for v, t in rows if selected_id and t.get("trial_id") == selected_id), None)
+        if saved_rate and sum(t.get("trial_id") == selected_id for _, t in rows) == 1:
+            other = max(v for v, t in rows if t.get("trial_id") != selected_id)
+            if saved_rate == other:
+                summary = "<p>The saved profile tied for the highest measured speed.</p>"
+            elif saved_rate == peak:
+                summary = f"<p>The saved profile was {(peak / other - 1) * 100:.1f}% faster than the next fastest profile.</p>"
+            else:
+                winner = html.escape(str(fastest.get("trial_id", "—")))
+                summary = f"<p>The saved profile was {(1 - saved_rate / peak) * 100:.1f}% slower than {winner}, the fastest trial.</p>"
+        charts.append(f'<h2>{html.escape(heading)}</h2>{summary}<div class="bars">{"".join(bars)}</div>')
+    return "".join(charts)
+
+
 def write_html_report(
     out_path: str | Path,
     probe: ProbeResult,
@@ -220,6 +284,8 @@ def write_html_report(
         if t.get("reference"):
             ref = t["reference"]
             notes.append(f"Matched {ref['fixtures']} reference {ref['decode_tps']:.1f} t/s on {ref['gpu']}.")
+            if gap := _reference_gap(t):
+                notes.append(gap)
         if t.get("extra_reps"):
             notes.append(f"Added {t['extra_reps']} passes due to variation.")
         for wave in t.get("waves", []):
@@ -242,7 +308,8 @@ def write_html_report(
         brief = " · ".join(f"{label}={settings[key]}" for key, label in
                            [("gpu_topology", "GPU"), ("spec", "draft"), ("max_running", "streams"), ("kv", "kv")]
                            if key in settings)
-        status = {"OK":"Passed", "SKIP_PRED":"Skipped", "ERROR":"Failed"}.get(t.get("status"), str(t.get("status","")))
+        status = {"OK": "Passed", "SKIP_PRED": "Skipped", "ERROR": "Failed", "OOM": "Out of memory",
+                  "TIMEOUT": "Timed out"}.get(t.get("status"), str(t.get("status","")))
         if notes:
             items = "".join(f"<li>{html.escape(str(note))}</li>" for note in notes)
             details.append(f"<details><summary>{tid} · Measurements and notes</summary><ul>{items}</ul></details>")
@@ -318,6 +385,10 @@ summary {{ color:#ff9b69; cursor:pointer; padding:6px 0 }}
 body>details {{ border-bottom:1px solid #353c46; padding:7px 0 }}
 pre {{ white-space:pre-wrap; word-break:break-word; max-width:320px }}
 .warn {{ color:#ffd296 }}
+.bars {{ max-height:360px; overflow:auto }}
+.bar {{ display:grid; grid-template-columns:minmax(86px,1fr) 3fr auto; align-items:center; gap:12px; padding:8px 0; font-size:14px }}
+.bar small {{ display:block; color:#bfc7d2 }}
+.track,.track i {{ display:block; height:11px; border-radius:6px; background:#303842 }}
 svg {{ max-width:100%; height:auto }}
 </style>
 </head>
@@ -326,6 +397,7 @@ svg {{ max-width:100%; height:auto }}
 <h1>{html.escape(probe.pack.model or probe.pack.arch)} · {html.escape(probe.pack.quant)}</h1>
 <p>{html.escape(" + ".join(g.name for g in probe.hardware.gpus))} · {html.escape(probe.hardware.cpu_name)} · RAM: {probe.hardware.ram_total_mib / 1024:.0f} GiB</p>
 <section>{selection}</section>
+{_speed_charts(trials, selected_id, metric_key)}
 <h2>Trial comparison ({len(trials)})</h2>
 <div class="scroll" tabindex="0" aria-label="Trial comparison"><table>
 <thead><tr><th>Trial</th><th>Status</th><th>Source</th><th>Workload</th><th>Decode / stream t/s</th>{aggregate_heading}<th>Prefill t/s</th><th>TTFT ms</th><th>Context</th>{spill_heading}<th>Settings</th></tr></thead>

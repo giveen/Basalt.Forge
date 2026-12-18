@@ -886,6 +886,32 @@ class MeasurementTests(unittest.TestCase):
         self.assertIn("kv=&lt;unsafe&gt;", doc)
         self.assertNotIn("<unsafe>", doc)
 
+    def test_chart_compares_only_successful_matching_workloads(self):
+        from tools.optimize.report import _speed_charts
+        rows = [dict(trial("<fast>", tg=120), fixtures="conv"),
+                dict(trial("saved", tg=90), fixtures="conv"),
+                dict(trial("other", tg=800), fixtures="prose"),
+                dict(trial("bad", tg=400, status="ERROR"), fixtures="conv")]
+        chart = _speed_charts(rows, "saved", "tg_tps")
+        self.assertIn("25.0% slower than &lt;fast&gt;", chart)
+        self.assertIn("width:75.000%", chart)
+        self.assertEqual(chart.count('class="bar"'), 2)
+        self.assertIn("33.3% faster", _speed_charts(rows, "<fast>", "tg_tps"))
+        for row, rate in zip(rows[:2], [400, 500]):
+            row.update(use_case="multi-user", agg_tps=rate)
+        chart = _speed_charts(rows, "saved", "tg_tps")
+        self.assertIn("Total throughput", chart)
+        self.assertIn("25.0% faster", chart)
+
+    def test_gap_uses_matching_decode_measurement(self):
+        from tools.optimize.report import _reference_gap
+        row = dict(trial("t1", tg=206.8), fixtures="conv",
+                   reference={"decode_tps": 330.4, "fixtures": "conv"})
+        self.assertIn("37.4% below", _reference_gap(row))
+        self.assertIn("engine versions", _reference_gap(row))
+        for change in [dict(status="ERROR"), dict(fixtures="prose"), dict(waves=[{}]), dict(tg_tps=0)]:
+            self.assertFalse(_reference_gap(row | change))
+
     def test_report_keeps_meaningful_frontier_and_effects(self):
         from tools.optimize.doe import MainEffect
         effect = MainEffect("kv", {"int8": 100, "fp16": 50}, 50, "int8")
