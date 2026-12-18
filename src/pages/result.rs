@@ -236,11 +236,14 @@ fn elapsed_text(res: &crate::artifacts::ResultData) -> Option<String> {
     if let Some(secs) = record.elapsed_secs {
         return Some(crate::pages::run::fmt_duration(secs));
     }
-    // Older run records only have timestamps.
+    // Older records include time spent stopped between attempts.
     let start = chrono::DateTime::parse_from_rfc3339(&record.created).ok()?;
     let end = chrono::DateTime::parse_from_rfc3339(&record.updated).ok()?;
     let secs = (end - start).num_seconds().max(0) as u64;
-    Some(crate::pages::run::fmt_duration(secs))
+    Some(format!(
+        "{} (includes pauses)",
+        crate::pages::run::fmt_duration(secs)
+    ))
 }
 
 fn summary_line(name: &'static str, value: String) -> Div {
@@ -556,6 +559,7 @@ impl Forge {
         cx: &Context<Self>,
     ) -> Div {
         let metric = metric_key(&use_case);
+        let server = metric == "agg_tps";
         let heading = if use_case == "single"
             && self
                 .s
@@ -570,13 +574,17 @@ impl Forge {
         };
         let mut group = panel().child(section_title(
             heading,
-            "Select a trial to see all settings.",
+            if server {
+                super::throughput::SERVER_NOTE
+            } else {
+                "Select a trial to see all settings."
+            },
         ));
         let changes = differences(&trials.iter().map(|t| &t["config"]).collect::<Vec<_>>());
         if trials.is_empty() {
             return group.child(label("No trials were recorded for this goal.", 13., MUTED));
         }
-        if let Some(charts) = super::throughput::finished(group_index, &trials) {
+        if let Some(charts) = super::throughput::finished(group_index, &trials, server) {
             group = group.child(charts);
         }
         let mut table = col().w_full().gap(px(0.));
@@ -590,8 +598,8 @@ impl Forge {
                 .child(row_cell("Trial".into(), 64., MUTED, false))
                 .child(row_cell("Status".into(), 112., MUTED, false))
                 .child(row_cell(
-                    if metric == "agg_tps" {
-                        "Aggregate".into()
+                    if server {
+                        "Per stream".into()
                     } else {
                         "Decode".into()
                     },
@@ -599,7 +607,12 @@ impl Forge {
                     MUTED,
                     false,
                 ))
-                .child(row_cell("Prefill".into(), 104., MUTED, false))
+                .child(row_cell(
+                    if server { "Total" } else { "Prefill" }.into(),
+                    104.,
+                    MUTED,
+                    false,
+                ))
                 .child(row_cell("TTFT".into(), 92., MUTED, false))
                 .child(row_cell("Context".into(), 86., MUTED, false))
                 .child(row_cell("Time".into(), 68., MUTED, false))
@@ -609,15 +622,12 @@ impl Forge {
             let id = trial["trial_id"].as_str().unwrap_or("—").to_string();
             let status = trial["status"].as_str().unwrap_or("—").to_string();
             let status_color = if status == "OK" { GREEN } else { AMBER };
-            let rate = rate_of(trial, metric);
-            let rate_text = if status != "OK" {
-                "—".to_string()
-            } else if metric == "agg_tps" {
-                format!("{rate:.1} agg")
-            } else {
-                format!("{rate:.1} t/s")
+            let speed = |key: &str| {
+                trial[key]
+                    .as_f64()
+                    .filter(|v| status == "OK" && *v > 0.)
+                    .map_or_else(|| "—".to_string(), |v| format!("{v:.1} t/s"))
             };
-            let pp = trial["pp_tps"].as_f64().unwrap_or(0.0);
             let ctx = context_of(trial);
             let elapsed = trial["elapsed_s"].as_f64().unwrap_or(0.0);
             let brief = config_brief(trial);
@@ -656,13 +666,9 @@ impl Forge {
                     },
                     status_color,
                 )))
-                .child(row_cell(rate_text, 116., FG, true))
+                .child(row_cell(speed("tg_tps"), 116., FG, true))
                 .child(row_cell(
-                    if pp > 0. {
-                        format!("{pp:.1} t/s")
-                    } else {
-                        "—".into()
-                    },
+                    speed(if server { "agg_tps" } else { "pp_tps" }),
                     104.,
                     SOFT,
                     true,
@@ -763,13 +769,13 @@ impl Forge {
                 let is_agg = metric == "agg_tps";
                 card = card
                     .child(mono(
-                        format!("{rate:.1} {}", if is_agg { "agg t/s" } else { "t/s" }),
+                        format!("{rate:.1} {}", if is_agg { "t/s total" } else { "t/s" }),
                         22.,
                         FG,
                     ))
                     .child(label(
                         if is_agg {
-                            "Aggregate throughput across streams; each stream may run at a different speed."
+                            "Total throughput across all streams."
                         } else {
                             "Decode is measured on a short prompt; it does not represent speed at the full configured context."
                         },
@@ -779,8 +785,9 @@ impl Forge {
                         mono(
                             if is_agg {
                                 format!(
-                                    "{} context · prefill unmeasured",
-                                    crate::pages::run::fmt_ctx(ctx)
+                                "{} context · {}",
+                                crate::pages::run::fmt_ctx(ctx),
+                                trial["tg_tps"].as_f64().filter(|v| *v > 0.).map_or_else(|| "per-stream rate unavailable".into(), |v| format!("{v:.1} t/s median per stream"))
                                 )
                             } else {
                                 format!(
@@ -1212,7 +1219,9 @@ impl Forge {
                     let note = if profile_path.is_none() {
                         "These trial results have no saved profile."
                     } else if single_context {
-                        "All successful trials used the same context limit."
+                        "Only one context limit was measured successfully. There is no speed comparison across context sizes."
+                    } else if goal == "auto" {
+                        "Auto favors the longest successful context when its throughput is at least 97% of the balanced pick. Otherwise it saves the balanced pick."
                     } else if goal == "all" {
                         "The saved config matches the last goal in this run. Picks are shown for that goal."
                     } else {
@@ -1746,7 +1755,10 @@ mod tests {
         };
         assert_eq!(elapsed_text(&result).as_deref(), Some("1:21"));
         result.record.as_mut().unwrap().elapsed_secs = None;
-        assert_eq!(elapsed_text(&result).as_deref(), Some("51:21"));
+        assert_eq!(
+            elapsed_text(&result).as_deref(),
+            Some("51:21 (includes pauses)")
+        );
     }
 
     #[test]

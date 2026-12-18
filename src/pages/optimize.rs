@@ -602,7 +602,11 @@ impl Forge {
                 "2   Goal",
                 "Choose what to optimize. Longer context and more simultaneous requests both use extra memory.",
             ))
-            .child(goal_grid);
+            .child(goal_grid)
+            .when(form.goal == Goal::MultiUser, |d| d.child(label(
+                "Multi-user starts with 8 streams by default. To test longer conversations, set max_context=65536 in Advanced → Pins. Reduce Parallel streams if memory is tight.",
+                12., SOFT,
+            ).w_full()));
 
         // Mode and depth
         let mode_panel = panel()
