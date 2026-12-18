@@ -39,13 +39,13 @@ Opening Forge again requests focus for the existing window. Only one copy can ru
 
 The screenshots use a demo Basalt install and demo data. The result screenshots show how Forge presents a saved profile, trial warnings and selected-trial notes.
 
-### First run: choose the Basalt install
+### First run: Connect Basalt
 
-![Setup screen](docs/screenshots/01-setup.png)
+![Connect Basalt setup screen](docs/screenshots/01-setup.png)
 
-### Optimize page
+### Optimize a profile
 
-![Optimize screen](docs/screenshots/02-optimize.png)
+![Optimize a profile screen](docs/screenshots/02-optimize.png)
 
 ### Advanced options
 
@@ -77,7 +77,7 @@ Select any trial row to show its settings, warnings, wave measurements, prefill 
 
 ![Selected trial details](docs/screenshots/10-selected-trial.png)
 
-### Preview plan result
+### Plan preview result
 
 ![Plan preview result](docs/screenshots/06-plan-result.png)
 
