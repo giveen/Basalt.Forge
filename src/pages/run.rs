@@ -96,7 +96,11 @@ impl Forge {
                 "Started so far",
             ))
             .child(stat_card(
-                "Best decode",
+                if matches!(run.request.goal.as_str(), "agents" | "multi-user") {
+                    "Best stream decode"
+                } else {
+                    "Best decode"
+                },
                 if run.best_tg > 0.0 {
                     format!("{:.1} t/s", run.best_tg)
                 } else {
@@ -155,7 +159,18 @@ impl Forge {
                     .border_color(rgba(BORDER))
                     .child(label("Trial", 11.5, MUTED).w(px(66.)))
                     .child(label("Status", 11.5, MUTED).w(px(96.)))
-                    .child(label("Decode", 11.5, MUTED).w(px(110.)))
+                    .child(
+                        label(
+                            if matches!(run.request.goal.as_str(), "agents" | "multi-user") {
+                                "Per stream"
+                            } else {
+                                "Decode"
+                            },
+                            11.5,
+                            MUTED,
+                        )
+                        .w(px(110.)),
+                    )
                     .child(label("Prefill", 11.5, MUTED).w(px(110.)))
                     .child(label("TTFT", 11.5, MUTED).w(px(90.)))
                     .child(label("Context", 11.5, MUTED).w(px(96.)))
@@ -180,7 +195,7 @@ impl Forge {
                         )
                         .child(
                             mono(
-                                if trial.status == "RUNNING" {
+                                if trial.status != "OK" {
                                     "—".into()
                                 } else {
                                     format!("{:.1} t/s", trial.tg)
@@ -207,7 +222,12 @@ impl Forge {
                         .child(
                             mono(
                                 if trial.status == "RUNNING" {
-                                    "—".into()
+                                    trial.started_at.map_or("—".into(), |started| {
+                                        format!(
+                                            "{}s",
+                                            trial.elapsed.max(started.elapsed().as_secs())
+                                        )
+                                    })
                                 } else {
                                     format!("{}s", trial.elapsed)
                                 },
@@ -218,10 +238,20 @@ impl Forge {
                         ),
                 );
                 if let Some(error) = &trial.error {
+                    let copied = error.clone();
                     table = table.child(
-                        label(format!("{} · {error}", trial.id), 12., AMBER)
+                        row()
                             .w_full()
-                            .px(px(6.)),
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(6.))
+                            .child(label(format!("{} · {error}", trial.id), 12., AMBER).flex_1())
+                            .child(action(
+                                cx,
+                                SharedString::from(format!("live-trial-error-copy-{}", trial.id)),
+                                secondary_button("Copy error"),
+                                move |ui, _, cx| ui.copy_text(copied.clone(), "Error copied.", cx),
+                            )),
                     );
                 }
             }

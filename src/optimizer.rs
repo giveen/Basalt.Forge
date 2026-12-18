@@ -655,6 +655,7 @@ pub struct LiveTrial {
     pub pp: f64,
     pub ctx: u64,
     pub elapsed: u64,
+    pub started_at: Option<std::time::Instant>,
     pub stage: Option<String>,
     pub depths: std::collections::BTreeMap<u64, f64>,
     pub ttft_ms: Option<f64>,
@@ -674,6 +675,7 @@ pub fn parse_trial_line(line: &str) -> Option<LiveTrial> {
         pp: caps.get(4)?.as_str().parse().ok()?,
         ctx: caps.get(5)?.as_str().parse().ok()?,
         elapsed: caps.get(6)?.as_str().parse().ok()?,
+        started_at: None,
         ttft_ms: caps.get(7).and_then(|m| m.as_str().parse().ok()),
         depths: line
             .split_once(" depths=")

@@ -820,13 +820,18 @@ impl Forge {
                                     active.max_ctx = trial.ctx;
                                 }
                             }
+                            let mut trial = trial;
                             if let Some(existing) = active
                                 .live_trials
                                 .iter_mut()
                                 .find(|item| item.id == trial.id)
                             {
+                                trial.started_at = existing.started_at;
                                 *existing = trial;
                             } else {
+                                if trial.status == "RUNNING" {
+                                    trial.started_at = Some(std::time::Instant::now());
+                                }
                                 active.live_trials.push(trial);
                             }
                         }
@@ -1626,6 +1631,7 @@ impl Render for Forge {
             .child(body);
         if let Some(notice) = &self.s.notice {
             let color = if notice.error { RED } else { GREEN };
+            let copy_notice = notice.text.clone();
             root = root.child(
                 row()
                     .absolute()
@@ -1641,6 +1647,14 @@ impl Render for Forge {
                     .border_color(rgba((color << 8) | 0x59))
                     .occlude()
                     .child(label(notice.text.clone(), 13., SOFT).flex_1())
+                    .when(notice.error, |row| {
+                        row.child(action(
+                            cx,
+                            "notice-copy",
+                            secondary_button("Copy").h(px(28.)).px(px(10.)),
+                            move |ui, _, cx| ui.copy_text(copy_notice.clone(), "Error copied.", cx),
+                        ))
+                    })
                     .child(action(
                         cx,
                         "notice-close",
