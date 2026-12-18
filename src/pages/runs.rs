@@ -7,8 +7,8 @@ use gpui::*;
 
 const MUTED_GREEN: u32 = 0x7db893;
 
-struct PathTooltip {
-    text: SharedString,
+pub(super) struct PathTooltip {
+    pub(super) text: SharedString,
 }
 
 impl Render for PathTooltip {
@@ -61,8 +61,8 @@ impl Forge {
     pub fn runs_page(&self, width: Pixels, cx: &Context<Self>) -> Div {
         let narrow = width < px(1180.);
         let header = self.page_header(
-            "Runs",
-            "Optimizer runs saved on this computer.".into(),
+            "Profiles & runs",
+            "Open a saved profile, review a preview or resume a stopped run.".into(),
             Some(
                 action(
                     cx,
@@ -117,7 +117,15 @@ impl Forge {
                     .items_center()
                     .gap_x(px(6.))
                     .gap_y(px(2.))
-                    .child(label(mode_title, 12., SOFT))
+                    .child(label(
+                        if record.mode == "run" && record.status != "done" {
+                            "Benchmark run"
+                        } else {
+                            mode_title
+                        },
+                        12.,
+                        SOFT,
+                    ))
                     .child(meta_dot())
                     .child(label(goal, 12., SOFT))
                     .child(meta_dot())
@@ -132,9 +140,13 @@ impl Forge {
                             .min_w_0()
                             .gap(px(8.))
                             .child(
-                                label(record.model_name.clone(), 14., FG)
-                                    .font_family("BasaltMedium")
-                                    .truncate(),
+                                label(
+                                    crate::models::display_name(&record.model_name).to_owned(),
+                                    14.,
+                                    FG,
+                                )
+                                .font_family("BasaltMedium")
+                                .truncate(),
                             )
                             .child(status_pill(status_label, status_color))
                             .when(active, |d| d.child(status_pill("ACTIVE", ACCENT))),
@@ -145,10 +157,18 @@ impl Forge {
                         label(super::result::readable_error(&record.detail), 12., MUTED).truncate(),
                     );
                 }
-                let compact_open = secondary_button(if active { "View run" } else { "Open" })
-                    .h(px(30.))
-                    .px(px(10.))
-                    .text_size(px(12.));
+                let compact_open = secondary_button(if active {
+                    "View run"
+                } else if record.status == "done" && !record.config_path.is_empty() {
+                    "Open profile"
+                } else if record.mode == "plan" {
+                    "View plan"
+                } else {
+                    "Details"
+                })
+                .h(px(30.))
+                .px(px(10.))
+                .text_size(px(12.));
                 let compact_resume = secondary_button("Resume")
                     .h(px(30.))
                     .px(px(10.))

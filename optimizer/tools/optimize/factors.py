@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .baselines import BaselineSummary
-from .probe import ProbeResult, get_largest_context, mode_plan
+from .probe import ProbeResult, context_limits, get_largest_context, mode_plan
 
 
 @dataclass(frozen=True)
@@ -180,6 +180,15 @@ def resolve_model_max_context(probe: ProbeResult, max_ctx_cap: int = 0) -> int:
     gp_max = max((int(v.get("starts", 0) or 0) for v in largest_ctx.values()), default=0)
     native = probe.pack.context_length or gp_max or 262144
     return min(native, max_ctx_cap) if max_ctx_cap > 0 else native
+
+
+def shared_context(probe, cfg, streams, cap=0):
+    """Estimate per-stream headroom. The engine still checks the exact launch."""
+    slots = max(1, streams, int(cfg.get("max_running") or 0))
+    starts = context_limits(probe, cfg).get("starts") or 0
+    share = max(1, starts // slots) if starts > 0 else USE_CASES["multi-user"].ctx_floor
+    target = min(resolve_model_max_context(probe, cap), share)
+    return (target // 1024) * 1024 if target >= 1024 else target
 
 
 def _vram_share_ratio(probe: ProbeResult, gpu_list: str) -> str:
@@ -810,6 +819,8 @@ def recommend_instant_config(
     }
     if use_case.driver == "server":
         cfg["max_running"] = parallel_override or use_case.parallel
+        if use_case.name == "multi-user":
+            cfg["max_context"] = shared_context(probe, cfg, cfg["max_running"], max_ctx_cap)
         if _flag_supported_for_arch("kv-pool", probe):
             cfg["kv_pool"] = "on"
         cfg["fit_max_tokens"] = True

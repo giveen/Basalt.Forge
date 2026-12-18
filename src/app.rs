@@ -714,6 +714,7 @@ impl Forge {
         let meta = fs::metadata(&path).ok();
         let canonical = fs::canonicalize(&path).unwrap_or(path);
         Some(ModelPack {
+            description: String::new(),
             path: canonical.to_string_lossy().into_owned(),
             name: canonical
                 .file_name()
@@ -1033,6 +1034,7 @@ impl Forge {
         settings::upsert_recent(&mut self.s.recent, updated.clone());
         let result = artifacts::load_result(&run_dir, Some(updated));
         self.s.show_log = status != "done";
+        self.s.show_settings_detail = false;
         self.s.selected_trial = None;
         self.reset_verify();
         self.s.result = Some(result);
@@ -1042,7 +1044,7 @@ impl Forge {
         }
         self.s.unseen_run = !show_result && self.s.page != Page::Runs;
         if self.s.unseen_run && status != "failed" {
-            self.notice(format!("{detail} Open Runs for details."), false);
+            self.notice(format!("{detail} Open Profiles & runs for details."), false);
         }
         cx.notify();
     }
@@ -1357,6 +1359,7 @@ impl Forge {
         let dir = record.dir.clone();
         let result = artifacts::load_result(Path::new(&dir), Some(record));
         self.s.show_log = result.status != "done";
+        self.s.show_settings_detail = false;
         self.s.selected_trial = None;
         self.reset_verify();
         self.s.result = Some(result);

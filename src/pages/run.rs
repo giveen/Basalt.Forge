@@ -13,13 +13,7 @@ pub(super) fn fmt_duration(secs: u64) -> String {
 }
 
 pub(super) fn fmt_ctx(tokens: u64) -> String {
-    if tokens >= 1_048_576 {
-        format!("{:.1}M", tokens as f64 / 1_048_576.0)
-    } else if tokens >= 1024 {
-        format!("{:.0}K", tokens as f64 / 1024.0)
-    } else {
-        tokens.to_string()
-    }
+    crate::settings::grouped_number(tokens)
 }
 
 pub(super) fn fmt_ttft(ms: Option<f64>) -> String {
@@ -150,7 +144,7 @@ impl Forge {
                         } else if run.request.mode == Mode::Plan {
                             "Probing the machine and building the plan…"
                         } else {
-                            "Probing the machine and planning the trial set. The first trial can take a while to load and benchmark."
+                            "Checking hardware and choosing settings. The first trial can take a while to load and benchmark."
                         },
                         13.5,
                         SOFT,
@@ -167,7 +161,7 @@ impl Forge {
                     .border_b_1()
                     .border_color(rgba(BORDER))
                     .child(label("Trial", 11.5, MUTED).w(px(66.)))
-                    .child(label("Status", 11.5, MUTED).w(px(112.)))
+                    .child(label("Status", 11.5, MUTED).w(px(122.)).flex_none())
                     .child(
                         label(if server { "Per stream" } else { "Decode" }, 11.5, MUTED)
                             .w(px(110.)),
@@ -188,14 +182,16 @@ impl Forge {
                         .border_b_1()
                         .border_color(rgba(DIVIDER))
                         .child(mono(trial.id.clone(), 12., FG).w(px(66.)))
-                        .child(div().w(px(112.)).flex_none().child(status_badge(
-                            if trial.status == "SKIP_PRED" {
-                                "Skipped".into()
-                            } else {
-                                trial.status.clone()
-                            },
-                            color,
-                        )))
+                        .child(
+                            row()
+                                .w(px(122.))
+                                .pr(px(10.))
+                                .flex_none()
+                                .child(status_badge(
+                                    super::trial_status(&trial.status).to_owned(),
+                                    color,
+                                )),
+                        )
                         .child(
                             mono(
                                 if trial.status != "OK"

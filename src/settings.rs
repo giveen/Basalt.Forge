@@ -18,12 +18,17 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         fs::create_dir_all(parent)
             .with_context(|| format!("Could not create {}", parent.display()))?;
     }
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "{}-{}.tmp",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
     fs::write(&tmp, bytes).with_context(|| format!("Could not write {}", tmp.display()))?;
-    if let Err(first) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(path);
-        fs::rename(&tmp, path)
-            .with_context(|| format!("Could not replace {} ({first})", path.display()))?;
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error).with_context(|| format!("Could not replace {}", path.display()));
     }
     Ok(())
 }
@@ -155,6 +160,14 @@ pub fn upsert_in(records: &mut Vec<RunRecord>, record: RunRecord) {
 pub fn upsert_recent(records: &mut Vec<RunRecord>, record: RunRecord) {
     upsert_in(records, record);
     let _ = save_recent(records);
+}
+
+pub fn grouped_number(n: u64) -> String {
+    let mut s = n.to_string();
+    for i in (1..s.len()).rev().skip(2).step_by(3) {
+        s.insert(i, ',');
+    }
+    s
 }
 
 pub fn format_size(bytes: u64) -> String {

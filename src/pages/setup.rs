@@ -258,6 +258,8 @@ impl Forge {
             }
         }
 
+        #[cfg(target_os = "linux")]
+        let body = super::settings::with_launcher(body, cx);
         col().size_full().child(
             col()
                 .id("setup-scroll")

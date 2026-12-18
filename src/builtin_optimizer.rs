@@ -56,8 +56,17 @@ const FILES: &[(&str, &str)] = &[
     ),
 ];
 
+#[cfg(not(test))]
 pub fn ensure_extracted() -> Result<PathBuf, String> {
     ensure_extracted_in(&crate::settings::data_dir().join("optimizer"))
+}
+
+#[cfg(test)]
+pub fn ensure_extracted() -> Result<PathBuf, String> {
+    thread_local! {
+        static ROOT: tests::Temp = tests::Temp::new("install");
+    }
+    ROOT.with(|root| ensure_extracted_in(root.path()))
 }
 
 pub fn ensure_extracted_in(base: &Path) -> Result<PathBuf, String> {
@@ -95,10 +104,10 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    struct Temp(PathBuf);
+    pub(super) struct Temp(PathBuf);
 
     impl Temp {
-        fn new(name: &str) -> Self {
+        pub(super) fn new(name: &str) -> Self {
             let stamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -110,7 +119,7 @@ mod tests {
             fs::create_dir_all(&base).unwrap();
             Self(fs::canonicalize(&base).unwrap_or(base))
         }
-        fn path(&self) -> &Path {
+        pub(super) fn path(&self) -> &Path {
             &self.0
         }
     }

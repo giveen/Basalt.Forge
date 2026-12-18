@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import html
 import json
-from dataclasses import replace
+import math
 from pathlib import Path
 from typing import Any
 
-from .baselines import BaselineSummary, compare_to_baseline
+from .baselines import BaselineSummary
 from .doe import MainEffect, MorrisEffect, pareto_frontier
 from .factors import config_to_basalt_config, config_to_server_flags
 from .probe import ProbeResult, context_limits
@@ -34,6 +34,21 @@ def select_picks(
     return {"fastest": fastest, "balanced": balanced, "max_context": max_ctx}
 
 
+def _reference_gap(trial):
+    reference = trial.get("reference") or {}
+    rate = reference.get("decode_tps") or 0
+    local = trial.get("tg_tps") or 0
+    if (trial.get("status") != "OK" or trial.get("waves") or rate <= 0 or local <= 0
+            or not trial.get("fixtures") or trial["fixtures"] != reference.get("fixtures")):
+        return ""
+    gap = (local / rate - 1) * 100
+    comparison = "within 0.1% of" if abs(gap) < .1 else f"{abs(gap):.1f}% {'above' if gap > 0 else 'below'}"
+    note = f"Decode measured {local:,.1f} t/s, {comparison} the matched community result of {rate:,.1f} t/s."
+    if abs(gap) >= 15:
+        note += " Compare context, drafting and engine versions, then repeat with the GPU idle."
+    return note
+
+
 def describe_selection(best, probe, baseline, reason):
     cfg = best["config"]
     limits = context_limits(probe, cfg)
@@ -42,6 +57,9 @@ def describe_selection(best, probe, baseline, reason):
     issues = list(best.get("anomalies", []))
     if best.get("spill_bytes"):
         issues.append("Experts already use disk at startup. Disk speed and file caching can change the result.")
+    elif best.get("ram_experts_mib"):
+        issues.append(f"Basalt placed {best['ram_experts_mib'] / 1024:.1f} GiB of experts in system RAM at startup. "
+                      "Memory bandwidth and longer conversations can affect speed.")
     elif resident is not None and selected > resident:
         issues.append("The selected context may move experts into system RAM as it fills.")
     if startup is not None and selected > startup:
@@ -56,14 +74,22 @@ def describe_selection(best, probe, baseline, reason):
         confidence = "High"
     if best.get("cached"):
         reason += " Reused a recent matching measurement."
+    if gap := _reference_gap(best):
+        reason += " " + gap
     if best.get("repeat_tg_tps"):
         reason += (f" First pass {best['first_tg_tps']:.2f} t/s, "
                    f"repeat median {best['repeat_tg_tps']:.2f} t/s.")
     if best.get("spill_bytes"):
         reason += f" Basalt placed {best['spill_bytes'] / 1024**3:.1f} GiB of experts on disk. Disk reads may limit speed."
     topology = cfg.get("gpu_topology", "single")
+    if best.get("use_case") == "multi-user":
+        reason += f" Context is per conversation ({selected:,} tokens). Concurrent requests share memory."
     spec = f" · spec={cfg['spec']}" if "spec" in cfg else ""
+    if best.get("waves"):
+        reason += (f" Ranked on {best['valid_reps']} fresh batches. "
+                   "Select the trial for first-batch, warm and replay measurements.")
     return dict(reason=f"{best['trial_id']} · {topology} GPU · {cfg.get('kv', 'default')} KV{spec}. {reason}",
+                reference=best.get("reference"), trial_id=best["trial_id"],
                 confidence=confidence, anomalies=issues, cached=bool(best.get("cached")),
                 resident_context=resident, startup_context=startup, selected_context=selected)
 
@@ -92,15 +118,6 @@ def format_terminal_report(
         f"{gpu_str} (vram={prof.vram_tier}, main=GPU{prof.main_gpu}) | max_ctx={max_ctx_lbl}"
     )
 
-    if baseline.top_matches:
-        b0 = baseline.top_matches[0]
-        lines.append(
-            f"Community baseline ({baseline.total_rows_for_model} rows, nearest {b0.similarity:.0f}%): "
-            f"{b0.submitter} on {b0.gpu_summary} ({b0.quant}, {b0.kv}) -> "
-            f"decode {b0.decode_tps:.1f} t/s, pp16k {b0.prefill_16k_tps:.1f} t/s"
-        )
-    else:
-        lines.append("Community baseline: no matching rows found for this model.")
 
     ok_count = sum(1 for t in trials if t.get("status") == "OK")
     lines.append(f"\nRESULTS: {ok_count}/{len(trials)} configs succeeded")
@@ -114,16 +131,8 @@ def format_terminal_report(
         tg = float(t.get("tg_tps", 0) or 0)
         pp = float(t.get("pp_tps", 0) or 0)
         ctx = int(t.get("context", 0) or 0)
-        if t.get("fixtures") == "conv" and baseline.top_matches:
-            match = baseline.top_matches[0]
-            cmp_b = compare_to_baseline(tg, t.get("pp_by_depth", {}).get("16384", 0),
-                                        replace(baseline, expected_decode_tps=match.decode_conv_tps,
-                                                expected_prefill_16k_tps=match.prefill_16k_tps))
-        else:
-            cmp_b = compare_to_baseline(tg, pp, baseline) if metric_key != "agg_tps" else {"tg_pct": None, "pp_pct": None, "warnings": []}
-        pct_str = f"  ({cmp_b['tg_pct']:.0f}% of baseline)" if cmp_b["tg_pct"] is not None else ""
-        if metric_key == "agg_tps" and baseline.expected_decode_tps > 0:
-            pct_str = f"  (single-stream ref: {baseline.expected_decode_tps:.1f} t/s)"
+        ref = t.get("reference")
+        pct_str = f"  ({tg / ref['decode_tps']:.0%} of matching {ref['fixtures']} reference)" if ref else ""
         extra = f"  agg={t['agg_tps']:.1f} t/s  min_stream={t['min_stream_tps']:.1f} t/s" if "agg_tps" in t else ""
         if t.get("ttft_ms") is not None:
             extra += f"  ttft={float(t['ttft_ms']):.1f} ms"
@@ -131,8 +140,8 @@ def format_terminal_report(
         lines.append(f"  tg={tg:.1f} t/s  pp={pp:.1f} t/s  ctx={ctx}{extra}{pct_str}")
         lines.append(f"  config: {json.dumps(cfg, sort_keys=True)}")
         lines.append(f"  serve:  {_serve_cmd(engine_bin, model_path, cfg, probe)}")
-        for w in cmp_b["warnings"]:
-            lines.append(f"  warning: {w}")
+        for wave in t.get("waves", []):
+            lines.append(f"  {wave['phase']} {wave['agg_tps']:.1f} total t/s, cache hit {wave['cache_hit_pct']}%")
 
     if ceiling_info and ceiling_info.get("ceiling_ctx"):
         tag = " (model max)" if ceiling_info.get("at_model_max") else ""
@@ -169,6 +178,52 @@ def format_terminal_report(
     return "\n".join(lines) + "\n"
 
 
+def _speed_charts(trials, selected_id, metric_key):
+    """Keep each comparison on one workload, goal and rate unit."""
+    groups = {}
+    for trial in trials:
+        goal = trial.get("use_case", "")
+        metric = {"agents": "agg_tps", "multi-user": "agg_tps",
+                  "single": "tg_tps", "max-context": "tg_tps"}.get(goal, metric_key)
+        rate = trial.get(metric) or 0
+        if trial.get("status") == "OK" and rate > 0 and math.isfinite(rate):
+            groups.setdefault((goal, trial.get("fixtures", ""), metric), []).append((rate, trial))
+    charts = []
+    for (goal, workload, metric), rows in groups.items():
+        if len(rows) < 2:
+            continue
+        rows.sort(key=lambda pair: pair[0], reverse=True)
+        peak, fastest = rows[0]
+        unit = "Total throughput" if metric == "agg_tps" else "Decode speed"
+        goal_label = {"single": "Single stream", "agents": "Multiple agents", "max-context": "Max context",
+                      "multi-user": "Multi-user"}.get(goal, goal)
+        workload_label = {"conv": "Conversation", "struct": "Structured output"}.get(workload, workload)
+        heading = " · ".join(filter(None, [unit, goal_label, workload_label]))
+        bars = []
+        for rate, trial in rows:
+            tid = html.escape(str(trial.get("trial_id", "")))
+            saved = bool(selected_id and trial.get("trial_id") == selected_id)
+            tag = " · Saved" if saved else ""
+            ctx = int(trial.get("context") or 0)
+            bars.append(f'<div class="bar"><span>{tid}{tag}<small>{ctx:,} tokens</small></span>'
+                        f'<div class="track" aria-hidden="true"><i style="width:{100*rate/peak:.3f}%;'
+                        f'background:{"#85e1bc" if saved else "#ff925e"}"></i></div>'
+                        f'<span>{rate:,.1f} t/s</span></div>')
+        summary = ""
+        saved_rate = next((v for v, t in rows if selected_id and t.get("trial_id") == selected_id), None)
+        if saved_rate and sum(t.get("trial_id") == selected_id for _, t in rows) == 1:
+            other = max(v for v, t in rows if t.get("trial_id") != selected_id)
+            if saved_rate == other:
+                summary = "<p>The saved profile tied for the highest measured speed.</p>"
+            elif saved_rate == peak:
+                summary = f"<p>The saved profile was {(peak / other - 1) * 100:.1f}% faster than the next fastest profile.</p>"
+            else:
+                winner = html.escape(str(fastest.get("trial_id", "—")))
+                summary = f"<p>The saved profile was {(1 - saved_rate / peak) * 100:.1f}% slower than {winner}, the fastest trial.</p>"
+        charts.append(f'<h2>{html.escape(heading)}</h2>{summary}<div class="bars">{"".join(bars)}</div>')
+    return "".join(charts)
+
+
 def write_html_report(
     out_path: str | Path,
     probe: ProbeResult,
@@ -191,7 +246,7 @@ def write_html_report(
         y = 10 + i * 24
         effect_bars.append(
             f'<text x="4" y="{y + 14}" fill="#e2e8f0" font-size="12">{html.escape(e.factor)}</text>'
-            f'<rect x="150" y="{y + 2}" width="{w}" height="16" rx="3" fill="#38bdf8"/>'
+            f'<rect x="150" y="{y + 2}" width="{w}" height="16" rx="3" fill="#ff925e"/>'
             f'<text x="{156 + w}" y="{y + 14}" fill="#94a3b8" font-size="11">{e.delta:.2f} (best: {html.escape(str(e.best_level))})</text>'
         )
     svg_h = max(40, 20 + len(effect_bars) * 24)
@@ -202,17 +257,44 @@ def write_html_report(
         value = trial.get(key)
         if trial.get("status") != "OK" or value is None or float(value) <= 0:
             return "—"
-        return f"{float(value):.1f}"
+        return f"{float(value):,.1f}"
 
     show_aggregate = metric_key == "agg_tps" or any(t.get("agg_tps") for t in trials)
     aggregate_heading = "<th>Total t/s</th>" if show_aggregate else ""
     rows_html = []
+    selected_id = (recommendation or {}).get("trial_id")
+    selected = None
+    details = []
+    show_spill = any(t.get("spill_bytes", 0) for t in trials)
+    spill_heading = "<th>Experts on disk (GiB)</th>" if show_spill else ""
+    fixture_labels = {"conv": "Conversation", "conversation": "Conversation", "struct": "Structured output",
+                      "prose": "Prose", "coding": "Coding"}
     for t in trials:
-        cfg = html.escape(json.dumps(t.get("config") or {}, sort_keys=True))
-        spill = f"{t['spill_bytes'] / 1024**3:.1f}" if "spill_bytes" in t else "—"
+        cfg = html.escape(json.dumps(t.get("config") or {}, sort_keys=True, indent=2))
+        tid = html.escape(str(t.get("trial_id", "")))
+        saved = bool(selected_id and t.get("trial_id") == selected_id)
+        if saved:
+            selected = t
+        spill = f"{t['spill_bytes'] / 1024**3:.1f}" if t.get("spill_bytes") else "—"
+        disk_cell = f"<td>{spill}</td>" if show_spill else ""
+        fixtures = " · ".join(fixture_labels.get(f, f) for f in str(t.get("fixtures", "—")).split(","))
         notes = [*t.get("anomalies", [])]
+        if t.get("refinement"):
+            notes.append(f"Changed {t['refinement']['factor']} from trial {t['refinement']['from']}.")
+        if t.get("reference"):
+            ref = t["reference"]
+            notes.append(f"Matched {ref['fixtures']} reference {ref['decode_tps']:.1f} t/s on {ref['gpu']}.")
+            if gap := _reference_gap(t):
+                notes.append(gap)
+        if t.get("extra_reps"):
+            notes.append(f"Added {t['extra_reps']} passes due to variation.")
+        for wave in t.get("waves", []):
+            phase = {"cold": "First batch", "warm": "Warm, fresh input", "replay": "Replay (unscored)"}[wave["phase"]]
+            hit = f"{wave['cache_hit_pct']}%" if wave["cache_hit_pct"] is not None else "unknown"
+            notes.append(f"{phase} · {wave['agg_tps']:.1f} total t/s, {wave['tg_tps']:.1f} t/s per stream, "
+                         f"{wave['ttft_ms']:.1f} ms to first token, cache hit {hit}.")
         if t.get("pp_by_depth"):
-            notes.append("Prefill " + ", ".join(f"pp{depth} {speed:.2f} t/s"
+            notes.append("Prefill " + ", ".join(f"at {int(depth):,} tokens {speed:,.2f} t/s"
                                                for depth, speed in t["pp_by_depth"].items()))
         if t.get("repeat_tg_tps"):
             notes.append(f"First pass {t['first_tg_tps']:.2f} t/s, repeat median {t['repeat_tg_tps']:.2f} t/s.")
@@ -222,24 +304,30 @@ def write_html_report(
         if (t.get("config") or {}).get("source") == "saved":
             source = "Saved settings"
         aggregate_cell = f"<td>{measurement(t, 'agg_tps')}</td>" if show_aggregate else ""
-        brief = " · ".join(f"{key}={t['config'][key]}" for key in
-                           ("gpu_topology", "kv", "max_context", "max_running", "spec")
-                           if key in (t.get("config") or {}))
+        settings = t.get("config") or {}
+        brief = " · ".join(f"{label}={settings[key]}" for key, label in
+                           [("gpu_topology", "GPU"), ("spec", "draft"), ("max_running", "streams"), ("kv", "kv")]
+                           if key in settings)
+        status = {"OK": "Passed", "SKIP_PRED": "Skipped", "ERROR": "Failed", "OOM": "Out of memory",
+                  "TIMEOUT": "Timed out"}.get(t.get("status"), str(t.get("status","")))
+        if notes:
+            items = "".join(f"<li>{html.escape(str(note))}</li>" for note in notes)
+            details.append(f"<details><summary>{tid} · Measurements and notes</summary><ul>{items}</ul></details>")
+        marker = ' class="saved"' if saved else ''
         rows_html.append(
-            f"<tr><td>{html.escape(str(t.get('trial_id', '')))}</td>"
-            f"<td>{html.escape(str(t.get('status', '')))}</td>"
-            f"<td>{source}</td><td>{html.escape(' '.join(notes))}</td>"
-            f"<td>{html.escape(str(t.get('fixtures', '—')))}</td>"
+            f"<tr{marker}><td>{tid}{' · Saved' if saved else ''}</td>"
+            f"<td>{html.escape(status)}</td><td>{source}</td>"
+            f"<td>{html.escape(fixtures)}</td>"
             f"<td>{measurement(t, 'tg_tps')}</td>"
             f"{aggregate_cell}"
             f"<td>{measurement(t, 'pp_tps')}</td>"
             f"<td>{measurement(t, 'ttft_ms')}</td>"
-            f"<td>{int(t.get('context', 0) or 0)}</td>"
-            f"<td>{spill}</td><td>{html.escape(brief)}<details><summary>Full settings</summary><code>{cfg}</code></details></td></tr>"
+            f"<td>{int(t.get('context', 0) or 0):,}</td>"
+            f"{disk_cell}<td>{html.escape(brief)}<details><summary>Full settings</summary><pre>{cfg}</pre></details></td></tr>"
         )
 
     pareto_rows = "".join(
-        f"<li>ctx={int(t.get('context', 0))} | {metric_key}={float(t.get(metric_key, 0)):.1f} t/s | kv={html.escape(str((t.get('config') or {}).get('kv', '-')))}</li>"
+        f"<li>{int(t.get('context', 0)):,} tokens · {float(t.get(metric_key, 0)):,.1f} t/s · {html.escape(str((t.get('config') or {}).get('kv', '-')))} KV</li>"
         for t in frontier
     )
 
@@ -253,41 +341,75 @@ def write_html_report(
     selection = "<p>No validated profile was saved.</p>"
     if recommendation:
         r = recommendation
-        selection = f"<p>{html.escape(r['reason'])} Confidence: {r['confidence']}.</p>"
-        selection += "<p>" + " · ".join(
-            f"{label}: {r[key]:,}" if r[key] is not None else f"{label}: unknown"
-            for label, key in [("Selected", "selected_context"), ("GPU resident estimate", "resident_context"),
-                               ("Startup estimate", "startup_context")]) + "</p>"
-        selection += "".join(f"<p>{html.escape(note)}</p>" for note in r["anomalies"])
+        selection = f"<h2>Saved profile · {html.escape(r['confidence'])} confidence</h2>"
+        if selected:
+            rates = [("Total t/s", "agg_tps"), ("Per stream t/s", "tg_tps")] if show_aggregate else [("Decode t/s","tg_tps")]
+            rates += [("First token (ms)", "ttft_ms")] if selected.get("ttft_ms") else [("Prefill t/s", "pp_tps")]
+            stats = [(name, measurement(selected,key)) for name,key in rates]
+            stats.append(("Context (tokens)", f"{r['selected_context']:,}"))
+            selection += '<div class="stats">' + "".join(f"<div>{name}<strong>{value}</strong></div>" for name,value in stats) + "</div>"
+        selection += f"<p>{html.escape(r['reason'])}</p>"
+        resident = r.get("resident_context")
+        if resident == 0:
+            selection += "<p>Experts stream from system memory or disk at every context length.</p>"
+        elif resident:
+            selection += f"<p>Estimated context with experts in GPU memory · {resident:,} tokens</p>"
+        if r.get("startup_context"):
+            selection += f"<p>Estimated startup limit · {r['startup_context']:,} tokens</p>"
+        selection += "".join(f'<p class="warn">{html.escape(note)}</p>' for note in r["anomalies"])
     doc = f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
-<title>basalt-optimize report: {html.escape(probe.pack.model or probe.pack.arch)}</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Basalt Forge · {html.escape(probe.pack.model or probe.pack.arch)}</title>
 <style>
-body {{ font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 24px; }}
-h1, h2 {{ color: #38bdf8; }}
-table {{ border-collapse: collapse; width: 100%; margin-top: 12px; font-size: 13px; }}
-th, td {{ border: 1px solid #334155; padding: 6px 8px; text-align: left; }}
-th {{ background: #1e293b; }}
-code {{ color: #a5f3fc; }}
+body {{ color-scheme:dark; margin:auto; max-width:1260px; padding:clamp(14px,4vw,54px); background:#111418; color:#eff1f4; font:15px/1.55 system-ui,sans-serif; font-variant-numeric:tabular-nums }}
+header {{ color:#ff925e; font-size:12px; font-weight:700; letter-spacing:.13em }}
+h1 {{ font-size:clamp(23px,4vw,38px); line-height:1.2; margin:10px 0; overflow-wrap:anywhere }}
+h2 {{ font-size:19px; margin:28px 0 12px }}
+p,li {{ color:#bec6d1; margin:8px 0; overflow-wrap:anywhere }}
+section,.scroll {{ border:1px solid #353c46; border-radius:12px; background:#1b1f25; overflow:auto }}
+section {{ padding:20px; margin-top:22px; border-top:3px solid #ff8549 }}
+section h2 {{ margin:0 0 14px }}
+.stats {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; margin-bottom:18px }}
+.stats div {{ padding:12px 16px; border-radius:8px; font-size:13px; color:#bfc7d2; background:#111418 }}
+strong {{ display:block; font-size:26px; color:#fff }}
+table {{ border-collapse:collapse; width:100%; font-size:13px }}
+th,td {{ padding:12px; text-align:left; vertical-align:top; border-bottom:1px solid #363d48 }}
+th {{ background:#252b34; color:#cad1db; white-space:nowrap }}
+td:last-child {{ min-width:164px; overflow-wrap:anywhere }}
+.saved {{ background:#19322c }}
+.saved td:first-child {{ color:#85e1bc; font-weight:700; white-space:nowrap }}
+summary {{ color:#ff9b69; cursor:pointer; padding:6px 0 }}
+body>details {{ border-bottom:1px solid #353c46; padding:7px 0 }}
+pre {{ white-space:pre-wrap; word-break:break-word; max-width:320px }}
+.warn {{ color:#ffd296 }}
+.bars {{ max-height:360px; overflow:auto }}
+.bar {{ display:grid; grid-template-columns:minmax(86px,1fr) 3fr auto; align-items:center; gap:12px; padding:8px 0; font-size:14px }}
+.bar small {{ display:block; color:#bfc7d2 }}
+.track,.track i {{ display:block; height:11px; border-radius:6px; background:#303842 }}
+svg {{ max-width:100%; height:auto }}
 </style>
 </head>
 <body>
-<h1>basalt-optimize: {html.escape(probe.pack.model or probe.pack.arch)} ({html.escape(probe.pack.quant)})</h1>
-<p>CPU: {html.escape(probe.hardware.cpu_name)} | RAM: {probe.hardware.ram_total_mib / 1024:.0f} GiB ({probe.hardware.ram_gbps:.1f} GB/s) | Baseline rows: {baseline.total_rows_for_model}</p>
-{selection}
-<p>Decode is per stream; total throughput, when measured, sums concurrent streams.
-Context is the configured limit, not the prompt depth used for the decode measurement.
-A dash means not measured or not applicable. Single-stream trials do not measure TTFT; Verify profile measures it separately.</p>
-<p>Community speeds use different prompts and may differ in quantization and KV settings;
-a hardware match is not a speed guarantee.</p>
-{analysis_html}
-<h2>All Trials ({len(trials)})</h2>
-<table>
-<thead><tr><th>Trial</th><th>Status</th><th>Source</th><th>Warnings</th><th>Fixtures</th><th>Decode / stream t/s</th>{aggregate_heading}<th>Prefill t/s</th><th>TTFT ms</th><th>Context</th><th>Experts on disk (GiB)</th><th>Config</th></tr></thead>
+<header>BASALT FORGE &nbsp; / &nbsp; BENCHMARK REPORT</header>
+<h1>{html.escape(probe.pack.model or probe.pack.arch)} · {html.escape(probe.pack.quant)}</h1>
+<p>{html.escape(" + ".join(g.name for g in probe.hardware.gpus))} · {html.escape(probe.hardware.cpu_name)} · RAM: {probe.hardware.ram_total_mib / 1024:.0f} GiB</p>
+<section>{selection}</section>
+{_speed_charts(trials, selected_id, metric_key)}
+<h2>Trial comparison ({len(trials)})</h2>
+<div class="scroll" tabindex="0" aria-label="Trial comparison"><table>
+<thead><tr><th>Trial</th><th>Status</th><th>Source</th><th>Workload</th><th>Decode / stream t/s</th>{aggregate_heading}<th>Prefill t/s</th><th>TTFT ms</th><th>Context</th>{spill_heading}<th>Settings</th></tr></thead>
 <tbody>{"".join(rows_html)}</tbody>
-</table>
+</table></div>
+{"".join(details)}
+<details><summary>How to read the measurements</summary>
+<p>Per-stream speed is the median decode rate. Total throughput counts tokens from all streams over wall time. Replay results are excluded from the score.</p>
+<p>Context is the configured token limit, not the prompt depth used for the decode measurement.
+A dash means the measurement is unavailable. TTFT is time to first token. For a decode-only benchmark, Verify profile measures it separately.</p>
+</details>
+{analysis_html}
 </body>
 </html>
 """
