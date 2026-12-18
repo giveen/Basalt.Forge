@@ -243,7 +243,7 @@ Select **Stop run** and confirm to stop the benchmark. The trial ledger stays in
 
 - **Plan preview** summarizes GPU modes, KV formats, context limits and the settings that differ between candidates. **Show technical details** reveals the sampling method, factor levels and raw configuration. **Run this plan** starts the confirmation flow if the model and settings still match.
 - **Instant profile** shows the engine check, saved profile and launch command.
-- **Optimized profile** explains the choice and shows measured speeds, trial comparisons and available context estimates. Select a trial for detailed measurements. **Open report** opens the standalone HTML report. Use **Show technical details** for the full saved configuration.
+- **Optimized profile** groups the saved pick, alternatives and context estimates under **Why this profile**. **Decode** shows how fast the model generated tokens on a short prompt. **Prefill** shows how fast it processed input tokens. These speeds can change at the saved context limit. For concurrent streams, Forge highlights total throughput and median decode speed per stream. Select a trial for detailed measurements. **Open report** opens the standalone HTML report. Use **Show technical details** for the full saved configuration.
 
 For results with a saved profile, select **Verify profile** to check the saved config with 3 short fixed prompts (code, prose, and chat). Forge starts `basalt serve --config <profile>`, sends the prompts with reasoning off, and shows decode t/s and TTFT for each prompt. Decode speed counts the tokens after the first token. The check does not change the run files.
 

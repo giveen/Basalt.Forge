@@ -432,32 +432,159 @@ fn grouped_picks<'a>(
     groups
 }
 
-fn recommendation_panel(info: Recommendation<'_>) -> Div {
-    let color = match info.confidence {
-        "High" => GREEN,
-        "Low" => AMBER,
-        _ => SOFT,
-    };
-    let provenance = if info.cached {
-        "Selected profile uses a cached measurement"
+fn speed_text(rate: f64) -> String {
+    if !rate.is_finite() || rate <= 0. {
+        return "Not measured".into();
+    }
+    let tenths = (rate * 10.).round() as u64;
+    format!("{}.{} t/s", grouped_number(tenths / 10), tenths % 10)
+}
+
+fn speed_metrics(trial: &Value, metric: &str) -> [(&'static str, String); 2] {
+    let decode = speed_text(rate_of(trial, "tg_tps"));
+    if metric == "agg_tps" {
+        [
+            ("Total throughput", speed_text(rate_of(trial, metric))),
+            ("Median decode per stream", decode),
+        ]
     } else {
-        "Selected profile uses a local measurement"
+        [
+            ("Decode", decode),
+            ("Prefill", speed_text(rate_of(trial, "pp_tps"))),
+        ]
+    }
+}
+
+fn speed_tiles(trial: &Value, metric: &str) -> Div {
+    row().w_full().gap(px(10.)).children(
+        speed_metrics(trial, metric)
+            .into_iter()
+            .zip([ACCENT, GREEN])
+            .map(|((name, rate), color)| {
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .py(px(10.))
+                    .px(px(14.))
+                    .rounded(px(8.))
+                    .bg(rgb(WELL))
+                    .child(label(name, 13., color).font_family("BasaltSemibold"))
+                    .child(mono(rate, 24., FG))
+            }),
+    )
+}
+
+fn profile_summary(
+    res: &crate::artifacts::ResultData,
+    trials: &[Value],
+    metric: &str,
+    saved: bool,
+    goal: &str,
+) -> Option<Div> {
+    let info = recommendation(res).filter(|_| res.status == "done");
+    let picks = select_picks(trials, metric);
+    if picks.fastest.is_none() && info.is_none() {
+        return None;
+    }
+    let key = |name: &str| {
+        [&res.outcome, &res.summary]
+            .into_iter()
+            .find_map(|doc| doc["recommendation"][name].as_str())
     };
-    panel()
-        .gap(px(8.))
-        .child(
-            row()
-                .w_full()
-                .flex_wrap()
-                .gap(px(10.))
-                .child(section_title("Why this profile", "").flex_1())
-                .child(status_pill(
-                    format!("{} confidence", info.confidence),
-                    color,
-                )),
+    let saved_key = if saved {
+        key("pick")
+            .map(str::to_owned)
+            .or_else(|| saved_pick(trials, metric).map(|p| p.0))
+    } else {
+        None
+    };
+    let cards = grouped_picks(&picks, saved_key.as_deref());
+    let winner = match (saved, key("trial_id")) {
+        (false, _) => None,
+        (true, Some(id)) => trials
+            .iter()
+            .find(|t| t["status"] == "OK" && t["trial_id"] == id),
+        (true, None) => cards
+            .iter()
+            .find(|(_, _, marked)| *marked)
+            .map(|(_, t, _)| *t),
+    };
+    let single_context = picks.fastest.as_ref().is_some_and(|first| {
+        trials
+            .iter()
+            .filter(|t| t["status"] == "OK")
+            .all(|t| context_of(t) == context_of(first))
+    });
+    let mut header = row().w_full().gap(px(8.)).child(
+        section_title(
+            if saved {
+                "Why this profile"
+            } else {
+                "Trial picks"
+            },
+            "",
         )
-        .child(label(info.reason.to_owned(), 14., FG).w_full())
-        .child(label(provenance, 12.5, SOFT))
+        .flex_1(),
+    );
+    if let Some(info) = &info {
+        let color = match info.confidence {
+            "High" => GREEN,
+            "Low" => AMBER,
+            _ => SOFT,
+        };
+        header = header.child(status_pill(
+            format!("{} confidence", info.confidence),
+            color,
+        ));
+    }
+    let mut card = panel().gap(px(10.)).child(header);
+    if let Some(trial) = winner {
+        let mut badges = row()
+            .w_full()
+            .gap(px(8.))
+            .child(status_pill("Saved", GREEN));
+        if let Some((title, _, _)) = cards.iter().find(|(_, t, _)| *t == trial) {
+            let title = if single_context {
+                title.replace(" · Longest tested", "")
+            } else {
+                title.clone()
+            };
+            badges = badges.child(label(title, 13., FG).font_family("BasaltMedium"));
+        }
+        let source = if info.as_ref().is_some_and(|i| i.cached) || trial["cached"] == true {
+            "Cached measurement"
+        } else {
+            "Local measurement"
+        };
+        card = card
+            .child(badges.child(label(source, 12., MUTED)))
+            .child(speed_tiles(trial, metric))
+            .child(mono(config_brief(trial), 11.5, SOFT).w_full());
+        let mut note = if metric == "agg_tps" {
+            "Total throughput counts all concurrent streams.".to_owned()
+        } else {
+            "Decode uses a short prompt. Speed can change at longer contexts.".to_owned()
+        };
+        if metric != "agg_tps"
+            && rate_of(trial, "pp_tps") > 0.
+            && let Some(depth) = trial["pp_by_depth"].as_object().and_then(|depths| {
+                depths
+                    .iter()
+                    .filter(|(_, v)| v.as_f64() == trial["pp_tps"].as_f64())
+                    .filter_map(|(k, _)| k.parse::<u64>().ok())
+                    .min_by_key(|&depth| (depth != 16384, depth))
+            })
+        {
+            note.push_str(&format!(
+                " Prefill was measured at {} tokens.",
+                grouped_number(depth)
+            ));
+        }
+        card = card.child(label(note, 12., MUTED));
+    }
+    if let Some(info) = info {
+        card = card.child(label(info.reason.to_owned(), 14., FG).w_full())
         .child(
             row().w_full().flex_wrap().gap(px(8.)).children(
                 [
@@ -487,7 +614,49 @@ fn recommendation_panel(info: Recommendation<'_>) -> Div {
                         .into_iter()
                         .map(|warning| label(warning.to_owned(), 13., SOFT).w_full()),
                 )
-        })
+        });
+    }
+    if !saved {
+        card = card.child(label(
+            "These trial results have no saved profile.",
+            12.,
+            MUTED,
+        ));
+    } else if goal == "all" {
+        card = card.child(label(
+            "The saved profile and picks are for the last goal in this run.",
+            12.,
+            MUTED,
+        ));
+    } else if single_context {
+        card = card.child(label(
+            "Only one context limit was measured successfully.",
+            12.,
+            MUTED,
+        ));
+    } else if goal == "auto" {
+        card = card.child(label("Auto saves the longest successful context if it reaches at least 97% of the balanced pick’s throughput. Otherwise it saves the balanced pick.", 12., MUTED));
+    }
+    for (title, trial, _) in cards {
+        if Some(trial) == winner {
+            continue;
+        }
+        let rates = speed_metrics(trial, metric)
+            .map(|(name, speed)| format!("{name} {speed}"))
+            .join("   ·   ");
+        card = card.child(
+            col()
+                .w_full()
+                .border_t_1()
+                .border_color(rgba(BORDER))
+                .pt(px(9.))
+                .gap(px(4.))
+                .child(label(title, 13., FG).font_family("BasaltSemibold"))
+                .child(mono(rates, 12., SOFT))
+                .child(mono(config_brief(trial), 11., MUTED)),
+        );
+    }
+    Some(card)
 }
 
 fn verify_panel(verify: &crate::state::VerifyState) -> Div {
@@ -879,65 +1048,6 @@ impl Forge {
         group
     }
 
-    fn pick_card(&self, title: String, trial: Option<&Value>, metric: &str, saved: bool) -> Div {
-        let mut card = panel().flex_1().min_w(px(220.)).gap(px(4.)).p(px(12.));
-        card = card.child(
-            row()
-                .w_full()
-                .justify_between()
-                .gap(px(8.))
-                .child(label(title, 12., MUTED).font_family("BasaltMedium"))
-                .when(saved, |d| d.child(status_badge("SAVED", GREEN))),
-        );
-        match trial {
-            Some(trial) => {
-                let rate = rate_of(trial, metric);
-                let ctx = context_of(trial);
-                let is_agg = metric == "agg_tps";
-                card = card
-                    .child(mono(
-                        format!("{rate:.1} {}", if is_agg { "t/s total" } else { "t/s" }),
-                        22.,
-                        FG,
-                    ))
-                    .child(label(
-                        if is_agg {
-                            "Total throughput across all streams."
-                        } else {
-                            "Decode is measured on a short prompt; it does not represent speed at the full configured context."
-                        },
-                        11., MUTED,
-                    ).w_full())
-                    .child(
-                        mono(
-                            if is_agg {
-                                format!(
-                                "{} context · {}",
-                                crate::pages::run::fmt_ctx(ctx),
-                                trial["tg_tps"].as_f64().filter(|v| *v > 0.).map_or_else(|| "per-stream rate unavailable".into(), |v| format!("{v:.1} t/s median per stream"))
-                                )
-                            } else {
-                                format!(
-                                    "{} context · prefill {:.1} t/s",
-                                    crate::pages::run::fmt_ctx(ctx),
-                                    trial["pp_tps"].as_f64().unwrap_or(0.0)
-                                )
-                            },
-                            11.,
-                            SOFT,
-                        )
-                        .w_full()
-                        .min_w_0(),
-                    )
-                    .child(mono(config_brief(trial), 10.5, MUTED).w_full().min_w_0());
-            }
-            None => {
-                card = card.child(label("No passing trial", 15., SOFT));
-            }
-        }
-        card
-    }
-
     pub fn result_page(&self, width: Pixels, cx: &Context<Self>) -> Div {
         let Some(res) = &self.s.result else {
             return self.page_scroll(
@@ -1217,10 +1327,13 @@ impl Forge {
                     }
                 }
 
-                if res.status == "done"
-                    && let Some(info) = recommendation(res)
+                let (metric, trials) = groups.last().map_or(("tg_tps", &[][..]), |(uc, trials)| {
+                    (metric_key(uc), trials.as_slice())
+                });
+                if let Some(summary) =
+                    profile_summary(res, trials, metric, profile_path.is_some(), &goal)
                 {
-                    body = body.child(recommendation_panel(info));
+                    body = body.child(summary);
                 }
 
                 // Saved profile
@@ -1327,67 +1440,6 @@ impl Forge {
                     profile = profile.child(actions);
                 }
                 body = body.child(profile);
-
-                // Picks for the last goal
-                if let Some((uc, trials)) = groups
-                    .last()
-                    .filter(|(_, ts)| ts.iter().any(|t| t["status"] == "OK"))
-                {
-                    let metric = metric_key(uc);
-                    let picks = select_picks(trials, metric);
-                    let saved = profile_path.and_then(|_| {
-                        [&res.outcome, &res.summary]
-                            .into_iter()
-                            .find_map(|doc| doc["recommendation"]["pick"].as_str())
-                            .map(str::to_owned)
-                            .or_else(|| saved_pick(trials, metric).map(|(key, _)| key))
-                    });
-                    let mut contexts = trials
-                        .iter()
-                        .filter(|t| t["status"] == "OK")
-                        .map(context_of);
-                    let single_context = contexts
-                        .next()
-                        .is_some_and(|first| contexts.all(|n| n == first));
-                    let note = if profile_path.is_none() {
-                        "These trial results have no saved profile."
-                    } else if single_context {
-                        "Only one context limit was measured successfully. There is no speed comparison across context sizes."
-                    } else if goal == "auto" {
-                        "Auto favors the longest successful context when its throughput is at least 97% of the balanced pick. Otherwise it saves the balanced pick."
-                    } else if goal == "all" {
-                        "The saved config matches the last goal in this run. Picks are shown for that goal."
-                    } else {
-                        "One trial can win several categories. Longest tested uses only successful trials for this goal."
-                    };
-                    let picks_panel = panel()
-                        .child(section_title(
-                            if goal == "all" {
-                                "Profile picks · last goal"
-                            } else {
-                                "Profile picks"
-                            },
-                            note,
-                        ))
-                        .child(
-                            row()
-                                .w_full()
-                                .items_start()
-                                .flex_wrap()
-                                .gap(px(10.))
-                                .children(grouped_picks(&picks, saved.as_deref()).into_iter().map(
-                                    |(title, trial, saved)| {
-                                        let title = if single_context {
-                                            title.replace(" · Longest tested", "")
-                                        } else {
-                                            title
-                                        };
-                                        self.pick_card(title, Some(trial), metric, saved)
-                                    },
-                                )),
-                        );
-                    body = body.child(picks_panel);
-                }
 
                 // Key facts in a responsive grid
                 let mut facts: Vec<Div> = Vec::new();
@@ -1873,6 +1925,31 @@ impl Forge {
 #[cfg(test)]
 mod tests {
     use super::{context_value, elapsed_text, recommendation};
+
+    #[test]
+    fn profile_rates_distinguish_prefill_and_concurrent_streams() {
+        let trial = serde_json::json!({"tg_tps":845.5, "pp_tps":30128.32, "agg_tps":1670.0});
+        assert_eq!(
+            super::speed_metrics(&trial, "tg_tps"),
+            [
+                ("Decode", "845.5 t/s".into()),
+                ("Prefill", "30,128.3 t/s".into())
+            ]
+        );
+        assert_eq!(
+            super::speed_metrics(&trial, "agg_tps"),
+            [
+                ("Total throughput", "1,670.0 t/s".into()),
+                ("Median decode per stream", "845.5 t/s".into())
+            ]
+        );
+        let partial = serde_json::json!({"tg_tps":0});
+        assert!(
+            super::speed_metrics(&partial, "tg_tps")
+                .iter()
+                .all(|(_, speed)| speed == "Not measured")
+        );
+    }
 
     #[test]
     fn single_stream_baselines_are_not_server_targets() {
