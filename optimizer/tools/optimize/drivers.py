@@ -173,6 +173,7 @@ def run_bench_trial(
     timeout_s: int = 600,
     min_tgs: float = 0.0,
     trial_id: str = "",
+    contender_tps: float = 0.0,
 ) -> dict[str, Any]:
     engine_flags = config_to_engine_flags(cfg, probe)
     eff_ctx = int(cfg.get("max_context") or probe.gpu_plan.get("max_context") or 16384)
@@ -230,6 +231,35 @@ def run_bench_trial(
         if value.isascii() and value.isdigit():
             metrics[key] = int(value)
     results = doc.get("results") or []
+    # Check a noisy contender once more. Keep every original sample in the
+    # median and stay inside the per-trial time budget.
+    additional = 0
+    retry_warning = ""
+    if reps > 1:
+        totals = {}
+        for row in results:
+            if str(row.get("test", "")).startswith("tg "):
+                tokens, ms = totals.get(row.get("repetition"), (0, 0))
+                totals[row.get("repetition")] = (tokens + float(row.get("tokens") or 0),
+                                                 ms + float(row.get("decode_ms") or 0))
+        rates = [1000 * tokens / ms for tokens, ms in totals.values() if ms > 0 and tokens > 0]
+        if len(rates) == reps and _noisy(rates) and statistics.median(rates) >= contender_tps * .97:
+            retry_warning = "Variable decode speed. Two additional passes could not be completed."
+            if timeout_s - elapsed > elapsed * 2 / reps:
+                retry = cmd.copy()
+                retry[retry.index("-r") + 1] = "2"
+                try:
+                    follow = subprocess.run(retry, capture_output=True, text=True, timeout=timeout_s - elapsed)
+                    if follow.returncode == 0:
+                        extra = json.loads(follow.stdout).get("results") or []
+                        if {r.get("repetition") for r in extra if str(r.get("test", "")).startswith("tg ")} == {1, 2}:
+                            results.extend(dict(r, repetition=reps + r["repetition"]) for r in extra)
+                            additional = 2
+                            reps += additional
+                            retry_warning = ""
+                except (subprocess.TimeoutExpired, OSError, ValueError, KeyError):
+                    pass
+                elapsed = round(time.monotonic() - t0, 2)
     by_rep_tg: dict[int, tuple[float, float]] = {}
     measured_fixtures: dict[int, set[str]] = {}
     pp_by_depth: dict[int, list[dict[str, float]]] = {}
@@ -278,7 +308,7 @@ def run_bench_trial(
         metrics["repeat_tg_tps"] = round(statistics.median(rates.values()), 2)
 
     pp_by_depth_med: dict[str, float] = {}
-    anomalies = []
+    anomalies = [retry_warning] if retry_warning else []
     if tg_rej or len(by_rep_tg) < reps:
         anomalies.append("Some decode repetitions were missing or rejected.")
     if any(tests != set(fixtures.split(",")) for tests in measured_fixtures.values()):
@@ -307,6 +337,7 @@ def run_bench_trial(
         "fixtures": fixtures,
         "anomalies": anomalies,
         "valid_reps": len(tg_samples) - tg_rej,
+        "extra_reps": additional,
         "spread_pct": tg_spread,
         "rejected_reps": tg_rej,
         "acceptance_pct": round(statistics.mean(acc_vals), 1) if acc_vals else 0.0,
@@ -399,12 +430,26 @@ def _kill_pg(proc: subprocess.Popen[str]) -> None:
         proc.wait()
 
 
-def _build_messages(target_tokens: int, reuse_fraction: float, stream_id: int) -> list[dict[str, str]]:
+def _noisy(rates):
+    return max(rates) - min(rates) > 0.15 * statistics.median(rates)
+
+
+def _build_messages(target_tokens: int, reuse_fraction: float, stream_id: int,
+                    wave: int = 0, coding: bool = False) -> list[dict[str, str]]:
     # ~4 chars per token; put shared prefix in system role so Basalt's prompt-cache-root can reuse it.
     total_chars = max(128, target_tokens * 4)
     shared_chars = int(total_chars * max(0.0, min(0.95, reuse_fraction)))
     unique_chars = max(64, total_chars - shared_chars)
-    unique_block = (f"Stream {stream_id} task: summarize key invariants and return concise bullet points. " * ((unique_chars // 78) + 1))[:unique_chars]
+    # Change the first user tokens, keeping the shared system prefix reproducible.
+    tag = f"{wave:04d}-{stream_id:04d} Stream {stream_id} "
+    if coding:
+        sample = "def count(xs, counts={}):\n    for x in xs: counts[x] = counts.get(x, 0) + 1\n    return counts\n"
+        task = "Fix the shared state bug in count and write Python regression tests."
+    else:
+        sample = "Summarize key invariants and return concise bullet points. "
+        task = "List the most important invariants."
+    room = max(0, unique_chars - len(tag) - len(task) - 2)
+    unique_block = tag + "\n" + (sample * (room // len(sample) + 1))[:room] + "\n" + task
     if shared_chars >= 256:
         shared_block = ("System context block for agentic tool execution and code analysis. " * ((shared_chars // 66) + 1))[:shared_chars]
         return [{"role": "system", "content": shared_block}, {"role": "user", "content": unique_block}]
@@ -490,8 +535,9 @@ def run_server_trial(
         n_streams = parallel or use_case.parallel
         results: list[dict[str, Any]] = [{} for _ in range(n_streams)]
 
-        def worker(idx: int) -> None:
-            messages = _build_messages(use_case.prompt_tokens, use_case.reuse, idx)
+        def worker(idx: int, wave: int) -> None:
+            messages = _build_messages(use_case.prompt_tokens, use_case.reuse, idx,
+                                       wave, use_case.fixtures == "coding")
             req_body = json.dumps({
                 "model": model_id,
                 "messages": messages,
@@ -569,22 +615,6 @@ def run_server_trial(
             finally:
                 c.close()
 
-        # Warmup 1 short request with the shared system prompt so CUDA graphs / pool replicas / prompt-cache-root are primed
-        try:
-            warm_body = json.dumps({
-                "model": model_id,
-                "messages": _build_messages(use_case.prompt_tokens, use_case.reuse, 0),
-                "max_tokens": 16,
-                "temperature": 0.0,
-                "reasoning_effort": "none",
-            })
-            wc = http.client.HTTPConnection("127.0.0.1", port, timeout=min(60, timeout_s))
-            wc.request("POST", "/v1/chat/completions", warm_body, {"Content-Type": "application/json", "X-Session-Id": "basalt-opt-warmup"})
-            wc.getresponse().read()
-            wc.close()
-        except (OSError, http.client.HTTPException, ValueError):
-            pass
-
         wave_aggs: list[float] = []
         wave_meds: list[float] = []
         wave_mins: list[float] = []
@@ -594,9 +624,14 @@ def run_server_trial(
         wave_hits: list[float] = []
         wave_samples: list[dict[str, float]] = []
         last_ok_count = 0
-        for _ in range(max(1, reps)):
+        waves = []
+        fresh_count = max(1, reps)
+        # One diagnostic replay after all scored batches. Never rank a replay.
+        while len(wave_aggs) <= fresh_count:
+            replay = len(wave_aggs) == fresh_count
+            wave = fresh_count - 1 if replay else len(wave_aggs)
             results[:] = [{} for _ in range(n_streams)]
-            threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_streams)]
+            threads = [threading.Thread(target=worker, args=(i, wave)) for i in range(n_streams)]
             w_start = time.monotonic()
             for th in threads:
                 th.start()
@@ -605,6 +640,8 @@ def run_server_trial(
             w_wall = max(0.01, time.monotonic() - w_start)
             ok_streams = [r for r in results if r.get("ok")]
             if len(ok_streams) != n_streams:
+                if replay:
+                    break
                 failed = [str(r.get("error", "failed")) for r in results if not r.get("ok")]
                 return {
                     "status": "ERROR",
@@ -626,6 +663,8 @@ def run_server_trial(
             ]
             _, _, stream_rej, stream_reason = validate_measurements(stream_samples, max_ceiling=MAX_PLAUSIBLE_TG_TPS)
             if stream_rej > 0:
+                if replay:
+                    break
                 return {
                     "status": "IMPLAUSIBLE",
                     "tg_tps": 0.0,
@@ -634,20 +673,32 @@ def run_server_trial(
                     "elapsed_s": round(time.monotonic() - t0, 1),
                     "error": stream_reason or "implausible stream measurement",
                 }
-            last_ok_count = len(ok_streams)
             stream_tps = [float(r["tps"]) for r in ok_streams]
             total_toks = sum(int(r["tokens"]) for r in ok_streams)
+            ttfts_ms = [float(r["ttft_s"]) * 1000.0 for r in ok_streams]
+            tot_prompt = sum(int(r.get("prompt_tokens", 0) or 0) for r in ok_streams)
+            tot_cached = sum(int(r.get("cached_tokens", 0) or 0) for r in ok_streams)
+            hit = 100.0 * tot_cached / tot_prompt if tot_prompt else None
+            waves.append(dict(phase="replay" if replay else "cold" if wave == 0 else "warm",
+                              agg_tps=round(total_toks / w_wall, 2),
+                              tg_tps=round(statistics.median(stream_tps), 2),
+                              ttft_ms=round(statistics.median(ttfts_ms), 1),
+                              cache_hit_pct=round(hit, 1) if hit is not None else None))
+            if replay:
+                break
+            last_ok_count = len(ok_streams)
+            reasoning = sum(int(r.get("reasoning_tokens", 0) or 0) for r in ok_streams)
             wave_aggs.append(total_toks / w_wall)
             wave_samples.append({"tps": total_toks / w_wall, "tokens": float(total_toks), "wall_s": w_wall})
             wave_mins.append(min(stream_tps))
             wave_meds.append(statistics.median(stream_tps))
-            ttfts_ms = [float(r["ttft_s"]) * 1000.0 for r in ok_streams]
             wave_ttfts.append(statistics.median(ttfts_ms))
             wave_ttft_mins.append(min(ttfts_ms))
             wave_ttft_maxs.append(max(ttfts_ms))
-            tot_prompt = sum(int(r.get("prompt_tokens", 0) or 0) for r in ok_streams)
-            tot_cached = sum(int(r.get("cached_tokens", 0) or 0) for r in ok_streams)
-            wave_hits.append(100.0 * tot_cached / tot_prompt if tot_prompt > 0 else 0.0)
+            if hit is not None:
+                wave_hits.append(hit)
+            if len(wave_aggs) == reps and reps >= 2 and _noisy(wave_aggs):
+                fresh_count += 2
 
         agg_med, agg_spread, agg_rej, agg_reason = validate_measurements(
             wave_samples, max_ceiling=MAX_PLAUSIBLE_TG_TPS * max(1, n_streams)
@@ -667,7 +718,7 @@ def run_server_trial(
         ttft_ms = round(statistics.median(wave_ttfts), 1)
         ttft_min_ms = round(statistics.median(wave_ttft_mins), 1)
         ttft_max_ms = round(statistics.median(wave_ttft_maxs), 1)
-        cache_hit_pct = round(statistics.median(wave_hits), 1)
+        cache_hit_pct = round(statistics.median(wave_hits), 1) if wave_hits else None
 
         if min_tgs > 0 and min_s < min_tgs:
             return {"status": "SLOW", "tg_tps": med_s, "agg_tps": agg_tps, "min_stream_tps": min_s, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": f"min_stream_tps {min_s} < {min_tgs}"}
@@ -678,13 +729,17 @@ def run_server_trial(
             "agg_tps": agg_tps,
             "valid_reps": len(wave_samples),
             "spread_pct": agg_spread,
-            "anomalies": [f"Aggregate throughput varied by {agg_spread:.1f}% across repetitions."] if agg_spread > 15 else [],
+            "anomalies": ([f"Aggregate throughput varied by {agg_spread:.1f}% across repetitions."] if agg_spread > 15 else [])
+                         + ([] if waves[-1]["phase"] == "replay" else ["Prompt replay unavailable."]),
             "min_stream_tps": min_s,
             "ttft_ms": ttft_ms,
             "ttft_min_ms": ttft_min_ms,
             "ttft_max_ms": ttft_max_ms,
             "cache_hit_pct": cache_hit_pct,
-            "reasoning_tokens": sum(int(r.get("reasoning_tokens", 0) or 0) for r in ok_streams),
+            "reasoning_tokens": reasoning,
+            "waves": waves,
+            "fixtures": use_case.fixtures,
+            "extra_reps": fresh_count - max(1, reps),
             "pp_tps": 0.0,
             "streams_ok": last_ok_count,
             "streams_total": n_streams,

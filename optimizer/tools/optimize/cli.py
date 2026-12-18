@@ -13,7 +13,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
-from .baselines import match_baseline
+from .baselines import comparable_reference, match_baseline
 from .doe import (
     ARRAYS,
     analyze_morris,
@@ -37,6 +37,7 @@ from .factors import (
     config_to_server_flags,
     prefer_direct,
     recommend_instant_config,
+    shared_context,
     resolve_model_max_context,
 )
 from .probe import context_limits, get_largest_context, mode_plan, probe_system, probe_system_summary
@@ -339,6 +340,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--use-case", choices=["auto", "single", "max-context", "agents", "multi-user", "all"], default="auto")
     ap.add_argument("--quick", action="store_true", help="Compare two prioritized profiles, retry failed candidates. Use --exhaustive for the full quick array.")
     ap.add_argument("--full", action="store_true", help="Thorough sweep (3 reps + confirm)")
+    ap.add_argument("--workload", choices=["auto", "conv", "struct", "prose", "coding"], default="auto")
+    ap.add_argument("--isolate", choices=["gpu", "spec"], help="Quick matched pair varying only topology or draft window")
     ap.add_argument("--screen", action="store_true", help="Run Morris screening before Taguchi")
     ap.add_argument("--iterate", type=int, default=1, help="Refinement passes (default 1)")
     ap.add_argument("--confirm", action="store_true", help="Confirm predicted optimum")
@@ -425,15 +428,65 @@ def _comparison_candidate(path, model, anchor, probe, pins):
     return first, {**cfg, "source": "saved"}
 
 
+def _refine_one_at_a_time(trials, effects, metric, measure, remaining):
+    """Check up to two large effects against a measured configuration."""
+    best = select_picks(trials, metric_key=metric)["balanced"]
+    if not best or remaining <= 0 or _host_memory_failed(trials):
+        return []
+    checks = []
+    for effect in sorted(effects, key=lambda e: e.delta, reverse=True):
+        cfg = best["config"]
+        if effect.delta <= 0 or cfg.get(effect.factor) == effect.best_level:
+            continue
+        # A placement change can require different shares and memory limits.
+        if effect.factor in ("gpu_topology", "max_context"):
+            continue
+        candidate = dict(cfg, **{effect.factor: effect.best_level})
+        if any(t["config"] == candidate for t in trials):
+            continue
+        trial = measure(candidate)
+        trial["refinement"] = {"from": best["trial_id"], "factor": effect.factor}
+        checks.append(trial)
+        if trial["status"] == "OK" and trial[metric] > best[metric]:
+            best = trial
+        if len(checks) >= min(remaining, 2) or _host_memory_failed(checks):
+            break
+    return checks
+
+
+def _size_context(cfg, probe, uc, args, *, anchor=False):
+    if (uc.name != "multi-user" or "max_context" in _parse_pins(args.pin)
+            or "max_context" in _parse_kv_pairs(args.factor)):
+        return cfg
+    limit = shared_context(probe, cfg, args.parallel or uc.parallel, args.max_ctx)
+    return dict(cfg, max_context=limit if anchor else min(limit, cfg.get("max_context", limit)))
+
+
 def _quick_plan(anchor, design, probe, uc, baseline, args):
     """Preview and execution must prioritize the same first two candidates."""
+    if args.isolate:
+        pins = _parse_pins(args.pin)
+        if args.isolate == "gpu":
+            if "gpu_topology" in pins or "gpu_share" in pins:
+                raise ValueError("Clear GPU mode and GPU share pins before comparing cards.")
+            if "peer" not in probe.valid_modes or len(probe.hardware.gpus) < 2:
+                raise ValueError("A peer comparison needs two compatible GPUs.")
+            single = dict(anchor, gpu_topology="single")
+            single.pop("gpu_share", None)
+            peer = dict(single, gpu_topology="peer")
+            if anchor.get("gpu_topology") == "peer" and anchor.get("gpu_share"):
+                peer["gpu_share"] = anchor["gpu_share"]
+            return single, [peer], None
+        if "spec" in pins or not probe.pack.has_drafter or anchor.get("spec", 0) <= 1:
+            raise ValueError("Draft comparison needs an active drafter and no spec pin.")
+        return anchor, [dict(anchor, spec=0)], None
     if args.compare_config:
         first, saved = _comparison_candidate(args.compare_config, args.model_flag or args.model_pos,
                                              anchor, probe, _parse_pins(args.pin))
         if not args.allow_lossy and (saved.get("relaxed_drafting") or saved.get("route_tail_skip")):
             raise ValueError("The saved profile uses lossy settings. Enable Allow lossy to compare it.")
         return first, [saved], None
-    choices = _quick_candidates(anchor, design, probe, uc)
+    choices = _quick_candidates(anchor, [_size_context(c, probe, uc, args) for c in design], probe, uc)
     # At a fixed context compare only the cost of drafting. Preserve larger
     # context candidates and explicitly pinned windows.
     if (uc.name == "single" and probe.pack.has_drafter and anchor.get("spec", 0) > 1
@@ -442,7 +495,7 @@ def _quick_plan(anchor, design, probe, uc, baseline, args):
         control = dict(anchor, spec=0)
         choices = [control, *(c for c in choices if c != control)]
     reference = None
-    if (args.use_case == "auto" and not args.max_runs and choices
+    if (args.use_case == "auto" and uc.fixtures == "conv" and not args.max_runs and choices
             and choices[0].get("spec") == anchor.get("spec")):
         reference = _auto_reference(choices[0], baseline, probe)
         if reference:
@@ -453,6 +506,17 @@ def _quick_plan(anchor, design, probe, uc, baseline, args):
 def main(argv: list[str] | None = None) -> int:
     ap = _build_parser()
     a = ap.parse_args(argv)
+    if a.isolate and (a.compare_config or a.instant_config or a.max_runs == 1 or a.use_case == "all"):
+        ap.error("Controlled comparisons require a single goal, two trials and no saved comparison.")
+    if a.workload != "auto":
+        if a.instant_config or a.use_case == "all":
+            ap.error("Choose one goal and Preview or Run to select a workload.")
+        if a.use_case in ("agents", "multi-user") and a.workload != "coding":
+            ap.error("Server goals support their default workload or coding.")
+        if a.workload == "coding" and a.use_case == "max-context":
+            ap.error("Choose Auto, Single stream or a server goal for coding.")
+        if a.workload == "struct" and 0 < a.max_ctx < 10240:
+            ap.error("Structured output needs at least 10240 tokens of context.")
     if not 0 <= a.serve_port <= 65535:
         ap.error("--serve-port must be between 0 and 65535")
     if a.selftest:
@@ -521,9 +585,10 @@ def main(argv: list[str] | None = None) -> int:
                 max_ctx_cap=a.max_ctx,
                 parallel_override=a.parallel or None,
                 min_kv=a.min_kv,
-                fit_cache=inst_fit,
+                fit_cache=None if inst_uc.name == "multi-user" else inst_fit,
             )
             inst_cfg = _apply_pins(inst_cfg, pins, probe)
+            inst_cfg = _size_context(inst_cfg, probe, inst_uc, a, anchor=True)
             if inst_fit is not None:
                 fv = inst_fit.check(inst_cfg)
                 if not fv.ok:
@@ -607,7 +672,7 @@ def main(argv: list[str] | None = None) -> int:
     has_targets = any([a.target_tps > 0, a.target_pp_tps > 0, a.target_ctx > 0, a.min_stream_tps > 0])
     quick_pair = a.quick and not any((
         a.full, a.exhaustive, a.screen, a.confirm, a.iterate > 1,
-        a.levels, a.reps and not a.compare_config, factor_overrides, has_targets,
+        a.levels, a.reps and not (a.compare_config or a.isolate), factor_overrides, has_targets,
     ))
 
     if (quick_pair and not a.reps and uc_names == ["single"] and probe.pack.has_ple
@@ -616,9 +681,19 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.compare_config and not quick_pair:
         ap.error("Compare requires Quick without advanced sweep options or targets.")
+    if a.isolate and not quick_pair:
+        ap.error("Controlled comparisons require Quick without advanced sweep options or targets.")
+    if not a.reps and (a.isolate or a.workload == "coding" or a.use_case in ("agents", "multi-user")):
+        reps = 3
 
     def workload(name):
         spec = USE_CASES[name]
+        if a.workload == "coding":
+            return replace(spec, driver="server", fixtures="coding")
+        if a.workload != "auto":
+            return replace(spec, fixtures=a.workload)
+        if spec.driver == "server":
+            return replace(spec, fixtures="conversation")
         # Use the same conversation and prefill tests on both candidates.
         # Wider searches keep structured and prose generation as well.
         if quick_pair and name == "single":
@@ -642,6 +717,7 @@ def main(argv: list[str] | None = None) -> int:
                 probe, baseline, uc, max_ctx_cap=a.max_ctx, parallel_override=a.parallel or None, min_kv=a.min_kv
             )
             anchor = _build_anchor(factors, pins, baseline, inst_plan, probe, uc, a.max_ctx)
+            anchor = _size_context(anchor, probe, uc, a, anchor=True)
             oa_name, cfgs = select_orthogonal_array(factors, max_levels=max_levels, defaults=anchor)
         except (ValueError, RuntimeError) as exc:
             print(f"error: {exc}", file=sys.stderr)
@@ -668,7 +744,7 @@ def main(argv: list[str] | None = None) -> int:
             "quant": probe.pack.quant,
             "valid_modes": probe.valid_modes,
             "baseline_matches": len(baseline.top_matches),
-            "expected_decode_tps": baseline.expected_decode_tps,
+            "reference": comparable_reference(baseline, probe, anchor, uc.fixtures) if uc.driver == "bench" else None,
             "use_case": uc.name,
             "orthogonal_array": oa_name,
             "planned_configs": planned,
@@ -686,7 +762,8 @@ def main(argv: list[str] | None = None) -> int:
             prof = probe.profile
             print(f"Hardware profile: vram={prof.vram_tier} ({prof.total_vram_gib:.0f} GiB total, main=GPU{prof.main_gpu}) | ram={prof.ram_tier} ({probe.hardware.ram_total_mib // 1024} GiB) | os={probe.hardware.os_name}")
             print(f"Model: {plan_doc['model']} ({plan_doc['quant']}) | Max context: {resolve_model_max_context(probe, a.max_ctx)}{src_lbl} | Valid modes: {', '.join(probe.valid_modes) or 'single'}")
-            print(f"Baseline: {baseline.total_rows_for_model} community rows, expected decode {baseline.expected_decode_tps:.1f} t/s")
+            if plan_doc["reference"]:
+                print(f"Matched {uc.fixtures} reference {plan_doc['reference']['decode_tps']:.1f} t/s")
             print(f"Use case: {uc.name} | Array: {oa_name} ({planned} configs)")
             for f in factors:
                 print(f"  {f.name:<20s} {f.levels}")
@@ -733,11 +810,13 @@ def main(argv: list[str] | None = None) -> int:
 
     def execute_cfg(cfg: dict[str, Any], uc: Any, context: dict[str, Any], *, confirm=False) -> dict[str, Any]:
         nonlocal trial_counter
+        if not (a.compare_config or a.isolate):
+            cfg = _size_context(cfg, probe, uc, a)
         if probe.pack.has_vision and "vision" not in cfg:
             cfg = {"media_cache": True, **cfg, "vision": "dynamic"}
         ckey = config_key({"config": cfg, "context": context})
         existing = ledger.get(ckey)
-        if (not a.compare_config and not confirm and existing is not None and existing.get("status") == "OK"
+        if (not a.compare_config and not a.isolate and not confirm and existing is not None and existing.get("status") == "OK"
                 and not existing.get("anomalies")):
             return existing
 
@@ -763,7 +842,7 @@ def main(argv: list[str] | None = None) -> int:
                 return rec
 
         ledger.record_pending(tid, ckey, cfg)
-        res = None if confirm or a.compare_config else cache.get(ckey, uc)
+        res = None if confirm or a.compare_config or a.isolate else cache.get(ckey, uc)
         if res is not None:
             print(f"Reusing a matching measurement for {tid}.", file=sys.stderr)
         elif uc.driver == "server":
@@ -776,9 +855,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[{tid}] RUNNING tg=0 pp=0 ctx={cfg.get('max_context') or 0} (0s)", file=sys.stderr, flush=True)
             res = run_bench_trial(
                 bench_bin, resolved_model, cfg, probe, uc,
+                contender_tps=max((t["tg_tps"] for t in uc_trials if t["status"] == "OK"), default=0.0),
                 reps=reps, timeout_s=a.timeout, min_tgs=a.min_tgs, trial_id=tid if a.json else "",
             )
-        if not res.get("cached") and not res.get("anomalies"):
+        if uc.driver == "bench" and res.get("status") == "OK":
+            res["reference"] = comparable_reference(baseline, probe, cfg, res.get("fixtures"))
+        if not res.get("cached") and not res.get("anomalies") and not a.isolate:
             cache.put(ckey, uc, res)
         rec = {"trial_id": tid, "config_key": ckey, "config": cfg, "use_case": uc.name, **res}
         ledger.record_result(rec)
@@ -815,7 +897,9 @@ def main(argv: list[str] | None = None) -> int:
             probe, baseline, uc, max_ctx_cap=a.max_ctx, parallel_override=a.parallel or None, min_kv=a.min_kv
         )
         anchor = _build_anchor(factors, pins, baseline, inst_seed, probe, uc, a.max_ctx)
+        anchor = _size_context(anchor, probe, uc, a, anchor=True)
         context = {
+            "measurement_version": 2,
             "fingerprint": fingerprint,
             "workload": asdict(uc),
             "model": resolved_model,
@@ -926,14 +1010,21 @@ def main(argv: list[str] | None = None) -> int:
                 break
             uc_effects, predicted = taguchi_main_effects(cur_factors, uc_trials, metric_key=metric_key)
             oob = detect_out_of_bounds(cur_factors, uc_trials)
-            if a.confirm or a.full:
+            remaining = a.max_runs - trial_counter if a.max_runs > 0 else 2
+            if a.full and not a.confirm:
+                checks = _refine_one_at_a_time(uc_trials, uc_effects, metric_key,
+                                               lambda cfg: execute_cfg(cfg, uc, context, confirm=True),
+                                               remaining)
+                uc_trials.extend(checks)
+                all_trials.extend(checks)
+            elif a.confirm and remaining > 0:
                 confirm_res = execute_cfg(predicted, uc, context, confirm=True)
                 uc_trials.append(confirm_res)
                 all_trials.append(confirm_res)
             cur_factors = narrow_factors(cur_factors, uc_effects, oob)
 
         do_ceil = a.probe_ceiling if a.probe_ceiling is not None else (uc.probe_ceiling and not a.no_probe_ceiling)
-        if do_ceil and not _host_memory_failed(uc_trials):
+        if do_ceil and uc.driver == "bench" and not a.isolate and not _host_memory_failed(uc_trials):
             picks = select_picks(uc_trials, metric_key=metric_key)
             if picks.get("max_context"):
                 ceiling_info = probe_context_ceiling(
@@ -948,7 +1039,7 @@ def main(argv: list[str] | None = None) -> int:
         morris_by_uc[uc.name] = uc_morris
         factors_by_uc[uc.name] = cur_factors
 
-    uc_final = USE_CASES[uc_names[-1]]
+    uc_final = workload(uc_names[-1])
     final_trials = trials_by_uc.get(uc_final.name, [])
     final_factors = factors_by_uc.get(uc_final.name, [])
     effects_last = effects_by_uc.get(uc_final.name, [])
@@ -979,6 +1070,20 @@ def main(argv: list[str] | None = None) -> int:
     cfg_path: Path | None = None
     recommendation = None
     publish_errors = []
+    if a.isolate and best:
+        pair = [t for t in final_trials if t["status"] == "OK"]
+        if len(pair) == 2:
+            first, second = pair
+            left, right = (("One GPU", "Peer GPUs") if a.isolate == "gpu"
+                           else (f"Spec {first['config']['spec']}", "Spec off"))
+            rate_a, rate_b = first[uc_final.objective], second[uc_final.objective]
+            reason += (f" {left} {rate_a:.1f} t/s vs {right} {rate_b:.1f} t/s."
+                       f" {right} changed throughput by {(rate_b / rate_a - 1) * 100:+.1f}%."
+                       if rate_a > 0 else " No measurable comparison.")
+            if any(t.get("anomalies") for t in pair):
+                reason += " Measurements varied. Retest before relying on this difference."
+        else:
+            reason += " Only one configuration passed. No speed comparison is available."
     if best:
         cfg_path = _publish_config(engine_bin, a.config_out or (out_dir / "basalt_config.json"),
                                    best["config"], resolved_model, probe, a.serve_port, publish_errors)

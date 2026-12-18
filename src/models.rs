@@ -7,6 +7,8 @@ use std::time::UNIX_EPOCH;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelPack {
+    #[serde(default)]
+    pub description: String,
     pub path: String,
     pub name: String,
     pub dir: String,
@@ -14,7 +16,59 @@ pub struct ModelPack {
     pub modified: u64,
 }
 
+pub fn display_name(name: &str) -> &str {
+    static SUFFIX: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"(?i)(?:[-_.][0-9a-f]{12,64})?\.basalt$").unwrap());
+    SUFFIX.find(name).map_or(name, |m| &name[..m.start()])
+}
+
+fn pack_description(name: &str, catalog: &[serde_json::Value]) -> String {
+    let lower = display_name(name).to_ascii_lowercase();
+    let Some(entry) = catalog
+        .iter()
+        .filter_map(|m| {
+            let id = m["id"].as_str()?.to_ascii_lowercase();
+            if id.is_empty() {
+                return None;
+            }
+            let rest = lower.strip_prefix(&id)?;
+            (rest.is_empty() || rest.starts_with(['-', '_', '.'])).then_some((id.len(), m))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, m)| m)
+    else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    match entry["type"].as_str() {
+        Some("moe") => parts.push("Mixture of experts".to_string()),
+        Some("dense") => parts.push("Dense model".to_string()),
+        _ => {}
+    }
+    if let Some(ctx) = entry["maxContext"].as_u64().filter(|n| *n > 0) {
+        parts.push(format!(
+            "{} token limit",
+            crate::settings::grouped_number(ctx)
+        ));
+    }
+    if let Some(inputs) = entry["input"].as_array() {
+        let kinds = inputs.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>();
+        if !kinds.is_empty() {
+            parts.push(kinds.join(", "));
+        }
+    }
+    parts.join(" · ")
+}
+
 pub fn discover(root: &Path, extra_dirs: &[String]) -> Vec<ModelPack> {
+    let metadata = fs::read(root.join("docs/models/models.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .unwrap_or_default();
+    let catalog = metadata["models"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let mut dirs: Vec<PathBuf> = Vec::new();
     dirs.push(root.join("models"));
     if let Some(parent) = root.parent() {
@@ -84,6 +138,7 @@ pub fn discover(root: &Path, extra_dirs: &[String]) -> Vec<ModelPack> {
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
                 found.push(ModelPack {
+                    description: pack_description(&name, catalog),
                     path: path.to_string_lossy().into_owned(),
                     name,
                     dir: folder.to_string_lossy().into_owned(),
@@ -106,6 +161,21 @@ pub fn discover(root: &Path, extra_dirs: &[String]) -> Vec<ModelPack> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn pack_labels_use_only_matching_catalog_entries() {
+        let catalog = [
+            serde_json::json!({"id":"Qwen4-35B-A3B","type":"moe","maxContext":1048576,"input":["text","image"]}),
+        ];
+        let name = "qwen4-35B-A3B-MXFP8-0123456789abcdef.basalt";
+        assert_eq!(display_name(name), "qwen4-35B-A3B-MXFP8");
+        assert_eq!(
+            pack_description(name, &catalog),
+            "Mixture of experts · 1,048,576 token limit · text, image"
+        );
+        assert!(pack_description("Qwen4-35B-A3B2.basalt", &catalog).is_empty());
+        assert_eq!(display_name("model-1234.basalt"), "model-1234");
+    }
 
     struct Temp(PathBuf);
 

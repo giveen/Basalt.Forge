@@ -2,6 +2,7 @@ use crate::app::{Forge, json_pretty};
 use crate::optimizer::{
     Mode, context_of, metric_key, rate_of, saved_pick, select_picks, ttft_ms_of,
 };
+use crate::settings::grouped_number;
 use crate::state::Page;
 use crate::theme::*;
 use gpui::prelude::*;
@@ -20,6 +21,88 @@ fn compact_value(value: &Value) -> String {
         }
         Value::Null => "—".into(),
         other => other.to_string(),
+    }
+}
+
+fn workload_label(value: &Value) -> String {
+    value
+        .as_str()
+        .unwrap_or("Default")
+        .split(',')
+        .map(|name| match name {
+            "conv" | "conversation" => "Conversation",
+            "struct" => "Structured output",
+            "prose" => "Prose",
+            "coding" => "Coding",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn setting_value(key: &str, v: &Value) -> String {
+    match (key, v.as_str()) {
+        ("gpu_topology", Some("single")) => "One GPU".into(),
+        ("gpu_topology", Some("peer")) => "Peer".into(),
+        ("gpu_topology", Some("pool")) => "Pool".into(),
+        ("gpu_topology", Some("split")) => "Split".into(),
+        ("gpu_share", Some(ratio)) => ratio.replace(',', ":"),
+        ("max_context", _) if v.is_u64() => {
+            format!("{} tokens", grouped_number(v.as_u64().unwrap()))
+        }
+        ("spec", _) if v == 0 => "off".into(),
+        _ if v.is_u64() => grouped_number(v.as_u64().unwrap()),
+        _ => compact_value(v),
+    }
+}
+
+fn setting(key: &str, value: Option<&Value>) -> String {
+    let name = match key {
+        "gpu_topology" => "GPU mode".into(),
+        "gpu_share" => "GPU share".into(),
+        "max_context" => "Context".into(),
+        "kv" => "KV".into(),
+        "spec" => "Draft window".into(),
+        "max_running" => "Stream limit".into(),
+        "no_prompt_split" => "Disable prompt splitting".into(),
+        other => other.replace('_', " "),
+    };
+    format!(
+        "{name} {}",
+        value
+            .map(|v| setting_value(key, v))
+            .unwrap_or_else(|| "default".into())
+    )
+}
+
+fn plan_values(doc: &Value, key: &str) -> String {
+    let mut values = Vec::new();
+    let mut add = |value: &Value| {
+        let text = setting_value(key, value);
+        if !value.is_null() && !values.contains(&text) {
+            values.push(text);
+        }
+    };
+    if let Some(candidates) = doc["candidates"].as_array().filter(|v| !v.is_empty()) {
+        for cfg in candidates {
+            add(&cfg[key]);
+        }
+    } else {
+        add(&doc["anchor"][key]);
+        if let Some(levels) = doc["factors"]
+            .as_array()
+            .and_then(|fs| fs.iter().find(|f| f["name"] == key))
+            .and_then(|f| f["levels"].as_array())
+        {
+            for level in levels {
+                add(level);
+            }
+        }
+    }
+    if values.is_empty() {
+        "Engine default".into()
+    } else {
+        values.join(" · ")
     }
 }
 
@@ -44,14 +127,7 @@ fn differences(configs: &[&Value]) -> Vec<String> {
         .iter()
         .map(|cfg| {
             keys.iter()
-                .map(|key| {
-                    format!(
-                        "{key}={}",
-                        cfg.get(key.as_str())
-                            .map(compact_value)
-                            .unwrap_or_else(|| "default".into())
-                    )
-                })
+                .map(|key| setting(key, cfg.get(key.as_str())))
                 .collect::<Vec<_>>()
                 .join(" · ")
         })
@@ -96,7 +172,7 @@ fn config_brief(trial: &Value) -> String {
     let mut parts = Vec::new();
     for key in keys {
         if let Some(value) = cfg.get(key) {
-            parts.push(format!("{key}={}", compact_value(value)));
+            parts.push(setting(key, Some(value)));
         }
     }
     if parts.is_empty() {
@@ -196,36 +272,20 @@ fn hardware_lines(probe: &Value) -> Vec<String> {
     lines
 }
 
-fn baseline_lines(baseline: &Value) -> Vec<String> {
-    if baseline.is_null() {
-        return Vec::new();
-    }
-    let mut lines = Vec::new();
-    let rows = baseline["total_rows_for_model"].as_u64().unwrap_or(0);
-    let expected = baseline["expected_decode_tps"].as_f64().unwrap_or(0.0);
-    if rows > 0 || expected > 0.0 {
-        lines.push(format!(
-            "{rows} community runs · expected decode {:.1} t/s",
-            expected
-        ));
-        lines.push("Expected decode comes from community runs, while Forge measures its own conversation prompt. Quantization, KV settings and prompts may differ; match percentage describes hardware and quantization similarity, not a speed guarantee.".into());
-    }
-    if let Some(top) = baseline["top_matches"].as_array().and_then(|a| a.first()) {
-        let submitter = top["submitter"].as_str().unwrap_or("Unknown");
-        let gpu = top["gpu_summary"].as_str().unwrap_or("GPU");
-        let quant = top["quant"].as_str().unwrap_or("");
-        let kv = top["kv"].as_str().unwrap_or("");
-        let decode = top["decode_tps"].as_f64().unwrap_or(0.0);
-        let pp = top["prefill_16k_tps"].as_f64().unwrap_or(0.0);
-        let sim = top["similarity"].as_f64().unwrap_or(0.0);
-        lines.push(format!(
-            "Nearest: {submitter} on {gpu} ({quant}, {kv}) · decode {decode:.1} t/s · prefill16k {pp:.1} t/s · {sim:.0}% match"
-        ));
-    }
-    if lines.is_empty() {
-        lines.push("No matching community baseline rows were found.".into());
-    }
-    lines
+fn show_decode_reference(goal: &str) -> bool {
+    metric_key(goal) == "tg_tps" && goal != "all"
+}
+
+fn reference_text(reference: &Value) -> Option<String> {
+    let rate = reference["decode_tps"].as_f64().filter(|v| *v > 0.)?;
+    Some(format!(
+        "{rate:.1} t/s · {} · {} · {} · {} KV · {}",
+        reference["fixtures"].as_str()?,
+        reference["gpu"].as_str()?,
+        reference["quant"].as_str()?,
+        reference["kv"].as_str()?,
+        reference["submitter"].as_str()?
+    ))
 }
 
 fn elapsed_text(res: &crate::artifacts::ResultData) -> Option<String> {
@@ -303,14 +363,6 @@ fn context_value(tokens: Option<u64>) -> String {
     tokens
         .map(|n| format!("{} tokens", grouped_number(n)))
         .unwrap_or_else(|| "Not measured".to_string())
-}
-
-fn grouped_number(n: u64) -> String {
-    let mut s = n.to_string();
-    for i in (1..s.len()).rev().skip(2).step_by(3) {
-        s.insert(i, ',');
-    }
-    s
 }
 
 fn grouped_picks<'a>(
@@ -396,7 +448,7 @@ fn recommendation_panel(info: Recommendation<'_>) -> Div {
 fn verify_panel(verify: &crate::state::VerifyState) -> Div {
     let mut card = panel().child(section_title(
         "Profile check",
-        "3 short prompts sent to the saved config: code, prose and chat. Reasoning is off.",
+        "Forge tests code, prose and chat with reasoning off. A drafter can predict some kinds of text more easily, so speeds can vary by prompt.",
     ));
     if verify.running {
         return card.child(
@@ -551,6 +603,21 @@ fn start_with_card(root: &str, config_path: &str, cx: &Context<Forge>) -> Div {
 }
 
 impl Forge {
+    fn settings_disclosure(&self, cx: &Context<Self>) -> Stateful<Div> {
+        action(
+            cx,
+            "settings-detail",
+            secondary_button(if self.s.show_settings_detail {
+                "Hide technical details"
+            } else {
+                "Show technical details"
+            }),
+            |ui, _, _| {
+                ui.s.show_settings_detail = !ui.s.show_settings_detail;
+            },
+        )
+    }
+
     fn trial_group(
         &self,
         group_index: usize,
@@ -658,7 +725,7 @@ impl Forge {
                 .border_b_1()
                 .border_color(rgba(DIVIDER))
                 .child(row_cell(id.clone(), 64., SOFT, true))
-                .child(div().w(px(112.)).flex_none().child(status_badge(
+                .child(row().w(px(112.)).flex_none().child(status_badge(
                     if status == "SKIP_PRED" {
                         "Skipped".into()
                     } else {
@@ -870,12 +937,18 @@ impl Forge {
                 Mode::Instant => "Instant profile",
             },
         };
+        let model_name = crate::models::display_name(&model_name);
+        let goal_name = crate::optimizer::Goal::ALL
+            .into_iter()
+            .find(|g| g.value() == goal)
+            .map(|g| g.label())
+            .unwrap_or(&goal);
         let detail = match elapsed_text(res) {
             Some(elapsed) => format!(
-                "{model_name} · {goal} · {} · Elapsed {elapsed}",
+                "{model_name} · {goal_name} · {} · Elapsed {elapsed}",
                 mode.label()
             ),
-            None => format!("{model_name} · {goal} · {}", mode.label()),
+            None => format!("{model_name} · {goal_name} · {}", mode.label()),
         };
         let profile_path = res.config_path.as_ref().filter(|_| res.status == "done");
         let can_verify = profile_path.is_some_and(|path| path.is_file()) && res.request.is_some();
@@ -939,7 +1012,7 @@ impl Forge {
             .child(action(
                 cx,
                 "result-runs",
-                secondary_button("Runs"),
+                secondary_button("Profiles & runs"),
                 |ui, window, cx| ui.navigate(Page::Runs, window, cx),
             ))
             .child(action(
@@ -1115,11 +1188,11 @@ impl Forge {
                     }
                     let has_config = !res.config.is_null();
                     if has_config {
-                        profile = profile.child(config_json_block(
-                            &res.config,
-                            240.,
-                            "saved-config-json",
-                        ));
+                        profile = profile
+                            .child(self.settings_disclosure(cx))
+                            .when(self.s.show_settings_detail, |d| {
+                                d.child(config_json_block(&res.config, 240., "saved-config-json"))
+                            });
                     } else {
                         profile = profile.child(label(
                             "No basalt_config.json was written for this run. Check the output or use the Trials table.",
@@ -1262,21 +1335,28 @@ impl Forge {
                 if !hw_lines.is_empty() {
                     facts.push(fact_card(
                         "Hardware and model",
-                        "Detected from probe.json.",
+                        "The model limit can exceed what fits on this machine.",
                         hw_lines,
                     ));
                 }
-                let base_lines = baseline_lines(&res.baseline);
-                if !base_lines.is_empty()
-                    && groups
-                        .iter()
-                        .any(|(_, ts)| ts.iter().any(|t| t["status"] == "OK"))
+                if show_decode_reference(&goal)
+                    && let Some(reference) =
+                        reference_text(&res.outcome["recommendation"]["reference"])
                 {
-                    facts.push(fact_card(
-                        "Community baseline",
-                        "Community measurements are reference points, not promised speeds.",
-                        base_lines,
-                    ));
+                    facts.push(fact_card("Community reference",
+                        "Matched to the saved profile and decode workload. Prompt order and engine versions can affect speed.",
+                        vec![reference]));
+                } else if show_decode_reference(&goal)
+                    && res.outcome["recommendation"].get("reference").is_some()
+                    && res.baseline["total_rows_for_model"].as_u64().unwrap_or(0) > 0
+                    && groups.last().is_some_and(|(_, ts)| {
+                        ts.iter()
+                            .any(|t| t["status"] == "OK" && t["waves"].is_null())
+                    })
+                {
+                    facts.push(fact_card("Community reference",
+                        "No comparable benchmark was available.",
+                        vec!["Forge checks the workload, hardware, model quantization, KV and GPU mode before showing a speed.".into()]));
                 }
                 let ceiling = if res.summary.get("ceiling").is_some_and(|v| v.is_object()) {
                     &res.summary["ceiling"]
@@ -1382,7 +1462,25 @@ impl Forge {
                                     summary_line("Prefill", format!("pp{depth} · {rate:.2} t/s"))
                                 }))
                             })
-                            .when_some(trial["repeat_tg_tps"].as_f64(), |d, repeat| {
+                    .when_some(trial["refinement"]["factor"].as_str(), |d, factor| {
+                        d.child(summary_line("Refinement", format!("Changed {factor} from {}", compact_value(&trial["refinement"]["from"]))))
+                    })
+                    .when_some(trial["extra_reps"].as_u64().filter(|v| *v > 0), |d, extra| {
+                        d.child(summary_line("Additional passes", format!("{extra} due to speed variation")))
+                    })
+                    .when_some(trial["waves"].as_array(), |d, waves| {
+                        d.children(waves.iter().map(|wave| {
+                            let phase = match wave["phase"].as_str() {
+                                Some("cold") => "First batch",
+                                Some("replay") => "Replay (unscored)",
+                                _ => "Fresh follow-up",
+                            };
+                            let hit = wave["cache_hit_pct"].as_f64().map_or_else(|| "unknown".into(), |n| format!("{n:.1}%"));
+                            summary_line(phase, format!("{} t/s total · {} t/s per stream · {} ms to first token · cache hit {hit}",
+                                compact_value(&wave["agg_tps"]), compact_value(&wave["tg_tps"]), compact_value(&wave["ttft_ms"])))
+                        }))
+                    })
+                    .when_some(trial["repeat_tg_tps"].as_f64(), |d, repeat| {
                                 d.child(summary_line(
                                     "First pass / repeat median",
                                     format!(
@@ -1398,101 +1496,98 @@ impl Forge {
             Mode::Plan => {
                 let doc = &res.outcome;
                 let mut plan = panel().child(section_title(
-                    "Experiment plan",
-                    "The first goal is shown. A run may finish early or retry a failed configuration.",
+                    "What Forge will test",
+                    "The plan samples possible settings. A small set of trials cannot isolate the effect of every setting.",
                 ));
                 if doc.is_object() {
-                    let modes = doc["factors"]
-                        .as_array()
-                        .and_then(|fs| fs.iter().find(|f| f["name"] == "gpu_topology"))
-                        .map(|f| &f["levels"])
-                        .unwrap_or(&Value::Null)
-                        .as_array()
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        })
-                        .unwrap_or_default();
                     let rows = col()
                         .w_full()
-                        .gap(px(0.))
-                        .child(summary_line("Model", compact_value(&doc["model"])))
-                        .child(summary_line("Quant", compact_value(&doc["quant"])))
-                        .child(summary_line("Goal", goal.clone()))
                         .child(summary_line(
-                            "GPU modes in search",
-                            if modes.is_empty() {
-                                doc["anchor"]["gpu_topology"]
-                                    .as_str()
-                                    .unwrap_or("single")
-                                    .into()
-                            } else {
-                                modes
-                            },
+                            "Model",
+                            format!(
+                                "{} · {}",
+                                compact_value(&doc["model"]),
+                                compact_value(&doc["quant"])
+                            ),
+                        ))
+                        .child(summary_line("Workload", workload_label(&doc["fixtures"])))
+                        .child(summary_line("GPU modes", plan_values(doc, "gpu_topology")))
+                        .child(summary_line("KV formats", plan_values(doc, "kv")))
+                        .child(summary_line(
+                            "Context limits",
+                            plan_values(doc, "max_context"),
                         ))
                         .child(summary_line(
-                            "Search strategy",
-                            compact_value(&doc["orthogonal_array"]),
-                        ))
-                        .child(summary_line(
-                            "Planned configurations",
+                            "Planned profiles",
                             compact_value(&doc["planned_configs"]),
                         ))
-                        .child(summary_line("Workloads", compact_value(&doc["fixtures"])))
                         .when_some(doc["repetitions"].as_u64(), |d, reps| {
-                            d.child(summary_line("Passes per profile", reps.to_string()))
+                            d.child(summary_line("Initial passes per profile", reps.to_string()))
                         })
-                        .child(summary_line(
-                            "Baseline matches",
-                            compact_value(&doc["baseline_matches"]),
-                        ))
-                        .child(summary_line(
-                            "Expected decode",
-                            format!(
-                                "{:.1} t/s",
-                                doc["expected_decode_tps"].as_f64().unwrap_or(0.0)
-                            ),
-                        ));
-                    plan = plan.child(rows);
+                        .when_some(reference_text(&doc["reference"]), |rows, text| {
+                            rows.child(summary_line("Starting profile reference", text))
+                        });
+                    plan = plan.child(rows).child(self.settings_disclosure(cx));
                     if let Some(candidates) = doc["candidates"].as_array().filter(|c| !c.is_empty())
                     {
                         let changes = differences(&candidates.iter().collect::<Vec<_>>());
                         for (i, candidate) in candidates.iter().enumerate() {
+                            let title = if candidate["source"] == "saved" {
+                                "Saved settings".into()
+                            } else {
+                                format!("Candidate {}", i + 1)
+                            };
                             plan = plan.child(
-                                label(
-                                    format!(
-                                        "Candidate {}{}",
-                                        i + 1,
-                                        if candidate["source"] == "saved" {
-                                            " · saved settings"
-                                        } else if i > 0 {
-                                            " · may be skipped"
-                                        } else {
-                                            ""
-                                        }
-                                    ),
-                                    12.5,
-                                    SOFT,
-                                )
-                                .mt(px(6.)),
+                                col()
+                                    .w_full()
+                                    .gap(px(5.))
+                                    .p(px(12.))
+                                    .rounded(px(8.))
+                                    .bg(rgb(WELL))
+                                    .child(label(title, 13., ACCENT).font_family("BasaltSemibold"))
+                                    .child(
+                                        label(
+                                            if changes[i].is_empty() {
+                                                config_brief(
+                                                    &serde_json::json!({"config":candidate}),
+                                                )
+                                            } else {
+                                                changes[i].clone()
+                                            },
+                                            13.,
+                                            FG,
+                                        )
+                                        .w_full(),
+                                    )
+                                    .when(self.s.show_settings_detail, |d| {
+                                        d.child(config_json_block(
+                                            candidate,
+                                            200.,
+                                            ("plan-candidate", i),
+                                        ))
+                                    }),
                             );
-                            if !changes[i].is_empty() {
-                                plan = plan.child(label(changes[i].clone(), 13., FG).w_full());
-                            }
-                            plan = plan.child(config_json_block(
-                                candidate,
-                                200.,
-                                ("plan-candidate", i),
-                            ));
                         }
                     } else if doc["anchor"].is_object() {
-                        plan = plan.child(label("Anchor config", 12.5, SOFT).mt(px(6.)));
-                        plan =
-                            plan.child(config_json_block(&doc["anchor"], 200., "plan-anchor-json"));
+                        plan = plan.child(summary_line(
+                            "Starting settings",
+                            config_brief(&serde_json::json!({"config":doc["anchor"]})),
+                        ));
+                        if self.s.show_settings_detail {
+                            plan = plan.child(config_json_block(
+                                &doc["anchor"],
+                                200.,
+                                "plan-anchor-json",
+                            ));
+                        }
                     }
-                    if let Some(factors) = doc["factors"].as_array() {
+                    if self.s.show_settings_detail
+                        && let Some(factors) = doc["factors"].as_array()
+                    {
+                        plan = plan.child(summary_line(
+                            "Sampling method",
+                            compact_value(&doc["orthogonal_array"]),
+                        ));
                         plan = plan.child(
                             label(
                                 "Possible settings · only a subset will be tested",
@@ -1506,7 +1601,10 @@ impl Forge {
                             let levels = factor["levels"]
                                 .as_array()
                                 .map(|arr| {
-                                    arr.iter().map(compact_value).collect::<Vec<_>>().join(", ")
+                                    arr.iter()
+                                        .map(|v| setting_value(name, v))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
                                 })
                                 .unwrap_or_default();
                             plan = plan.child(
@@ -1594,8 +1692,11 @@ impl Forge {
                     }
                 }
                 if config.is_object() {
-                    instant =
-                        instant.child(config_json_block(&config, 280., "instant-config-json"));
+                    instant = instant
+                        .child(self.settings_disclosure(cx))
+                        .when(self.s.show_settings_detail, |d| {
+                            d.child(config_json_block(&config, 280., "instant-config-json"))
+                        });
                 }
                 let json_text = json_pretty(&config);
                 let path_text = config_path.clone().unwrap_or_default();
@@ -1711,14 +1812,39 @@ mod tests {
     use super::{context_value, elapsed_text, recommendation};
 
     #[test]
+    fn single_stream_baselines_are_not_server_targets() {
+        for goal in ["agents", "multi-user", "all"] {
+            assert!(!super::show_decode_reference(goal));
+        }
+        assert!(super::show_decode_reference("auto"));
+        assert!(super::show_decode_reference("single"));
+    }
+
+    #[test]
     fn comparisons_expose_spec_and_missing_settings() {
         let a = json!({"kv":"int8","spec":8,"gpu_share":"4,1"});
         let b = json!({"kv":"int8","spec":0});
         assert_eq!(
             super::differences(&[&a, &b]),
-            ["gpu_share=4,1 · spec=8", "gpu_share=default · spec=0"]
+            [
+                "GPU share 4:1 · Draft window 8",
+                "GPU share default · Draft window off"
+            ]
         );
         assert_eq!(super::grouped_number(1048576), "1,048,576");
+    }
+
+    #[test]
+    fn preview_uses_actual_candidates_before_possible_factor_levels() {
+        let doc = json!({"candidates":[{"gpu_topology":"peer","max_context":770048},
+                                      {"gpu_topology":"peer","max_context":1048576}],
+                         "factors":[{"name":"gpu_topology","levels":["single","split"]}]});
+        assert_eq!(super::plan_values(&doc, "gpu_topology"), "Peer");
+        assert_eq!(
+            super::plan_values(&doc, "max_context"),
+            "770,048 tokens · 1,048,576 tokens"
+        );
+        assert_eq!(super::plan_values(&doc, "kv"), "Engine default");
     }
 
     #[test]

@@ -89,7 +89,11 @@ impl Forge {
             .child(item(
                 "runs",
                 "clock",
-                if s.unseen_run { "Runs • New" } else { "Runs" },
+                if s.unseen_run {
+                    "Profiles & runs • New"
+                } else {
+                    "Profiles & runs"
+                },
                 matches!(s.page, Page::Runs | Page::Result),
             ))
             .child(item(
@@ -176,19 +180,11 @@ impl Forge {
                                 .child(label("Current run", 11., MUTED).flex_1().truncate()),
                         )
                         .child(
-                            label(
-                                model
-                                    .trim_end_matches(".basalt")
-                                    .chars()
-                                    .take(21)
-                                    .collect::<String>(),
-                                11.5,
-                                FG,
-                            )
-                            .font_family("BasaltMedium")
-                            .w_full()
-                            .min_w_0()
-                            .truncate(),
+                            label(crate::models::display_name(&model).to_owned(), 11.5, FG)
+                                .font_family("BasaltMedium")
+                                .w_full()
+                                .min_w_0()
+                                .truncate(),
                         )
                         .child(
                             mono(

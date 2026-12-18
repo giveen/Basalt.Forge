@@ -1,5 +1,7 @@
 # Basalt Forge
 
+See [Comparing performance](docs/benchmarking.md) for workload choices, matched GPU and drafting tests, and how Forge scores fresh and replayed prompts.
+
 Basalt Forge is a standalone desktop app for Linux and Windows. It finds a Basalt install, lets you pick a `.basalt` model pack and optimizer options, runs its built-in `basalt-optimize` optimizer (bundled from Basalt PR #2756), shows live progress, and saves the generated profile and report.
 
 Forge is a GUI with the optimizer built in. It uses the selected Basalt install for the engine, benchmark tools, metadata, and Python environment. It does not install Basalt, download models, or edit your active `basalt_config.json`. The optimizer source is bundled from Basalt PR #2756.
@@ -235,21 +237,19 @@ The **Run summary** shows **Install**, **Model**, **Goal**, **Mode**, **Depth**,
 
 For **Run optimizer**, Forge opens **Run the optimizer?** with **Cancel** and **Run optimizer** before it starts because the optimizer uses the GPU heavily. The **Running optimizer** page (sidebar **Current run**) shows **Elapsed**, **Trials**, **Best decode**, **Best prefill**, **Max context**, the **Trials** table (with **TTFT** for server trials), and **Output**.
 
-Select **Stop run** to open **Stop the optimizer?**. Select **Stop run** again to stop the optimizer and its benchmark processes, or **Keep running** to continue. The trial ledger stays in the run folder, so you can resume the live run from the **Runs** page.
+Select **Stop run** and confirm to stop the benchmark. The trial ledger stays in the run folder so you can resume from **Profiles & runs**.
 
-### 7. Results and runs
+### 7. Profiles & runs
 
-The **Result** page shows:
-
-- For **Preview plan** (**Plan preview**): the **Experiment plan** (**Model**, **Quant**, **Goal**, **Valid GPU modes**, **Orthogonal array**, **Planned configs**, **Baseline matches**, **Expected decode**), **Anchor config**, and **Factors**. Buttons: **Copy plan JSON** and **Open run folder**.
-- For **Instant profile**: **Engine config check** (**PASSED**, **FAILED**, or **NOT REPORTED**), the config path, the `basalt serve --config ...` command under **Start with:**, the config JSON, and **Copy config path**, **Copy config JSON**, and **Open run folder**.
-- For **Run optimizer** (**Optimized profile**): **Hardware and model**, **Community baseline**, **Context ceiling** when reported, **Saved profile** with **Copy config path**, **Copy config JSON**, **Open run folder**, and **Open report**, **Profile picks** (**Fastest**, **Balanced**, **Max context**), trial tables (with **TTFT** for server trials), and **Output** with **Show output** / **Hide output** and **Open full log**.
+- **Plan preview** summarizes GPU modes, KV formats, context limits and the settings that differ between candidates. **Show technical details** reveals the sampling method, factor levels and raw configuration. **Run this plan** starts the confirmation flow if the model and settings still match.
+- **Instant profile** shows the engine check, saved profile and launch command.
+- **Optimized profile** explains the choice and shows measured speeds, trial comparisons and available context estimates. Select a trial for detailed measurements. **Open report** opens the standalone HTML report. Use **Show technical details** for the full saved configuration.
 
 For results with a saved profile, select **Verify profile** to check the saved config with 3 short fixed prompts (code, prose, and chat). Forge starts `basalt serve --config <profile>`, sends the prompts with reasoning off, and shows decode t/s and TTFT for each prompt. Decode speed counts the tokens after the first token. The check does not change the run files.
 
 The built-in optimizer sets `reasoning_effort: "none"` for raw speed trials and counts decode tokens after the first token. Server trials report **ttft_ms** in the result files, the HTML report, and the trial tables.
 
-The **Runs** page lists saved runs. Select **Open** to review a run, **View run** for the active run, or **Resume** for a stopped, failed, or interrupted live run. **New run** goes to the Optimize page.
+**Profiles & runs** lists saved profiles, plan previews and run history. Use **Open profile**, **View plan** or **Details** to review an entry. **View run** returns to a running benchmark. **Resume** is available for stopped and interrupted live runs.
 
 ### 8. Settings
 

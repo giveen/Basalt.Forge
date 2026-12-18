@@ -165,6 +165,8 @@ pub enum Ceiling {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct FormOptions {
+    pub workload: String,
+    pub isolate: String,
     pub mode: Mode,
     pub goal: Goal,
     pub full: bool,
@@ -220,6 +222,8 @@ impl Default for FormOptions {
             confirm: false,
             exhaustive: false,
             reuse_measurements: false,
+            workload: String::new(),
+            isolate: String::new(),
             include_experimental: false,
             allow_lossy: false,
             no_fit_prune: false,
@@ -348,6 +352,42 @@ fn validate(opts: &FormOptions) -> Result<(Numbers, Pairs, Pairs), String> {
         max_runs: parse_u64_field("Maximum runs", &opts.max_runs, 0)?,
         timeout: parse_u64_field("Timeout", &opts.timeout, 1)?,
     };
+    if opts.mode != Mode::Instant {
+        if !opts.workload.is_empty()
+            && (opts.goal == Goal::All
+                || (opts.workload == "coding" && opts.goal == Goal::MaxContext)
+                || (opts.workload != "coding"
+                    && matches!(opts.goal, Goal::Agents | Goal::MultiUser)))
+        {
+            return Err("Choose the default benchmark workload for this goal.".into());
+        }
+        if !opts.isolate.is_empty() {
+            if opts.full
+                || opts.goal == Goal::All
+                || !opts.compare_config.trim().is_empty()
+                || opts.exhaustive
+                || opts.screen
+                || opts.confirm
+                || numbers.max_runs == 1
+                || numbers.iterate > 1
+                || numbers.levels > 0
+                || !factors.is_empty()
+                || numbers.target_ctx > 0
+                || numbers.target_tps > 0.
+                || numbers.target_pp_tps > 0.
+                || numbers.min_stream_tps > 0.
+            {
+                return Err("Choose Quick with one goal, room for two trials and no other comparison, targets or sweep overrides.".into());
+            }
+            if pins.iter().any(|(k, _)| match opts.isolate.as_str() {
+                "gpu" => matches!(k.as_str(), "gpu_topology" | "gpu_share"),
+                "spec" => k == "spec",
+                _ => false,
+            }) {
+                return Err("Clear the pin for the setting you want to compare.".into());
+            }
+        }
+    }
     if !opts.compare_config.trim().is_empty()
         && (opts.exhaustive
             || opts.screen
@@ -407,6 +447,12 @@ fn common_args(
         push_value(args, "--min-kv", opts.min_kv.value());
     }
     if plan_or_run {
+        if !opts.workload.is_empty() {
+            push_value(args, "--workload", &opts.workload);
+        }
+        if !opts.isolate.is_empty() {
+            push_value(args, "--isolate", &opts.isolate);
+        }
         if n.target_tps > 0.0 {
             push_value(args, "--target-tps", n.target_tps);
         }
@@ -987,6 +1033,23 @@ mod tests {
     }
 
     #[test]
+    fn workload_and_control_arguments_match_preview_and_run() {
+        let temp = Temp::new("workload");
+        let model = write_model(&temp);
+        let paths = run_paths(&temp);
+        let opts = FormOptions {
+            workload: "struct".into(),
+            isolate: "gpu".into(),
+            ..Default::default()
+        };
+        for mode in [Mode::Plan, Mode::Run] {
+            let args = make_args(temp.path(), &opts, &model, mode, &paths, false).unwrap();
+            assert_eq!(flag_value(&args, "--workload").as_deref(), Some("struct"));
+            assert_eq!(flag_value(&args, "--isolate").as_deref(), Some("gpu"));
+        }
+    }
+
+    #[test]
     fn instant_and_plan_args_match_the_plan() {
         let temp = Temp::new("modes");
         let model = write_model(&temp);
@@ -1286,6 +1349,8 @@ mod tests {
             confirm: true,
             exhaustive: true,
             reuse_measurements: true,
+            workload: String::new(),
+            isolate: String::new(),
             include_experimental: true,
             allow_lossy: true,
             no_fit_prune: true,
@@ -1414,6 +1479,8 @@ mod tests {
             confirm: true,
             exhaustive: true,
             reuse_measurements: true,
+            workload: String::new(),
+            isolate: String::new(),
             include_experimental: true,
             allow_lossy: true,
             no_fit_prune: true,

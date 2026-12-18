@@ -275,6 +275,85 @@ fn summary_row(
 }
 
 impl Forge {
+    fn measurement_options(&self, cx: &Context<Self>) -> Div {
+        let form = &self.s.form;
+        let mut options = col().gap(px(6.));
+        if form.mode == Mode::Instant {
+            return options;
+        }
+        let server = matches!(form.goal, Goal::Agents | Goal::MultiUser);
+        let workloads = [
+            ("Default", ""),
+            ("Conversation", "conv"),
+            ("Prose", "prose"),
+            ("Structured output", "struct"),
+            ("Coding", "coding"),
+        ];
+        options = options
+            .child(label("Benchmark workload", 12.5, SOFT))
+            .child(
+                row().flex_wrap().gap(px(6.)).children(
+                    workloads
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(_, (_, key))| {
+                            key.is_empty()
+                                || form.workload == *key
+                                || (form.goal != Goal::All
+                                    && if *key == "coding" {
+                                        form.goal != Goal::MaxContext
+                                    } else {
+                                        !server
+                                    })
+                        })
+                        .map(|(i, (name, key))| {
+                            choice_chip(
+                                cx,
+                                ("workload", i),
+                                name.into(),
+                                form.workload == key,
+                                move |ui, cx| {
+                                    ui.s.form.workload = key.into();
+                                    cx.notify();
+                                },
+                            )
+                        }),
+                ),
+            );
+        if server || form.workload == "coding" {
+            options = options.child(label("Fresh prompts determine speed. The final replay measures cache reuse separately. Coding measures generation speed on a Python task.",12., MUTED).w_full());
+        }
+        if (!form.full && form.goal != Goal::All) || !form.isolate.is_empty() {
+            options = options.child(label("Quick comparison", 12.5, SOFT)).child(
+                row().flex_wrap().gap(px(6.)).children(
+                    [
+                        ("Default", ""),
+                        ("One GPU vs peer", "gpu"),
+                        ("Drafting on vs off", "spec"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (name, key))| {
+                        choice_chip(
+                            cx,
+                            ("isolate", i),
+                            name.into(),
+                            form.isolate == key,
+                            move |ui, cx| {
+                                ui.s.form.isolate = key.into();
+                                cx.notify();
+                            },
+                        )
+                    }),
+                ),
+            );
+            if !form.isolate.is_empty() {
+                options = options.child(label("Both trials use the same context and workload. The default is three passes. Clear pins for the setting being compared.",12.,MUTED).w_full());
+            }
+        }
+        options
+    }
+
     fn gpu_modes(&self, cx: &Context<Self>) -> Div {
         let form = &self.s.form;
         let selected = form
@@ -361,12 +440,25 @@ impl Forge {
             )
             .into_any_element()
         } else if blocker.is_some() {
-            disabled_button(primary_label).into_any_element()
+            disabled_button(if selected.is_none() {
+                "Select a pack first"
+            } else {
+                primary_label
+            })
+            .into_any_element()
         } else {
             action(
                 cx,
                 "optimize-start",
-                primary_button(primary_label),
+                primary_button(primary_label).child(
+                    icon(match form.mode {
+                        Mode::Run => "play",
+                        Mode::Plan => "sliders",
+                        Mode::Instant => "bolt",
+                    })
+                    .size(px(14.))
+                    .text_color(rgb(0x111111)),
+                ),
                 |ui, window, cx| ui.request_run(window, cx),
             )
             .into_any_element()
@@ -375,8 +467,8 @@ impl Forge {
         let header = self.page_header(
             "Optimize a profile",
             selected
-                .map(|m| m.name.clone())
-                .unwrap_or_else(|| "Choose a model and tune it for your hardware.".into()),
+                .map(|m| crate::models::display_name(&m.name).to_owned())
+                .unwrap_or_else(|| "Select a pack below to enable the profile actions.".into()),
             Some(start_control),
         );
         let mut model_panel = panel().child(
@@ -477,6 +569,7 @@ impl Forge {
                     let model = &s.models[i];
                     let is_selected = s.settings.model_path == model.path;
                     let path = model.path.clone();
+                    let tooltip_path = path.clone();
                     let face = row()
                         .flex_none()
                         .w_full()
@@ -501,18 +594,26 @@ impl Forge {
                                 .min_w_0()
                                 .gap(px(2.))
                                 .child(
-                                    label(model.name.clone(), 13.5, FG)
-                                        .font_family("BasaltMedium")
-                                        .truncate(),
+                                    label(
+                                        crate::models::display_name(&model.name).to_owned(),
+                                        13.5,
+                                        if is_selected { ACCENT } else { FG },
+                                    )
+                                    .font_family("BasaltMedium")
+                                    .truncate(),
                                 )
                                 .child(
-                                    mono(
-                                        std::path::Path::new(&model.dir)
-                                            .file_name()
-                                            .map(|v| v.to_string_lossy().into_owned())
-                                            .unwrap_or_else(|| model.dir.clone()),
-                                        10.5,
-                                        MUTED,
+                                    label(
+                                        if model.description.is_empty() {
+                                            std::path::Path::new(&model.dir)
+                                                .file_name()
+                                                .map(|v| v.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| model.dir.clone())
+                                        } else {
+                                            model.description.clone()
+                                        },
+                                        11.5,
+                                        SOFT,
                                     )
                                     .truncate(),
                                 ),
@@ -527,6 +628,12 @@ impl Forge {
                         );
                     action(cx, ("model-pick", i), face, move |ui, window, cx| {
                         ui.select_model(&path, window, cx);
+                    })
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| super::runs::PathTooltip {
+                            text: tooltip_path.clone().into(),
+                        })
+                        .into()
                     })
                 }))
                 .when(remaining > 0, |d| d.child(model_spacer(remaining)));
@@ -604,7 +711,7 @@ impl Forge {
             ))
             .child(goal_grid)
             .when(form.goal == Goal::MultiUser, |d| d.child(label(
-                "Multi-user starts with 8 streams by default. To test longer conversations, set max_context=65536 in Advanced → Pins. Reduce Parallel streams if memory is tight.",
+                "Forge estimates context per conversation from GPU memory and concurrent streams (8 by default). Lower Parallel streams for longer chats or pin max_context in Advanced.",
                 12., SOFT,
             ).w_full()));
 
@@ -652,7 +759,7 @@ impl Forge {
                                 ))
                                 .child(label(
                                     if form.full {
-                                        "Broader search with three repetitions and a final check by default."
+                        "Broader search with three passes and up to two final checks that change one setting at a time."
                                     } else {
                                         "Usually compares two profiles. Advanced search options can expand the run."
                                     },
@@ -688,6 +795,7 @@ impl Forge {
                 .w_full()
                 .gap(px(12.))
                 .pt(px(4.))
+                .child(self.measurement_options(cx))
                 .child(label(
                     "Saved profile port · leave blank to choose an available port",
                     12.,
@@ -889,7 +997,7 @@ impl Forge {
             .unwrap_or_else(|| "Not checked".into());
         let model_line = selected
             .as_ref()
-            .map(|m| m.name.strip_suffix(".basalt").unwrap_or(&m.name).to_owned())
+            .map(|m| crate::models::display_name(&m.name).to_owned())
             .unwrap_or_else(|| "Not chosen".into());
         let hardware_line = s
             .report
@@ -940,8 +1048,20 @@ impl Forge {
             Mode::Instant => "Uses the hardware probe and fit check. No benchmarks run.",
             Mode::Plan => "Runs the system probe and builds the plan. No benchmarks run.",
             Mode::Run if form.full => "Full benchmarks a wider range of settings on your GPU.",
+            Mode::Run if form.isolate == "gpu" => {
+                "Compare one GPU with peer mode at the same context. Both configurations must fit to measure the gain."
+            }
+            Mode::Run if form.isolate == "spec" => {
+                "Test the same profile with speculative decoding enabled and disabled."
+            }
+            Mode::Run
+                if form.workload == "coding"
+                    || matches!(form.goal, Goal::Agents | Goal::MultiUser) =>
+            {
+                "Fresh requests determine the score. A separate replay measures cache reuse. Variable speeds can add two passes."
+            }
             Mode::Run => {
-                "Quick compares two profiles and can try up to four if some fail. Auto can stop after one if its speed is close to a matching community run."
+                "Quick tries up to four settings to find two that work. Auto can stop early when the first reaches the model’s full context and matches community speeds closely."
             }
         };
         let summary_note = col()
@@ -972,7 +1092,16 @@ impl Forge {
                     .min_w_0()
                     .justify_between()
                     .gap(px(8.))
-                    .child(label("Run summary", 14., FG).font_family("BasaltSemibold")),
+                    .child(label("Run summary", 14., FG).font_family("BasaltSemibold"))
+                    .child(status_badge(
+                        match form.mode {
+                            Mode::Instant => "INSTANT",
+                            Mode::Plan => "PREVIEW",
+                            Mode::Run if form.full => "FULL",
+                            Mode::Run => "QUICK",
+                        },
+                        ACCENT,
+                    )),
             )
             .child(
                 col()
@@ -981,17 +1110,20 @@ impl Forge {
                     .child(install_row)
                     .child(summary_row("Model", model_line, FG, true))
                     .child(summary_row("Goal", form.goal.label(), FG, false))
-                    .child(summary_row("Mode", form.mode.label(), FG, false))
-                    .child(summary_row(
-                        "Depth",
-                        if form.mode != Mode::Instant {
-                            if form.full { "Full" } else { "Quick" }
-                        } else {
-                            "—"
-                        },
-                        FG,
-                        false,
-                    ))
+                    .when(form.mode != Mode::Instant, |d| {
+                        d.child(summary_row(
+                            "Workload",
+                            match form.workload.as_str() {
+                                "conv" => "Conversation",
+                                "struct" => "Structured output",
+                                "prose" => "Prose",
+                                "coding" => "Coding",
+                                _ => "Goal default",
+                            },
+                            FG,
+                            false,
+                        ))
+                    })
                     .child(machine_row),
             )
             .child(div().w_full().h(px(1.)).bg(rgba(DIVIDER)))
@@ -1058,7 +1190,7 @@ impl Forge {
                     .child(
                         col().w_full().gap(px(8.)).mb(px(10.))
                             .child(header)
-                            .child(label("Forge benchmarks candidate serving settings and saves a separate profile; your active Basalt configuration stays unchanged. Quick limits trial attempts; large packs can still take several minutes per trial. Instant skips benchmarking.", 12.5, SOFT).w_full()),
+                        .child(label("Forge saves a separate profile and leaves your active settings unchanged. Large packs can take several minutes per trial.", 12.5, SOFT).w_full()),
                     ),
             )
             .child(self.page_scroll("optimize-scroll", width, content).w_full())

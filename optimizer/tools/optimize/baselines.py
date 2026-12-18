@@ -29,6 +29,8 @@ class BaselineMatch:
     ram_gib: float = 0.0
     file_path: str = ""
     decode_conv_tps: float = 0.0
+    decode_struct_tps: float = 0.0
+    decode_prose_tps: float = 0.0
     run_date: str = ""
     engine_version: str = ""
     confidence: str = "low"
@@ -241,6 +243,8 @@ def _score_row(row: dict[str, Any], probe: ProbeResult) -> tuple[float, Baseline
         gpu_mode=r_mode,
         decode_tps=_number(row.get("decode_tps")),
         decode_conv_tps=_number(row.get("decode_conv_tps")),
+        decode_struct_tps=_number(row.get("decode_struct_tps")),
+        decode_prose_tps=_number(row.get("decode_prose_tps")),
         prefill_16k_tps=_number(row.get("prefill_16k_tps")),
         engine_args=str(row.get("engine_args", "")),
         ram_gbps=r_ram_gbps,
@@ -250,6 +254,21 @@ def _score_row(row: dict[str, Any], probe: ProbeResult) -> tuple[float, Baseline
         engine_version=str(row.get("engine_version") or ""),
     )
     return score, match
+
+
+def comparable_reference(baseline, probe, cfg, fixtures):
+    field_name = {"conv": "decode_conv_tps", "struct": "decode_struct_tps",
+                  "prose": "decode_prose_tps", "conv,struct,prose": "decode_tps"}.get(fixtures)
+    if not field_name or not probe.pack.quant:
+        return None
+    for match in baseline.top_matches:
+        if (match.early_stop_eligible and match.quant.casefold() == probe.pack.quant.casefold()
+                and match.kv == cfg.get("kv") and match.gpu_mode == cfg.get("gpu_topology", "single")
+                and getattr(match, field_name) > 0):
+            return {"decode_tps": getattr(match, field_name), "fixtures": fixtures,
+                    "gpu": match.gpu_summary, "submitter": match.submitter,
+                    "kv": match.kv, "quant": match.quant}
+    return None
 
 
 def _rank_matches(matches: list[BaselineMatch]) -> list[BaselineMatch]:
