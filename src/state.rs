@@ -25,6 +25,7 @@ pub enum Page {
 pub enum PickPurpose {
     ConfirmRun,
     ConfirmStop,
+    DiscardSettings(Page),
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +95,10 @@ pub struct Notice {
 }
 
 pub enum AppEvent {
+    PendingTrial {
+        run_id: String,
+        trial: LiveTrial,
+    },
     Validated {
         serial: u64,
         result: Result<InstallReport, String>,
@@ -121,6 +126,7 @@ pub struct ForgeState {
     pub page: Page,
     pub settings: Settings,
     pub saved_settings: Settings,
+    pub unseen_run: bool,
     pub report: Option<InstallReport>,
     pub bootstrapping: bool,
     pub validating: bool,
@@ -154,6 +160,7 @@ impl Default for ForgeState {
             page: Page::Setup,
             settings: Settings::default(),
             saved_settings: Settings::default(),
+            unseen_run: false,
             report: None,
             bootstrapping: false,
             validating: false,

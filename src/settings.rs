@@ -55,6 +55,11 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub fn save_window(&mut self, placement: WindowPlacement, path: &Path) -> Result<()> {
+        self.window = placement;
+        self.save_to(path)
+    }
+
     pub fn load() -> Self {
         Self::load_from(&data_dir().join("settings.json"))
     }
@@ -362,6 +367,12 @@ mod tests {
             width: 1000.0,
             height: 700.0,
         };
+        let mut saved = loaded.clone();
+        saved.save_window(settings.window, &path).unwrap();
+        let moved = Settings::load_from(&path);
+        assert!(moved.form_matches(&loaded));
+        assert!(!moved.form_matches(&settings));
+        assert_eq!(moved.window, settings.window);
         settings.save_to(&path).unwrap();
         let replaced = Settings::load_from(&path);
         assert_eq!(replaced.root, settings.root);

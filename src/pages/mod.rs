@@ -89,7 +89,7 @@ impl Forge {
             .child(item(
                 "runs",
                 "clock",
-                "Runs",
+                if s.unseen_run { "Runs • New" } else { "Runs" },
                 matches!(s.page, Page::Runs | Page::Result),
             ))
             .child(item(
@@ -99,11 +99,12 @@ impl Forge {
                 s.page == Page::Settings,
             ));
 
-        let root_name = std::path::Path::new(&s.settings.root)
-            .file_name()
-            .map(|v| v.to_string_lossy().into_owned())
+        let root_name = s
+            .report
+            .as_ref()
+            .map(|r| r.engine_version.clone())
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "No install selected".into());
+            .unwrap_or_else(|| "Unknown".into());
         let ready = s.report.as_ref().is_some_and(|r| r.valid);
         let status_color = if ready { GREEN } else { AMBER };
         let status_text = if s.validating {
@@ -175,17 +176,26 @@ impl Forge {
                                 .child(label("Current run", 11., MUTED).flex_1().truncate()),
                         )
                         .child(
-                            label(model, 11.5, FG)
-                                .font_family("BasaltMedium")
-                                .w_full()
-                                .min_w_0()
-                                .truncate(),
+                            label(
+                                model
+                                    .trim_end_matches(".basalt")
+                                    .chars()
+                                    .take(21)
+                                    .collect::<String>(),
+                                11.5,
+                                FG,
+                            )
+                            .font_family("BasaltMedium")
+                            .w_full()
+                            .min_w_0()
+                            .truncate(),
                         )
                         .child(
                             mono(
                                 format!(
-                                    "{} trials · {}",
+                                    "{} trial{} · {}",
                                     run.live_trials.len(),
+                                    if run.live_trials.len() == 1 { "" } else { "s" },
                                     run::fmt_duration(elapsed)
                                 ),
                                 10.5,
@@ -273,6 +283,37 @@ impl Forge {
             Some(Modal::Picker) => self.picker_view(window, cx),
             Some(Modal::Confirm(PickPurpose::ConfirmRun)) => self.confirm_run_view(cx),
             Some(Modal::Confirm(PickPurpose::ConfirmStop)) => self.confirm_stop_view(cx),
+            Some(Modal::Confirm(PickPurpose::DiscardSettings(_))) => modal_layer(
+                col()
+                    .w(px(440.))
+                    .p(px(22.))
+                    .gap(px(16.))
+                    .rounded(px(12.))
+                    .bg(rgb(CARD))
+                    .occlude()
+                    .child(label("Discard unsaved settings?", 18., FG))
+                    .child(label(
+                        "Stay on Settings to save your changes, or discard them and leave.",
+                        14.,
+                        SOFT,
+                    ))
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(action(
+                                cx,
+                                "stay-settings",
+                                secondary_button("Keep editing"),
+                                |ui, w, cx| ui.close_modal(w, cx),
+                            ))
+                            .child(action(
+                                cx,
+                                "discard-settings",
+                                danger_button("Discard changes"),
+                                |ui, w, cx| ui.confirm_modal(w, cx),
+                            )),
+                    ),
+            ),
             None => div(),
         }
     }
@@ -490,7 +531,8 @@ impl Forge {
                     "file"
                 };
                 let title = row()
-                    .flex_1()
+                    .flex_none()
+                    .w_full()
                     .min_w_0()
                     .gap(px(9.))
                     .px(px(10.))

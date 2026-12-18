@@ -13,6 +13,8 @@ Forge is a GUI with the optimizer built in. It uses the selected Basalt install 
 
 If Linux blocks FUSE mounts, use the portable Linux artifact or run `./Basalt-Forge-x86_64.AppImage --appimage-extract-and-run`.
 
+To add the AppImage to your Linux applications menu, move it to a permanent location, then open **Settings → About → Add to applications menu**. Repeat this after moving the file.
+
 ![Basalt Forge Optimize screen](docs/screenshots/02-optimize.png)
 
 ## Screenshots
@@ -113,6 +115,8 @@ Start the release binary:
 
 On Windows, run `target\release\basalt-forge.exe`.
 
+Choose **Save settings** to keep changes to the install, Python, models and output folders. Check a changed install or Python interpreter before saving. **Revert** restores the saved values. Moving or closing the window saves its position and size separately.
+
 Forge stores its data in the operating system data folder under `Basalt Forge`:
 
 - Linux: `~/.local/share/Basalt Forge/`
@@ -212,6 +216,8 @@ For Auto and Single stream, default Quick measures conversation and prefill. Sel
 **Saved profile port** applies to Instant and Optimize. Leave it blank to try 8080 and fall back to a free loopback port at save time. Enter a port from 1 to 65535 to require it (`--serve-port N`). If that port is busy, Forge preserves the previous profile. A port can become occupied after saving. In that case append `--port N` to the Basalt start command. Trial and verification servers always use temporary ports.
 
 Open **Advanced options** to set:
+
+- **GPU mode** selects Auto, One card, Peer, Split or Pool (server goals only). This updates the `gpu_topology` pin. Unsupported modes give an error before benchmarking.
 
 - **Max context cap**, **Parallel streams**, and **KV format**. A specific format such as int8 is fixed; Auto, Near lossless, and Any allow Forge to choose.
 - **Target decode rate**, **Target prefill rate**, and **Target context**

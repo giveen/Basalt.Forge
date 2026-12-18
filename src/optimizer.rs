@@ -162,7 +162,7 @@ pub enum Ceiling {
     Off,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct FormOptions {
     pub mode: Mode,
@@ -686,11 +686,45 @@ pub struct LiveTrial {
     pub error: Option<String>,
 }
 
+pub fn pending_trials(path: &Path, offset: &mut u64) -> Vec<LiveTrial> {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+    let mut trials = Vec::new();
+    let Ok(mut file) = fs::File::open(path) else {
+        return trials;
+    };
+    if file.seek(SeekFrom::Start(*offset)).is_err() {
+        return trials;
+    }
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    while let Ok(n) = reader.read_line(&mut line) {
+        if n == 0 || !line.ends_with('\n') {
+            break;
+        }
+        *offset += n as u64;
+        if let Ok(row) = serde_json::from_str::<Value>(&line)
+            && row["event"] == "PENDING"
+            && let Some(id) = row["trial_id"].as_str()
+        {
+            let ctx = row["config"]["max_context"].as_u64().unwrap_or_default();
+            if let Some(mut trial) =
+                parse_trial_line(&format!("[{id}] RUNNING tg=0 pp=0 ctx={ctx} (0s)"))
+            {
+                trial.started_at = Some(std::time::Instant::now());
+                trials.push(trial);
+            }
+        }
+        line.clear();
+    }
+    trials
+}
+
 pub fn parse_trial_line(line: &str) -> Option<LiveTrial> {
-    let re = Regex::new(
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(
         r"^\[(t\d+)\]\s+(\S+)\s+tg=([0-9]+(?:\.[0-9]+)?)\s+pp=([0-9]+(?:\.[0-9]+)?)\s+ctx=(\d+)\s+\((\d+)(?:\.\d+)?s\)(?:\s+ttft=([0-9]+(?:\.[0-9]+)?)ms)?",
     )
-    .ok()?;
+    .expect("trial progress expression"));
     let caps = re.captures(line.trim())?;
     Some(LiveTrial {
         id: caps.get(1)?.as_str().to_string(),
@@ -1586,6 +1620,34 @@ mod tests {
                 .unwrap_err()
                 .contains("Parallel streams")
         );
+    }
+
+    #[test]
+    fn ledger_skips_previous_sessions_and_waits_for_complete_lines() {
+        use std::io::Write;
+        let temp = Temp::new("ledger");
+        let path = temp.path().join("trials.jsonl");
+        let mut f = fs::File::create(&path).unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({"event":"PENDING","trial_id":"t001"})
+        )
+        .unwrap();
+        let mut offset = f.metadata().unwrap().len();
+        write!(
+            f,
+            "{}",
+            serde_json::json!({"event":"PENDING","trial_id":"t002","config":{"max_context":32768}})
+        )
+        .unwrap();
+        assert!(pending_trials(&path, &mut offset).is_empty());
+        writeln!(f).unwrap();
+        let rows = pending_trials(&path, &mut offset);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "t002");
+        assert_eq!(rows[0].ctx, 32768);
+        assert!(pending_trials(&path, &mut offset).is_empty());
     }
 
     #[test]

@@ -40,7 +40,9 @@ def describe_selection(best, probe, baseline, reason):
     selected = best["context"]
     resident, startup = limits.get("fits"), limits.get("starts")
     issues = list(best.get("anomalies", []))
-    if resident is not None and selected > resident:
+    if best.get("spill_bytes"):
+        issues.append("Experts already use disk at startup. Disk speed and file caching can change the result.")
+    elif resident is not None and selected > resident:
         issues.append("The selected context may move experts into system RAM as it fills.")
     if startup is not None and selected > startup:
         issues.append("The measured configuration exceeds the default topology's startup estimate.")
@@ -60,7 +62,8 @@ def describe_selection(best, probe, baseline, reason):
     if best.get("spill_bytes"):
         reason += f" Basalt placed {best['spill_bytes'] / 1024**3:.1f} GiB of experts on disk. Disk reads may limit speed."
     topology = cfg.get("gpu_topology", "single")
-    return dict(reason=f"{best['trial_id']} · {topology} GPU · {cfg.get('kv', 'default')} KV. {reason}",
+    spec = f" · spec={cfg['spec']}" if "spec" in cfg else ""
+    return dict(reason=f"{best['trial_id']} · {topology} GPU · {cfg.get('kv', 'default')} KV{spec}. {reason}",
                 confidence=confidence, anomalies=issues, cached=bool(best.get("cached")),
                 resident_context=resident, startup_context=startup, selected_context=selected)
 

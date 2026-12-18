@@ -85,6 +85,17 @@ impl Forge {
             .gap(px(10.))
             .w_full()
             .child(div().flex_1().min_w_0().child(self.field("install-path")))
+            .when(
+                !self.s.saved_settings.root.is_empty() && self.settings_dirty(),
+                |d| {
+                    d.child(action(
+                        cx,
+                        "setup-restore",
+                        secondary_button("Use previous install"),
+                        |ui, _, cx| ui.revert_settings(cx),
+                    ))
+                },
+            )
             .child(action(
                 cx,
                 "setup-browse",

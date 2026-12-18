@@ -3,5 +3,6 @@ Name=Basalt Forge
 Type=Application
 Exec=AppRun
 Icon=basalt-forge
+StartupWMClass=dev.giveen.basalt-forge
 Terminal=false
 Categories=Utility;

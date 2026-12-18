@@ -865,6 +865,22 @@ class FactorTests(unittest.TestCase):
         server_flags = config_to_server_flags(cfg, probe)
         self.assertEqual(server_flags[:6], flags[:6])
 
+    def test_gpu_mode_pin_respects_goal_and_overrides_slow_link_preference(self):
+        machine = make_probe()
+        machine.hardware.gpus[1].h2d_gbps = 5.0
+        machine.valid_modes.append("pool")
+        baseline = BaselineSummary("", 0)
+        def modes(goal, mode):
+            factors = cli.build_factor_space(machine, baseline, USE_CASES[goal], pins={"gpu_topology": mode})
+            return next(f.levels for f in factors if f.name == "gpu_topology")
+        self.assertEqual(modes("single", "split"), ["split"])
+        self.assertEqual(modes("agents", "pool"), ["pool"])
+        with self.assertRaisesRegex(ValueError, "GPU mode pool"):
+            modes("single", "pool")
+        machine.valid_modes.clear()
+        with self.assertRaisesRegex(ValueError, "GPU mode peer"):
+            modes("agents", "peer")
+
     def test_resolve_model_max_context_and_kv_filter(self) -> None:
         probe = make_probe(context_length=131072)
         self.assertEqual(resolve_model_max_context(probe), 131072)
