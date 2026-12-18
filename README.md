@@ -213,7 +213,7 @@ For Auto and Single stream, default Quick measures conversation and prefill. Sel
 
 Open **Advanced options** to set:
 
-- **Max context cap**, **Parallel streams**, and **KV precision floor**
+- **Max context cap**, **Parallel streams**, and **KV format**. A specific format such as int8 is fixed; Auto, Near lossless, and Any allow Forge to choose.
 - **Target decode rate**, **Target prefill rate**, and **Target context**
 - **Minimum stream rate** and **Minimum decode rate**
 - **Iterate passes**, **Repetitions**, **Levels**, **Maximum runs**, and **Timeout (seconds)**

@@ -679,7 +679,12 @@ impl Forge {
                 .child(
                     col()
                         .gap(px(6.))
-                        .child(label("KV precision floor", 12.5, SOFT))
+                        .child(label("KV format", 12.5, SOFT))
+                        .child(label(
+                            "Specific formats are fixed; Auto, Near lossless, and Any let Forge choose.",
+                            11.5,
+                            MUTED,
+                        ))
                         .child(row().flex_wrap().gap(px(6.)).children(
                             KvFloor::ALL.iter().enumerate().map(|(i, kv)| {
                                 choice_chip(
