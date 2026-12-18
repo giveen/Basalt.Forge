@@ -791,13 +791,13 @@ pub fn pending_trials(path: &Path, offset: &mut u64) -> Vec<LiveTrial> {
         return trials;
     }
     let mut reader = BufReader::new(file);
-    let mut line = String::new();
-    while let Ok(n) = reader.read_line(&mut line) {
-        if n == 0 || !line.ends_with('\n') {
+    let mut line = Vec::new();
+    while let Ok(n) = reader.read_until(b'\n', &mut line) {
+        if n == 0 || !line.ends_with(b"\n") {
             break;
         }
         *offset += n as u64;
-        if let Ok(row) = serde_json::from_str::<Value>(&line)
+        if let Ok(row) = serde_json::from_slice::<Value>(&line)
             && row["event"] == "PENDING"
             && let Some(id) = row["trial_id"].as_str()
         {
@@ -1773,6 +1773,20 @@ mod tests {
         let rows = ledger_results(&path, offset);
         assert_eq!(rows[0]["earlier"], true);
         assert_eq!(rows[1]["earlier"], false);
+    }
+
+    #[test]
+    fn corrupted_bytes_do_not_block_later_live_updates() {
+        let tmp = Temp::new("pending");
+        let path = tmp.path().join("trials.jsonl");
+        fs::write(
+            &path,
+            b"\xff\n{\"event\":\"PENDING\",\"trial_id\":\"t003\"}\n",
+        )
+        .unwrap();
+        let mut offset = 0;
+        assert_eq!(pending_trials(&path, &mut offset)[0].id, "t003");
+        assert_eq!(offset, fs::metadata(path).unwrap().len());
     }
 
     #[test]

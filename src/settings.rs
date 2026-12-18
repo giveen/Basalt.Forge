@@ -33,7 +33,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(value)?;
     write_atomic(path, &bytes)
 }
@@ -122,29 +122,60 @@ pub struct RunRecord {
     pub report_path: String,
 }
 
-pub fn load_recent_file(path: &Path) -> Vec<RunRecord> {
-    let mut records: Vec<RunRecord> = fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+fn read_history(path: &Path) -> (Vec<RunRecord>, Option<String>) {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (vec![], None),
+        Err(e) => return (vec![], Some(format!("Could not read run history. {e}"))),
+    };
+    let mut notice = None;
+    let mut records: Vec<RunRecord> = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+        notice = Some(format!(
+            "Some history entries could not be read from {}. Forge will back up the index before the next change.",
+            path.display()
+        ));
+        serde_json::from_slice::<Vec<serde_json::Value>>(&bytes)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<RunRecord>(v).ok())
+            .filter(|r| !r.id.is_empty())
+            .collect()
+    });
+    let mut interrupted = false;
     for record in &mut records {
         if record.status == "running" {
+            interrupted = true;
             record.status = "interrupted".into();
             record.detail = "The app closed before this run finished.".into();
             record.updated = chrono::Local::now().to_rfc3339();
         }
     }
     records.sort_by(|a, b| b.updated.cmp(&a.updated));
-    let _ = write_json_atomic(path, &records);
-    records
+    if interrupted
+        && notice.is_none()
+        && let Err(e) = write_json_atomic(path, &records)
+    {
+        notice = Some(format!("Could not save interrupted run status. {e}"));
+    }
+    (records, notice)
 }
 
-pub fn load_recent() -> Vec<RunRecord> {
-    load_recent_file(&data_dir().join("recent-runs.json"))
+pub fn load_recent() -> (Vec<RunRecord>, Option<String>) {
+    read_history(&data_dir().join("recent-runs.json"))
 }
 
 pub fn save_recent_file(path: &Path, records: &[RunRecord]) -> Result<()> {
-    write_json_atomic(path, &records.to_vec())
+    // Don't replace a damaged index unless we can preserve its original bytes.
+    match fs::read(path) {
+        Ok(bytes) if serde_json::from_slice::<Vec<RunRecord>>(&bytes).is_err() => {
+            let backup =
+                path.with_extension(format!("{}.bak", chrono::Utc::now().timestamp_micros()));
+            write_atomic(&backup, &bytes).context("Could not back up damaged run history")?;
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    write_json_atomic(path, records)
 }
 
 pub fn save_recent(records: &[RunRecord]) -> Result<()> {
@@ -282,6 +313,9 @@ pub fn format_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn load_recent_file(path: &Path) -> Vec<RunRecord> {
+        read_history(path).0
+    }
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct Temp(PathBuf);
@@ -472,6 +506,26 @@ mod tests {
         assert_eq!(records[0].detail, "failed detail");
         let ids = records.iter().map(|r| r.id.as_str()).collect::<Vec<_>>();
         assert_eq!(ids, vec!["older", "newer"]);
+    }
+
+    #[test]
+    fn damaged_history_preserves_original_and_recovers_valid_entries() {
+        let temp = Temp::new("recover");
+        let path = temp.path().join("recent-runs.json");
+        let original = br#"[{"id":"keep","status":"done"},null,{"id":7}]"#;
+        fs::write(&path, original).unwrap();
+        let (rows, notice) = read_history(&path);
+        assert!(notice.is_some());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "keep");
+        assert_eq!(fs::read(&path).unwrap(), original);
+        save_recent_file(&path, &rows).unwrap();
+        assert!(
+            fs::read_dir(temp.path())
+                .unwrap()
+                .flatten()
+                .any(|f| fs::read(f.path()).unwrap() == original)
+        );
     }
 
     #[test]

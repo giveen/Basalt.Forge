@@ -153,6 +153,9 @@ impl Forge {
             ),
         );
         let mut body = col().w_full().gap(px(10.)).child(header);
+        if let Some(message) = &self.s.history_notice {
+            body = body.child(label(message.clone(), 13., AMBER).w_full());
+        }
         if self.s.recent.is_empty() {
             body = body.child(
                 panel()
@@ -171,6 +174,7 @@ impl Forge {
                 let key = model_key(record).to_owned();
                 let path = key.clone();
                 let collapsed = self.s.collapsed_models.contains(&key);
+                let limit = self.s.visible_runs.get(&key).copied().unwrap_or(5);
                 let count = indices.len();
                 let title = row()
                     .w_full()
@@ -216,8 +220,20 @@ impl Forge {
                     }),
                 );
                 if !collapsed {
-                    for index in indices {
+                    for index in indices.into_iter().take(limit) {
                         body = body.child(self.run_card(index, narrow, cx));
+                    }
+                    if count > limit {
+                        let key = model_key(record).to_owned();
+                        body = body.child(action(
+                            cx,
+                            ("older-runs", first),
+                            secondary_button("Show older runs"),
+                            move |ui, _, cx| {
+                                ui.s.visible_runs.insert(key.clone(), limit + 20);
+                                cx.notify();
+                            },
+                        ));
                     }
                 }
             }

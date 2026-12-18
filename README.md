@@ -205,6 +205,8 @@ The optimizer CLI accepts `--quick --use-case single --compare-config /path/to/p
 
 Confidence is a heuristic. Clean measurements start at Medium. Three valid repetitions or a successful early stop with corroborating community data can raise it to High. A warning lowers it to Low. Forge flags missing or inconsistent measurements, throughput spread above 15%, large GPU clock changes and possible RAM spill. The HTML report lists individual trial warnings.
 
+Spread is the fastest rate minus the slowest, divided by the median. Forge rounds the percentage to one decimal place for both retry decisions and warnings. For variable server trials with at least three scored batches, the warning also shows the first batch and the spread of the remaining batches. The first batch still counts toward the score. Diagnostic replay is excluded.
+
 ### Reusing measurements
 
 In **Advanced options**, enable **Reuse matching measurements from earlier runs** to share successful measurements between live runs in the same runs folder. The CLI equivalent is `--reuse-measurements`. Reuse is off by default. Each lookup requires a current fit check. Skipping fit pruning disables reuse. Confirmation trials always run fresh.
@@ -253,7 +255,11 @@ The built-in optimizer sets `reasoning_effort: "none"` for raw speed trials and 
 
 **Profiles & runs** lists saved profiles, plan previews and run history. Use **Open profile**, **View plan** or **Details** to review an entry. **View run** returns to a running benchmark. **Resume** is available for stopped and interrupted live runs.
 
-Runs are grouped by model path, most recent first. Select a model heading to collapse or expand its runs. **Delete** opens a confirmation for one entry. **Remove from history** keeps its files on disk. **Move to Trash** also removes the run folder, including any saved profile, report and logs. Update commands that point to that profile before moving it. Forge leaves the model pack alone. If the folder is missing, contains extra files or cannot be verified, only history removal is available.
+Runs are grouped by model path, most recent first. Forge initially shows five runs per model. Select **Show older runs** to reveal up to 20 more at a time, or select a model heading to collapse or expand its runs.
+
+If the history index is damaged, Forge shows any entries it can recover and saves the original index as a timestamped `.bak` file before replacing it. This leaves the individual run folders intact.
+
+**Delete** opens a confirmation for one entry. **Remove from history** keeps its files on disk. **Move to Trash** also removes the run folder, including any saved profile, report and logs. Update commands that point to that profile before moving it. Forge leaves the model pack alone. If the folder is missing, contains extra files or cannot be verified, only history removal is available.
 
 ### 8. Settings
 

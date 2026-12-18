@@ -483,7 +483,7 @@ class QuickComparisonTests(unittest.TestCase):
         self.assertEqual(preview["anchor"], calls[0])
         self.assertEqual(preview["fixtures"], outcome["trials"][0]["fixtures"])
 
-    def run_cli(self, *options, fail_first=False, plan=False, vision=False):
+    def run_cli(self, *options, fail_first=False, plan=False, vision=False, rates=None):
         calls = []
         machine = make_probe()
         machine.pack.has_vision = vision
@@ -492,7 +492,10 @@ class QuickComparisonTests(unittest.TestCase):
             calls.append(config)
             if fail_first and len(calls) == 1:
                 return {"status": "OOM", "tg_tps": 0.0}
-            return {"status": "OK", "tg_tps": 100 + len(calls),
+            if uc.driver == "server":
+                return {"status": "OK", "tg_tps": 100, "agg_tps": 210 + len(calls),
+                        "min_stream_tps": 95, "pp_tps": 0, "fixtures": uc.fixtures, "context": config["max_context"]}
+            return {"status": "OK", "tg_tps": rates[len(calls) - 1] if rates else 100 + len(calls),
                     "fixtures": uc.fixtures, "pp_by_depth": {"16384": 1500},
                     "pp_tps": 1500, "context": config.get("max_context", 8192)}
 
@@ -500,6 +503,7 @@ class QuickComparisonTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as tmp,
             patch.object(cli, "probe_system", return_value=machine),
             patch.object(cli, "run_bench_trial", side_effect=measure),
+            patch.object(cli, "run_server_trial", side_effect=measure),
             patch.object(cli, "_validate_config", return_value=True),
             contextlib.redirect_stdout(io.StringIO()) as output,
             contextlib.redirect_stderr(io.StringIO()),
@@ -512,6 +516,40 @@ class QuickComparisonTests(unittest.TestCase):
             if not plan:
                 self.assertTrue(Path(doc["config_path"]).is_file())
             return calls, doc
+
+    def test_auto_keeps_longer_context_at_three_percent_boundary(self):
+        def pair(anchor, *_):
+            return dict(anchor, max_context=16384), [dict(anchor, max_context=65536)], None
+
+        with patch.object(cli, "_quick_plan", side_effect=pair):
+            for goal, rate, expected in (("auto", 97, 65536), ("auto", 96.99, 16384),
+                                         ("max-context", 80, 65536)):
+                with self.subTest(goal=goal, rate=rate):
+                    _, result = self.run_cli("--use-case", goal, "--no-probe-ceiling", rates=[100, rate])
+                    self.assertEqual(result["recommendation"]["selected_context"], expected)
+
+    def test_explicit_int8_survives_preview_retry_and_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "profile.json"
+            report = Path(tmp) / "report.html"
+            options = ["--min-kv", "int8", "--pin", "kv=int8", "--no-probe-ceiling",
+                       "--config-out", str(cfg), "--html", str(report)]
+            for goal in ("auto", "single", "max-context", "agents", "multi-user"):
+                with self.subTest(goal=goal):
+                    args = [*options, "--use-case", goal]
+                    _, plan = self.run_cli(*args, plan=True)
+                    calls, result = self.run_cli(*args, fail_first=True)
+                    self.assertGreater(len(calls), 1)
+                    for candidate in [plan["anchor"], *plan["candidates"], *calls]:
+                        self.assertEqual(candidate["kv"], "int8")
+                    saved = json.loads(cfg.read_text())["models"][0]
+                    self.assertEqual(saved["kv"], "int8")
+                    self.assertEqual(saved["max-context"], result["recommendation"]["selected_context"])
+                    self.assertIn("kv=int8", report.read_text())
+                    calls, instant = self.run_cli(*args, "--instant-config", str(cfg))
+                    self.assertEqual(calls, [])
+                    self.assertEqual(instant["config"]["kv"], "int8")
+                    self.assertEqual(json.loads(cfg.read_text())["models"][0]["kv"], "int8")
 
     def test_retry_explains_flagged_trial_in_ledger_and_result(self):
         flagged = {"trial_id": "t000", "status": "OK", "anomalies": ["Throughput varied by 40%."]}
@@ -807,6 +845,27 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(result["extra_reps"], 2)
         self.assertEqual(result["valid_reps"], 5)
         self.assertEqual(result["tg_tps"], 110)
+
+    def test_first_batch_and_later_outliers_keep_the_same_score_but_explain_the_spread(self):
+        from tools.optimize.drivers import _batch_warnings
+        for index, later in ((0, "0.0%"), (1, "40.2%")):
+            rates = [217.2] * 5
+            rates[index] = 129.9
+            median, spread, rejected, _ = validate_measurements([
+                dict(tps=r, tokens=220, wall_s=1.) for r in rates])
+            self.assertEqual((median, spread, rejected), (217.2, 40.2, 0))
+            warnings = _batch_warnings(rates, spread, True)
+            self.assertEqual(len(warnings), 1)
+            self.assertIn(f"spread of {later}", warnings[0])
+        self.assertEqual(_batch_warnings([200.] * 3, 0., False), ["Prompt replay unavailable."])
+
+    def test_retry_and_display_agree_at_noise_boundary(self):
+        from tools.optimize.drivers import _noisy
+        for low in (170., 169.99999999999997, 169.96, 169.8):
+            rates = [low, 200., 200.]
+            _, spread, _, _ = validate_measurements([
+                dict(tps=r, tokens=200, wall_s=1.) for r in rates])
+            self.assertEqual(_noisy(rates), spread > 15, rates)
 
     def test_validate_measurements_returns_median_and_spread(self) -> None:
         median, spread, rejected, reason = validate_measurements(
@@ -1226,15 +1285,40 @@ class ProbeAndLedgerTests(unittest.TestCase):
         )
 
         hardware = HardwareInfo()
-        parse_nvidia_smi_csv(
-            "0, Test GPU, 24576, 20000, 4, 16, 450, 570.86\n"
-            "1, Test GPU 2, 8192, 7000, 4, 8, 130, 570.86\n",
-            hardware,
-        )
+        with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0,1"}):
+            parse_nvidia_smi_csv(
+                "0, Test GPU, 24576, 20000, 4, 16, 450, 570.86\n"
+                "1, Test GPU 2, 8192, 7000, 4, 8, 130, 570.86\n",
+                hardware,
+            )
         self.assertEqual(len(hardware.gpus), 2)
         self.assertEqual(hardware.driver, "570.86")
         self.assertEqual(hardware.gpus[0].pcie, "4.0 x16")
         self.assertEqual(hardware.gpus[1].power_limit_w, 130.0)
+
+    def test_failed_summary_write_preserves_previous_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = TrialLedger(tmp)
+            path = ledger.save_json("summary.json", {"complete": True})
+            with self.assertRaises(TypeError):
+                ledger.save_json("summary.json", {"incomplete": object()})
+            self.assertEqual(json.loads(path.read_text()), {"complete": True})
+            self.assertEqual(list(Path(tmp).iterdir()), [path])
+
+    def test_resume_after_torn_record_keeps_next_pending_event(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trials.jsonl"
+            path.write_bytes(b'{"event":"RES')
+            TrialLedger(tmp).record_pending("t002", "second", {})
+            self.assertEqual(TrialLedger(tmp).get("second")["status"], "CRASHED_PREV")
+
+    def test_bad_ledger_rows_do_not_hide_good_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trials.jsonl"
+            path.write_bytes(b'null\n[]\n{"event":"RESULT","config_key":"bad"}\n')
+            ledger = TrialLedger(tmp)
+            ledger.record_result(dict(trial_id="t003", config_key="valid", status="OK", tg_tps=100))
+            self.assertEqual([r["trial_id"] for r in TrialLedger(tmp).all_results()], ["t003"])
 
     def test_ledger_resumes_results_and_marks_unfinished_trials(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

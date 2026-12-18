@@ -159,15 +159,17 @@ class TrialLedger:
                 continue
             try:
                 ev = json.loads(line)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(ev, dict) or not isinstance(ev.get("trial_id"), str) or not ev["trial_id"]:
                 continue
             event_type = ev.get("event")
-            key = str(ev.get("config_key", ""))
-            if not key:
+            key = ev.get("config_key")
+            if not isinstance(key, str) or not key:
                 continue
             if event_type == "PENDING":
                 pending[key] = ev
-            elif event_type == "RESULT":
+            elif event_type == "RESULT" and isinstance(ev.get("status"), str):
                 pending.pop(key, None)
                 self._trials[key] = ev
 
@@ -185,8 +187,14 @@ class TrialLedger:
             }
 
     def _append(self, payload: dict[str, Any]) -> None:
-        with self.ledger_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(payload) + "\n")
+        with self.ledger_path.open("a+b") as f:
+            # A killed writer can leave an unterminated line. Preserve the
+            # original bytes and start the next event on its own line.
+            if f.tell():
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    f.write(b"\n")
+            f.write(json.dumps(payload).encode() + b"\n")
             f.flush()
             os.fsync(f.fileno())
 
@@ -215,5 +223,16 @@ class TrialLedger:
 
     def save_json(self, name: str, data: Any) -> Path:
         p = self.out_dir / name
-        p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=p.parent, delete=False) as f:
+                tmp = Path(f.name)
+                json.dump(data, f, indent=2, allow_nan=False)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            tmp.replace(p)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
         return p

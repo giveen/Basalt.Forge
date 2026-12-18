@@ -280,11 +280,13 @@ impl Forge {
         }
         let (events, rx) = async_channel::unbounded::<AppEvent>();
         let saved_settings = settings.clone();
+        let (recent, history_notice) = settings::load_recent();
         let s = ForgeState {
             bootstrapping: !settings.root.trim().is_empty(),
             settings,
             saved_settings,
-            recent: settings::load_recent(),
+            recent,
+            history_notice,
             form: FormOptions::default(),
             page: Page::Setup,
             ..Default::default()

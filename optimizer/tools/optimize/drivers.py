@@ -68,8 +68,7 @@ def validate_measurements(
         return 0.0, 0.0, rejected, last_reason or "no valid measurements"
 
     med = statistics.median(valid)
-    spread = ((max(valid) - min(valid)) / med * 100.0) if med > 0 and len(valid) > 1 else 0.0
-    return round(med, 2), round(spread, 1), rejected, ""
+    return round(med, 2), _spread_pct(valid, med), rejected, ""
 
 
 def decode_rate(tokens: int, ttft_s: float, wall_s: float) -> tuple[float, float]:
@@ -430,8 +429,28 @@ def _kill_pg(proc: subprocess.Popen[str]) -> None:
         proc.wait()
 
 
+def _spread_pct(rates, median):
+    # Use the same precision for retries, confidence and the displayed spread.
+    return round((max(rates) - min(rates)) / median * 100, 1) if median > 0 else 0.0
+
+
 def _noisy(rates):
-    return max(rates) - min(rates) > 0.15 * statistics.median(rates)
+    return _spread_pct(rates, statistics.median(rates)) > 15
+
+
+def _batch_warnings(rates, spread, replayed):
+    warnings = []
+    if spread > 15:
+        note = f"Aggregate throughput varied by {spread:.1f}% across repetitions."
+        if len(rates) >= 3:
+            warm = rates[1:]
+            median = statistics.median(warm)
+            note += (f" First batch {rates[0]:.1f} t/s. Later batches had a median of "
+                     f"{median:.1f} t/s and a spread of {_spread_pct(warm, median):.1f}%.")
+        warnings.append(note)
+    if not replayed:
+        warnings.append("Prompt replay unavailable.")
+    return warnings
 
 
 def _build_messages(target_tokens: int, reuse_fraction: float, stream_id: int,
@@ -729,8 +748,7 @@ def run_server_trial(
             "agg_tps": agg_tps,
             "valid_reps": len(wave_samples),
             "spread_pct": agg_spread,
-            "anomalies": ([f"Aggregate throughput varied by {agg_spread:.1f}% across repetitions."] if agg_spread > 15 else [])
-                         + ([] if waves[-1]["phase"] == "replay" else ["Prompt replay unavailable."]),
+            "anomalies": _batch_warnings(wave_aggs, agg_spread, waves[-1]["phase"] == "replay"),
             "min_stream_tps": min_s,
             "ttft_ms": ttft_ms,
             "ttft_min_ms": ttft_min_ms,
