@@ -275,6 +275,49 @@ fn summary_row(
 }
 
 impl Forge {
+    fn gpu_modes(&self, cx: &Context<Self>) -> Div {
+        let form = &self.s.form;
+        let selected = form
+            .pins
+            .lines()
+            .filter_map(|s| s.split_once('='))
+            .filter(|(k, _)| k.trim() == "gpu_topology")
+            .map(|(_, v)| v.trim())
+            .next_back()
+            .unwrap_or("");
+        let choices = [
+            ("Auto", ""),
+            ("One card", "single"),
+            ("Peer", "peer"),
+            ("Split", "split"),
+            ("Pool", "pool"),
+        ];
+        row().flex_wrap().gap(px(6.)).children(
+            choices
+                .into_iter()
+                .enumerate()
+                .filter(|(_, (_, mode))| {
+                    *mode != "pool"
+                        || selected == "pool"
+                        || matches!(form.goal, Goal::Agents | Goal::MultiUser)
+                })
+                .map(|(i, (name, mode))| {
+                    choice_chip(
+                        cx,
+                        ("gpu-mode", i),
+                        name.into(),
+                        selected == mode,
+                        move |ui, cx| {
+                            let pins = with_gpu_mode(&ui.s.form.pins, mode);
+                            ui.s.form.pins = pins.clone();
+                            ui.set_input("pins", &pins, cx);
+                            cx.notify();
+                        },
+                    )
+                }),
+        )
+    }
+
     fn scroll_models(&mut self, delta: f32, cx: &mut Context<Self>) {
         let content = model_content_height(self.s.models.len());
         let max = (content - MODEL_LIST_H).max(0.0);
@@ -462,7 +505,17 @@ impl Forge {
                                         .font_family("BasaltMedium")
                                         .truncate(),
                                 )
-                                .child(mono(model.dir.clone(), 10.5, MUTED).truncate()),
+                                .child(
+                                    mono(
+                                        std::path::Path::new(&model.dir)
+                                            .file_name()
+                                            .map(|v| v.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| model.dir.clone()),
+                                        10.5,
+                                        MUTED,
+                                    )
+                                    .truncate(),
+                                ),
                         )
                         .child(
                             mono(
@@ -700,6 +753,9 @@ impl Forge {
                 .child(
                     col()
                         .gap(px(6.))
+                        .child(label("GPU mode", 12.5, SOFT))
+                        .child(label("Pool requires Multiple agents or Multi-user. Choose Auto to clear a GPU pin.", 11.5, MUTED))
+                        .child(self.gpu_modes(cx))
                         .child(label("Context ceiling probe", 12.5, SOFT))
                         .child(
                             row()
@@ -881,7 +937,7 @@ impl Forge {
             Mode::Plan => "Runs the system probe and builds the plan. No benchmarks run.",
             Mode::Run if form.full => "Full benchmarks a wider range of settings on your GPU.",
             Mode::Run => {
-                "Default Quick tries up to four configurations to compare two profiles. Auto can finish after one strong community match."
+                "Quick compares two profiles and can try up to four if some fail. Auto can stop after one if its speed is close to a matching community run."
             }
         };
         let summary_note = col()
@@ -1005,8 +1061,30 @@ impl Forge {
     }
 }
 
+fn with_gpu_mode(pins: &str, mode: &str) -> String {
+    let mut lines = pins
+        .lines()
+        .filter(|line| {
+            !line
+                .split_once('=')
+                .is_some_and(|(key, _)| key.trim() == "gpu_topology")
+        })
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if !mode.is_empty() {
+        lines.push(format!("gpu_topology={mode}"));
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn switching_modes_preserves_other_pins() {
+        let pins = super::with_gpu_mode("gpu_topology = peer\nkv=int8\nspec=0", "split");
+        assert_eq!(pins, "kv=int8\nspec=0\ngpu_topology=split");
+        assert_eq!(super::with_gpu_mode(&pins, ""), "kv=int8\nspec=0");
+    }
     use super::{MODEL_LIST_H, MODEL_ROW_GAP, MODEL_ROW_H, model_content_height, model_window};
 
     #[test]

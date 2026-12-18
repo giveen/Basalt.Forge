@@ -23,6 +23,60 @@ fn compact_value(value: &Value) -> String {
     }
 }
 
+fn differences(configs: &[&Value]) -> Vec<String> {
+    let Some(first) = configs.first() else {
+        return Vec::new();
+    };
+    let keys = configs
+        .iter()
+        .filter_map(|v| v.as_object())
+        .flat_map(|m| m.keys())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter(|key| {
+            configs
+                .iter()
+                .skip(1)
+                .any(|other| other.get(key.as_str()) != first.get(key.as_str()))
+        })
+        .collect::<Vec<_>>();
+    configs
+        .iter()
+        .map(|cfg| {
+            keys.iter()
+                .map(|key| {
+                    format!(
+                        "{key}={}",
+                        cfg.get(key.as_str())
+                            .map(compact_value)
+                            .unwrap_or_else(|| "default".into())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" · ")
+        })
+        .collect()
+}
+
+pub(super) fn readable_error(detail: &str) -> String {
+    if let Some((_, rest)) = detail.split_once("Cannot use serving port ")
+        && let Some((port, _)) = rest.split_once(':')
+        && (detail.to_lowercase().contains("address already in use") || detail.contains("10048"))
+    {
+        return format!(
+            "Port {port} is already in use. Choose another port or leave it blank to let Forge pick one."
+        );
+    }
+    if detail.contains("expert cache") || detail.contains("not enough device memory") {
+        return "This configuration needs more GPU memory. Lower the context, choose a smaller KV format or use more GPUs.".into();
+    }
+    detail
+        .strip_prefix("Optimizer exited with code ")
+        .and_then(|s| s.split_once(". "))
+        .map_or(detail, |(_, cause)| cause)
+        .to_owned()
+}
+
 fn config_brief(trial: &Value) -> String {
     let Some(cfg) = trial.get("config").and_then(|v| v.as_object()) else {
         return String::new();
@@ -30,6 +84,7 @@ fn config_brief(trial: &Value) -> String {
     let keys = [
         "source",
         "kv",
+        "spec",
         "max_context",
         "gpu_topology",
         "gpu_share",
@@ -243,8 +298,16 @@ fn recommendation(res: &crate::artifacts::ResultData) -> Option<Recommendation<'
 
 fn context_value(tokens: Option<u64>) -> String {
     tokens
-        .map(|n| format!("{n} tokens"))
+        .map(|n| format!("{} tokens", grouped_number(n)))
         .unwrap_or_else(|| "Not measured".to_string())
+}
+
+fn grouped_number(n: u64) -> String {
+    let mut s = n.to_string();
+    for i in (1..s.len()).rev().skip(2).step_by(3) {
+        s.insert(i, ',');
+    }
+    s
 }
 
 fn grouped_picks<'a>(
@@ -312,13 +375,13 @@ fn recommendation_panel(info: Recommendation<'_>) -> Div {
                         .rounded(px(7.))
                         .bg(rgb(WELL))
                         .child(label(name, 12., SOFT))
-                        .child(mono(context_value(tokens), 13., FG))
+                        .child(mono(if name == "Resident estimate" && tokens == Some(0) { "Experts stream at any length".into() } else { context_value(tokens) }, 13., FG))
                 }),
             ),
         )
         .child(label("The saved context sets the serving limit. Resident estimates what fits without spilling to RAM. Startup estimates what may load. Neither estimate guarantees speed at that length.", 12., MUTED))
         .when(!info.anomalies.is_empty(), |d| {
-            d.child(label("Things to check", 13., AMBER).font_family("BasaltMedium"))
+            d.child(label("What lowered confidence", 13., AMBER).font_family("BasaltMedium"))
                 .children(
                     info.anomalies
                         .into_iter()
@@ -438,13 +501,30 @@ fn saved_limits(config: &Value) -> String {
         limits.push(format!("Serving port {port}"));
     }
     if let Some(ctx) = config["models"][0]["max-context"].as_u64() {
-        limits.push(format!("Saved context {ctx} tokens"));
+        limits.push(format!("Saved context {} tokens", grouped_number(ctx)));
     }
     limits.join(" · ")
 }
 
-fn start_with_card(root: &str, config_path: &str) -> Div {
+fn start_command(bin: &str, path: &str) -> String {
+    if cfg!(windows) {
+        format!(
+            "& '{}' serve --config '{}'",
+            bin.replace('\'', "''"),
+            path.replace('\'', "''")
+        )
+    } else {
+        format!(
+            "'{}' serve --config '{}'",
+            bin.replace('\'', "'\\''"),
+            path.replace('\'', "'\\''")
+        )
+    }
+}
+
+fn start_with_card(root: &str, config_path: &str, cx: &Context<Forge>) -> Div {
     let bin = crate::install::bin_path(std::path::Path::new(root), "basalt");
+    let command = start_command(&bin.to_string_lossy(), config_path);
     col()
         .w_full()
         .min_w_0()
@@ -454,13 +534,17 @@ fn start_with_card(root: &str, config_path: &str) -> Div {
         .bg(rgb(WELL))
         .border_1()
         .border_color(rgba(BORDER_SUBTLE))
-        .child(label("Start with:", 11.5, MUTED))
-        .child(
-            mono(format!("{} serve --config", bin.display()), 12., SECOND)
-                .w_full()
-                .min_w_0(),
-        )
-        .child(mono(config_path.to_string(), 12., SOFT).w_full().min_w_0())
+        .child(mono(command.clone(), 12., SECOND).w_full().min_w_0())
+        .child(action(
+            cx,
+            "copy-start",
+            secondary_button(if cfg!(windows) {
+                "Copy PowerShell command"
+            } else {
+                "Copy command"
+            }),
+            move |ui, _, cx| ui.copy_text(command.clone(), "Command copied.", cx),
+        ))
 }
 
 impl Forge {
@@ -484,7 +568,11 @@ impl Forge {
         } else {
             format!("Goal: {use_case}")
         };
-        let mut group = panel().child(section_title(heading, "Trials recorded for this goal."));
+        let mut group = panel().child(section_title(
+            heading,
+            "Select a trial to see all settings.",
+        ));
+        let changes = differences(&trials.iter().map(|t| &t["config"]).collect::<Vec<_>>());
         if trials.is_empty() {
             return group.child(label("No trials were recorded for this goal.", 13., MUTED));
         }
@@ -500,7 +588,7 @@ impl Forge {
                 .border_b_1()
                 .border_color(rgba(BORDER))
                 .child(row_cell("Trial".into(), 64., MUTED, false))
-                .child(row_cell("Status".into(), 96., MUTED, false))
+                .child(row_cell("Status".into(), 112., MUTED, false))
                 .child(row_cell(
                     if metric == "agg_tps" {
                         "Aggregate".into()
@@ -534,8 +622,11 @@ impl Forge {
             let elapsed = trial["elapsed_s"].as_f64().unwrap_or(0.0);
             let brief = config_brief(trial);
             let brief = match trial["spill_bytes"].as_u64() {
-                Some(bytes) => format!("{:.1} GiB on disk · {brief}", bytes as f64 / 1073741824.),
-                None => brief,
+                Some(bytes) if bytes > 0 => format!(
+                    "{:.1} GiB of experts on disk · {brief}",
+                    bytes as f64 / 1073741824.
+                ),
+                _ => brief,
             };
             let selected = self
                 .s
@@ -557,12 +648,14 @@ impl Forge {
                 .border_b_1()
                 .border_color(rgba(DIVIDER))
                 .child(row_cell(id.clone(), 64., SOFT, true))
-                .child(
-                    div()
-                        .w(px(96.))
-                        .flex_none()
-                        .child(status_badge(status.clone(), status_color)),
-                )
+                .child(div().w(px(112.)).flex_none().child(status_badge(
+                    if status == "SKIP_PRED" {
+                        "Skipped".into()
+                    } else {
+                        status.clone()
+                    },
+                    status_color,
+                )))
                 .child(row_cell(rate_text, 116., FG, true))
                 .child(row_cell(
                     if pp > 0. {
@@ -590,7 +683,31 @@ impl Forge {
                 ui.s.selected_trial = Some((uc_clone.clone(), trial_clone.clone()));
                 cx.notify();
             }));
-            if let Some(error) = trial["error"].as_str().filter(|s| !s.is_empty()) {
+            if !changes[row_index].is_empty() {
+                table = table.child(
+                    label(format!("{id} · {}", changes[row_index]), 12., SOFT)
+                        .w_full()
+                        .px(px(6.)),
+                );
+            }
+            if let Some(error) = trial["error"].as_str().filter(|s| !s.is_empty())
+                && (status != "SKIP_PRED"
+                    || !trials[..row_index].iter().any(|prev| {
+                        prev["status"] == "SKIP_PRED" && prev["error"] == trial["error"]
+                    }))
+            {
+                let ids = if status == "SKIP_PRED" {
+                    trials
+                        .iter()
+                        .filter(|other| {
+                            other["status"] == "SKIP_PRED" && other["error"] == trial["error"]
+                        })
+                        .filter_map(|other| other["trial_id"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                } else {
+                    id.clone()
+                };
                 let copied = error.to_string();
                 table = table.child(
                     row()
@@ -598,7 +715,10 @@ impl Forge {
                         .items_center()
                         .gap(px(8.))
                         .px(px(6.))
-                        .child(label(format!("{id} · {error}"), 12., AMBER).flex_1())
+                        .child(
+                            label(format!("{ids} · {}", readable_error(error)), 12., AMBER)
+                                .flex_1(),
+                        )
                         .child(action(
                             cx,
                             SharedString::from(format!(
@@ -733,10 +853,15 @@ impl Forge {
             .map(|r| r.goal.clone())
             .or_else(|| res.record.as_ref().map(|r| r.goal.clone()))
             .unwrap_or_else(|| "auto".into());
-        let title = match mode {
-            Mode::Run => "Optimized profile",
-            Mode::Plan => "Plan preview",
-            Mode::Instant => "Instant profile",
+        let title = match res.status.as_str() {
+            "failed" => "Run failed",
+            "cancelled" => "Run stopped",
+            "interrupted" => "Run interrupted",
+            _ => match mode {
+                Mode::Run => "Optimized profile",
+                Mode::Plan => "Plan preview",
+                Mode::Instant => "Instant profile",
+            },
         };
         let detail = match elapsed_text(res) {
             Some(elapsed) => format!(
@@ -745,10 +870,29 @@ impl Forge {
             ),
             None => format!("{model_name} · {goal} · {}", mode.label()),
         };
-        let can_verify =
-            res.config_path.as_ref().is_some_and(|path| path.is_file()) && res.request.is_some();
+        let profile_path = res.config_path.as_ref().filter(|_| res.status == "done");
+        let can_verify = profile_path.is_some_and(|path| path.is_file()) && res.request.is_some();
         let verifying = self.s.verify.as_ref().is_some_and(|verify| verify.running);
         let mut header_actions = row().gap(px(8.));
+        if mode == Mode::Plan
+            && res.status == "done"
+            && !verifying
+            && self.s.active_run.is_none()
+            && let Some(req) = &res.request
+            && req.options == self.s.form
+            && req.model == self.s.settings.model_path
+            && req.root == self.s.settings.root
+        {
+            header_actions = header_actions.child(action(
+                cx,
+                "run-plan",
+                primary_button("Run this plan"),
+                |ui, window, cx| {
+                    ui.set_form_mode(Mode::Run, cx);
+                    ui.request_run(window, cx);
+                },
+            ));
+        }
         if mode == Mode::Run
             && matches!(res.status.as_str(), "cancelled" | "interrupted")
             && self.s.active_run.is_none()
@@ -767,7 +911,18 @@ impl Forge {
             header_actions = header_actions.child(action(
                 cx,
                 "result-verify",
-                primary_button("Verify profile"),
+                primary_button(
+                    if self
+                        .s
+                        .verify
+                        .as_ref()
+                        .is_some_and(|v| v.report.is_some() && v.error.is_none())
+                    {
+                        "Verified · Check again"
+                    } else {
+                        "Verify profile"
+                    },
+                ),
                 |ui, _, cx| ui.verify_profile(cx),
             ));
         } else if can_verify {
@@ -848,7 +1003,11 @@ impl Forge {
                             .min_w_0()
                             .gap(px(4.))
                             .child(status_badge(status_title, status_color))
-                            .child(label(detail_line.clone(), 13., SOFT).w_full().min_w_0())
+                            .child(
+                                label(readable_error(&detail_line), 13., SOFT)
+                                    .w_full()
+                                    .min_w_0(),
+                            )
                             .when(res.status == "failed", |d| {
                                 d.child(action(
                                     cx,
@@ -926,10 +1085,18 @@ impl Forge {
 
                 // Saved profile
                 let mut profile = panel().child(section_title(
-                    "Saved profile",
-                    "Start Basalt with these settings. You can override the port with --port N.",
+                    if profile_path.is_some() {
+                        "Saved profile"
+                    } else {
+                        "Run files"
+                    },
+                    if profile_path.is_some() {
+                        "You can override the port with --port N."
+                    } else {
+                        "No profile was saved."
+                    },
                 ));
-                if let Some(path) = &res.config_path {
+                if let Some(path) = profile_path {
                     profile = profile.child(label(saved_limits(&res.config), 13., FG));
                     profile = profile.child(
                         mono(path.to_string_lossy().into_owned(), 11.5, SOFT)
@@ -937,7 +1104,7 @@ impl Forge {
                             .min_w_0(),
                     );
                     if let Some(root) = res.request.as_ref().map(|r| &r.root) {
-                        profile = profile.child(start_with_card(root, &path.to_string_lossy()));
+                        profile = profile.child(start_with_card(root, &path.to_string_lossy(), cx));
                     }
                     let has_config = !res.config.is_null();
                     if has_config {
@@ -998,11 +1165,6 @@ impl Forge {
                         });
                     profile = profile.child(actions);
                 } else {
-                    profile = profile.child(label(
-                        "No profile file was written. A failed or stopped run can be resumed from the Runs page.",
-                        13.,
-                        MUTED,
-                    ));
                     let mut actions = row().w_full().flex_wrap().gap(px(8.));
                     actions = actions
                         .when(!run_folder.is_empty(), |d| {
@@ -1027,18 +1189,30 @@ impl Forge {
                 body = body.child(profile);
 
                 // Picks for the last goal
-                if let Some((uc, trials)) = groups.last() {
+                if let Some((uc, trials)) = groups
+                    .last()
+                    .filter(|(_, ts)| ts.iter().any(|t| t["status"] == "OK"))
+                {
                     let metric = metric_key(uc);
                     let picks = select_picks(trials, metric);
-                    let saved = res.config_path.as_ref().and_then(|_| {
+                    let saved = profile_path.and_then(|_| {
                         [&res.outcome, &res.summary]
                             .into_iter()
                             .find_map(|doc| doc["recommendation"]["pick"].as_str())
                             .map(str::to_owned)
                             .or_else(|| saved_pick(trials, metric).map(|(key, _)| key))
                     });
-                    let note = if res.config_path.is_none() {
+                    let mut contexts = trials
+                        .iter()
+                        .filter(|t| t["status"] == "OK")
+                        .map(context_of);
+                    let single_context = contexts
+                        .next()
+                        .is_some_and(|first| contexts.all(|n| n == first));
+                    let note = if profile_path.is_none() {
                         "These trial results have no saved profile."
+                    } else if single_context {
+                        "All successful trials used the same context limit."
                     } else if goal == "all" {
                         "The saved config matches the last goal in this run. Picks are shown for that goal."
                     } else {
@@ -1061,6 +1235,11 @@ impl Forge {
                                 .gap(px(10.))
                                 .children(grouped_picks(&picks, saved.as_deref()).into_iter().map(
                                     |(title, trial, saved)| {
+                                        let title = if single_context {
+                                            title.replace(" · Longest tested", "")
+                                        } else {
+                                            title
+                                        };
                                         self.pick_card(title, Some(trial), metric, saved)
                                     },
                                 )),
@@ -1079,7 +1258,11 @@ impl Forge {
                     ));
                 }
                 let base_lines = baseline_lines(&res.baseline);
-                if !base_lines.is_empty() {
+                if !base_lines.is_empty()
+                    && groups
+                        .iter()
+                        .any(|(_, ts)| ts.iter().any(|t| t["status"] == "OK"))
+                {
                     facts.push(fact_card(
                         "Community baseline",
                         "Community measurements are reference points, not promised speeds.",
@@ -1102,10 +1285,10 @@ impl Forge {
                             "Context ceiling",
                             "The probe checks fit separately. It does not change the saved context.",
                             vec![format!(
-                                "Ceiling {} tokens{} · with headroom {} tokens · trial decode {:.1} t/s",
+                            "Ceiling {} tokens{}{} · trial decode {:.1} t/s",
                                 crate::pages::run::fmt_ctx(ceiling_ctx),
                                 if at_max { " (model maximum)" } else { "" },
-                                crate::pages::run::fmt_ctx(recommended),
+                            if recommended == ceiling_ctx { String::new() } else { format!(" · with headroom {} tokens",grouped_number(recommended)) },
                                 tg
                             )],
                         ));
@@ -1133,7 +1316,11 @@ impl Forge {
 
                 if groups.is_empty() {
                     body = body.child(panel().child(label(
-                        "No trial rows were written. If the run failed early, show the output below.",
+                        if matches!(res.status.as_str(), "cancelled" | "interrupted") {
+                            "The run stopped before a trial finished."
+                        } else {
+                            "No trials completed. See the output below for details."
+                        },
                         13.,
                         MUTED,
                     )));
@@ -1206,7 +1393,11 @@ impl Forge {
                     "The first goal is shown. A run may finish early or retry a failed configuration.",
                 ));
                 if doc.is_object() {
-                    let modes = doc["valid_modes"]
+                    let modes = doc["factors"]
+                        .as_array()
+                        .and_then(|fs| fs.iter().find(|f| f["name"] == "gpu_topology"))
+                        .map(|f| &f["levels"])
+                        .unwrap_or(&Value::Null)
                         .as_array()
                         .map(|arr| {
                             arr.iter()
@@ -1222,9 +1413,12 @@ impl Forge {
                         .child(summary_line("Quant", compact_value(&doc["quant"])))
                         .child(summary_line("Goal", goal.clone()))
                         .child(summary_line(
-                            "Supported multi-GPU modes (not all are tested)",
+                            "GPU modes in search",
                             if modes.is_empty() {
-                                "None".into()
+                                doc["anchor"]["gpu_topology"]
+                                    .as_str()
+                                    .unwrap_or("single")
+                                    .into()
                             } else {
                                 modes
                             },
@@ -1255,6 +1449,7 @@ impl Forge {
                     plan = plan.child(rows);
                     if let Some(candidates) = doc["candidates"].as_array().filter(|c| !c.is_empty())
                     {
+                        let changes = differences(&candidates.iter().collect::<Vec<_>>());
                         for (i, candidate) in candidates.iter().enumerate() {
                             plan = plan.child(
                                 label(
@@ -1274,6 +1469,9 @@ impl Forge {
                                 )
                                 .mt(px(6.)),
                             );
+                            if !changes[i].is_empty() {
+                                plan = plan.child(label(changes[i].clone(), 13., FG).w_full());
+                            }
                             plan = plan.child(config_json_block(
                                 candidate,
                                 200.,
@@ -1308,7 +1506,19 @@ impl Forge {
                                     .items_start()
                                     .gap(px(10.))
                                     .py(px(4.))
-                                    .child(mono(name.to_string(), 11.5, FG).w(px(170.)).flex_none())
+                                    .child(
+                                        label(
+                                            factor["description"]
+                                                .as_str()
+                                                .filter(|s| !s.is_empty())
+                                                .unwrap_or(name)
+                                                .replace('_', " "),
+                                            11.5,
+                                            FG,
+                                        )
+                                        .w(px(225.))
+                                        .flex_none(),
+                                    )
                                     .child(mono(levels, 11.5, SOFT).flex_1().min_w_0()),
                             );
                         }
@@ -1345,11 +1555,8 @@ impl Forge {
             Mode::Instant => {
                 let doc = &res.outcome;
                 let valid = doc["valid"].as_bool();
-                let config_path = res
-                    .config_path
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned());
-                let config = if valid == Some(false) {
+                let config_path = profile_path.map(|p| p.to_string_lossy().into_owned());
+                let config = if valid == Some(false) || res.status != "done" {
                     Value::Null
                 } else if !res.config.is_null() {
                     res.config.clone()
@@ -1374,7 +1581,7 @@ impl Forge {
                     instant = instant.child(label(saved_limits(&config), 13., FG));
                     instant = instant.child(mono(path.clone(), 11.5, SOFT).w_full().min_w_0());
                     if let Some(root) = res.request.as_ref().map(|r| &r.root) {
-                        instant = instant.child(start_with_card(root, path));
+                        instant = instant.child(start_with_card(root, path, cx));
                     }
                 }
                 if config.is_object() {
@@ -1495,6 +1702,37 @@ mod tests {
     use super::{context_value, elapsed_text, recommendation};
 
     #[test]
+    fn comparisons_expose_spec_and_missing_settings() {
+        let a = json!({"kv":"int8","spec":8,"gpu_share":"4,1"});
+        let b = json!({"kv":"int8","spec":0});
+        assert_eq!(
+            super::differences(&[&a, &b]),
+            ["gpu_share=4,1 · spec=8", "gpu_share=default · spec=0"]
+        );
+        assert_eq!(super::grouped_number(1048576), "1,048,576");
+    }
+
+    #[test]
+    fn command_preserves_spaces_and_apostrophes() {
+        let cmd = super::start_command("Basalt Tools/bin/basalt", "Forge's runs/a b.json");
+        if cfg!(windows) {
+            assert_eq!(
+                cmd,
+                "& 'Basalt Tools/bin/basalt' serve --config 'Forge''s runs/a b.json'"
+            );
+        } else {
+            let output = std::process::Command::new("sh")
+                .args(["-c", &format!("printf '%s\\n' {cmd}")])
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.stdout,
+                b"Basalt Tools/bin/basalt\nserve\n--config\nForge's runs/a b.json\n"
+            );
+        }
+    }
+
+    #[test]
     fn resumed_run_uses_latest_session_duration() {
         let mut result = crate::artifacts::ResultData {
             record: Some(crate::settings::RunRecord {
@@ -1543,7 +1781,7 @@ mod tests {
         assert_eq!(info.reason, "Best sustained throughput");
         assert_eq!(info.anomalies, ["Performance varied"]);
         assert_eq!(context_value(info.resident_context), "Not measured");
-        assert_eq!(context_value(info.startup_context), "65536 tokens");
+        assert_eq!(context_value(info.startup_context), "65,536 tokens");
         assert_eq!(info.selected_context, 32768);
 
         res.outcome = res.summary.clone();

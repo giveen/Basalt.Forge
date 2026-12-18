@@ -248,10 +248,12 @@ def build_factor_space(
     for m in ordered_modes:
         if m == "pool" and use_case.driver != "server":
             continue
-        if m == "split" and slow_pcie_peer and verdict == "fits":
+        if m == "split" and slow_pcie_peer and verdict == "fits" and (pins or {}).get("gpu_topology") != "split":
             continue
         if m not in topo_levels:
             topo_levels.append(m)
+    if pins and "gpu_topology" in pins and pins["gpu_topology"] not in topo_levels:
+        raise ValueError(f"GPU mode {pins['gpu_topology']} is unavailable for this goal and hardware. Choose Auto or one of: {', '.join(topo_levels)}.")
     if len(topo_levels) > 1:
         factors.append(Factor("gpu_topology", topo_levels, footprint_relevant=True, description="GPU placement mode"))
         if any(m in topo_levels for m in ("peer", "split")) and len(probe.hardware.gpus) >= 2:

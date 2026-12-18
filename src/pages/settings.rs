@@ -31,6 +31,54 @@ fn field_shell(content: Div, trailing: Vec<AnyElement>) -> Div {
         })
 }
 
+#[cfg(target_os = "linux")]
+fn install_launcher(data: &std::path::Path, app: &std::path::Path) -> anyhow::Result<()> {
+    let path = app
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("The AppImage path must be UTF-8."))?;
+    anyhow::ensure!(
+        app.is_absolute() && app.is_file() && !path.chars().any(char::is_control),
+        "Choose a permanent location for the AppImage before adding the launcher."
+    );
+    // Escape the quoted Exec argument, then the desktop entry string.
+    let escaped = path
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "\\$")
+        .replace('`', "\\`")
+        .replace('%', "%%")
+        .replace('\\', "\\\\");
+    let entry = include_str!("../../packaging/basalt-forge.desktop")
+        .replace("Exec=AppRun", &format!("Exec=\"{escaped}\""));
+    crate::settings::write_atomic(
+        &data.join("icons/hicolor/scalable/apps/basalt-forge.svg"),
+        include_bytes!("../../packaging/basalt-forge.svg"),
+    )?;
+    crate::settings::write_atomic(
+        &data.join("applications/dev.giveen.basalt-forge.desktop"),
+        entry.as_bytes(),
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[::core::prelude::v1::test]
+fn launcher_uses_stable_app_id_and_quoted_appimage_path() {
+    let data = std::env::temp_dir().join(format!("forge-menu-{}", std::process::id()));
+    fs::create_dir(&data).unwrap();
+    let app = data.join("Forge 100%.AppImage");
+    fs::write(&app, []).unwrap();
+    install_launcher(&data, &app).unwrap();
+    let desktop =
+        fs::read_to_string(data.join("applications/dev.giveen.basalt-forge.desktop")).unwrap();
+    assert!(desktop.contains(&format!("Exec=\"{}/Forge 100%%.AppImage\"", data.display())));
+    assert!(desktop.contains("StartupWMClass=dev.giveen.basalt-forge"));
+    assert!(
+        data.join("icons/hicolor/scalable/apps/basalt-forge.svg")
+            .is_file()
+    );
+    fs::remove_dir_all(data).unwrap();
+}
+
 impl Forge {
     pub fn settings_page(&self, width: Pixels, cx: &Context<Self>) -> Div {
         let dirty = self.settings_dirty();
@@ -48,7 +96,20 @@ impl Forge {
         let header = self.page_header(
             "Settings",
             "Install checks, Python, models and the output folder.".into(),
-            Some(save_button),
+            Some(
+                row()
+                    .gap(px(8.))
+                    .when(dirty, |d| {
+                        d.child(action(
+                            cx,
+                            "settings-revert",
+                            secondary_button("Revert"),
+                            |ui, _, cx| ui.revert_settings(cx),
+                        ))
+                    })
+                    .child(save_button)
+                    .into_any_element(),
+            ),
         );
         let check_button: AnyElement = if self.s.validating {
             disabled_button("Checking…").into_any_element()
@@ -179,7 +240,8 @@ impl Forge {
                             )
                             .child(label(
                                 format!(
-                                    "{passed} passed · {warnings} warnings · {failures} failed"
+                                    "{passed} passed · {warnings} warning{} · {failures} failed",
+                                    if warnings == 1 { "" } else { "s" }
                                 ),
                                 12.,
                                 MUTED,
@@ -299,6 +361,7 @@ impl Forge {
         let about_panel = panel()
             .gap(px(10.))
             .child(section_title("About", concat!("Basalt Forge ", env!("CARGO_PKG_VERSION"))))
+            .when_some(self.s.report.as_ref().filter(|r| !r.engine_version.is_empty()), |d,r| d.child(label(format!("Basalt {}",r.engine_version),13.,SOFT)))
             .child(label(
                 "Forge is a GUI with the basalt-optimize optimizer built in. It probes the machine, runs a designed set of trials and saves the profile from the optimizer. It does not install Basalt, download models or edit your active basalt_config.json.",
                 13.,
@@ -310,6 +373,27 @@ impl Forge {
                 MUTED,
             ));
 
+        #[cfg(target_os = "linux")]
+        let about_panel = about_panel.when_some(std::env::var_os("APPIMAGE"), |panel, app| {
+            panel.child(action(
+                cx,
+                "add-launcher",
+                secondary_button("Add to applications menu"),
+                move |ui, _, cx| {
+                    let result = dirs::data_dir()
+                        .ok_or_else(|| anyhow::anyhow!("No user data folder"))
+                        .and_then(|data| install_launcher(&data, std::path::Path::new(&app)));
+                    match result {
+                        Ok(()) => ui.notice(
+                            "Launcher added. Keep the AppImage in its current location.",
+                            false,
+                        ),
+                        Err(e) => ui.notice(format!("Could not add launcher: {e}"), true),
+                    }
+                    cx.notify();
+                },
+            ))
+        });
         self.page_scroll(
             "settings-scroll",
             width,

@@ -141,7 +141,9 @@ impl Forge {
                     )
                     .child(meta_row);
                 if !record.detail.is_empty() && record.status != "done" {
-                    info_col = info_col.child(label(record.detail.clone(), 12., MUTED).truncate());
+                    info_col = info_col.child(
+                        label(super::result::readable_error(&record.detail), 12., MUTED).truncate(),
+                    );
                 }
                 let compact_open = secondary_button(if active { "View run" } else { "Open" })
                     .h(px(30.))
@@ -191,8 +193,7 @@ impl Forge {
                     ))
                     .when(
                         record.mode == "run"
-                            && record.status != "done"
-                            && record.status != "running",
+                            && matches!(record.status.as_str(), "cancelled" | "interrupted"),
                         |d| {
                             d.child(action(
                                 cx,

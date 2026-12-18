@@ -676,7 +676,7 @@ def main(argv: list[str] | None = None) -> int:
             "fixtures": uc.fixtures,
             "anchor": anchor,
             "candidates": preview_candidates,
-            "factors": [{"name": f.name, "levels": f.levels} for f in factors],
+            "factors": [{"name": f.name, "levels": f.levels, "description": f.description} for f in factors],
         }
         if a.json:
             print(json.dumps(plan_doc, indent=2))

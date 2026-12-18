@@ -213,7 +213,7 @@ pub(crate) fn run() {
                                 control.stop();
                             }
                             ui.capture_window_bounds(window);
-                            let _ = ui.persist_settings();
+                            ui.persist_window();
                         });
                         true
                     });
@@ -337,9 +337,9 @@ impl Forge {
                     }
                     if ui.window_dirty {
                         ui.window_dirty = false;
-                        let _ = ui.persist_settings();
+                        ui.persist_window();
                     }
-                    if (ui.s.page == Page::Run && ui.s.active_run.is_some()) || changed {
+                    if ui.s.active_run.is_some() || changed {
                         cx.notify();
                     }
                 });
@@ -400,6 +400,15 @@ impl Forge {
         !self.s.settings.form_matches(&self.s.saved_settings)
     }
 
+    fn persist_window(&mut self) {
+        if let Err(error) = self.s.saved_settings.save_window(
+            self.s.settings.window,
+            &settings::data_dir().join("settings.json"),
+        ) {
+            self.notice(format!("Could not save window placement: {error}"), true);
+        }
+    }
+
     fn persist_settings(&mut self) -> Result<(), String> {
         self.s.settings.save().map_err(|e| e.to_string())?;
         self.s.saved_settings = self.s.settings.clone();
@@ -452,7 +461,7 @@ impl Forge {
             },
             InputEvent::Submit => match key {
                 "install-path" => self.validate_install(cx),
-                "models-dir" => {
+                "models-dir" if self.s.page != Page::Settings => {
                     let _ = self.persist_settings();
                     self.discover_models(cx);
                 }
@@ -613,6 +622,15 @@ impl Forge {
         if page == Page::Run && self.s.active_run.is_none() {
             return;
         }
+        if self.s.page == Page::Settings && page != Page::Settings && self.settings_dirty() {
+            self.s.modal = Some(Modal::Confirm(PickPurpose::DiscardSettings(page)));
+            window.focus(&self.focus);
+            cx.notify();
+            return;
+        }
+        if page == Page::Runs {
+            self.s.unseen_run = false;
+        }
         self.s.page = page;
         if page == Page::Optimize
             && !self.s.settings.root.is_empty()
@@ -748,6 +766,10 @@ impl Forge {
                         if valid {
                             self.s.settings.root = root_string.clone();
                             self.set_input("install-path", &root_string, cx);
+                            if self.s.page == Page::Settings {
+                                cx.notify();
+                                return;
+                            }
                             if let Err(e) = self.persist_settings() {
                                 self.notice(format!("Could not save settings: {e}"), true);
                             }
@@ -800,6 +822,15 @@ impl Forge {
                 self.s.models = models;
                 self.s.models_root = key;
                 cx.notify();
+            }
+            AppEvent::PendingTrial { run_id, trial } => {
+                if let Some(active) = self.s.active_run.as_mut()
+                    && active.id == run_id
+                    && !active.live_trials.iter().any(|t| t.id == trial.id)
+                {
+                    active.live_trials.push(trial);
+                    cx.notify();
+                }
             }
             AppEvent::Process { run_id, event } => {
                 if self.s.active_run.as_ref().map(|r| r.id.as_str()) != Some(run_id.as_str()) {
@@ -960,10 +991,6 @@ impl Forge {
             } else if !tail.is_empty() {
                 message = format!("{message} {tail}");
             }
-            if message.len() > 400 {
-                message.truncate(message.floor_char_boundary(397));
-                message.push('…');
-            }
             message
         };
         let now = chrono::Local::now().to_rfc3339();
@@ -1013,22 +1040,9 @@ impl Forge {
         if show_result {
             self.s.page = Page::Result;
         }
-        if status == "done" {
-            self.notice(
-                if show_result {
-                    "The optimizer finished. Review the generated profile below."
-                } else {
-                    "The optimizer finished. Open Runs to review the profile."
-                },
-                false,
-            );
-        } else if status == "cancelled" {
-            self.notice("Run stopped. You can resume it from the Runs page.", false);
-        } else {
-            self.notice(
-                "The optimizer failed. Open the log below for details.",
-                true,
-            );
+        self.s.unseen_run = !show_result && self.s.page != Page::Runs;
+        if self.s.unseen_run && status != "failed" {
+            self.notice(format!("{detail} Open Runs for details."), false);
         }
         cx.notify();
     }
@@ -1164,6 +1178,8 @@ impl Forge {
             }
         };
         let log_path = Path::new(&request.run_dir).join("forge-output.log");
+        let ledger = log_path.with_file_name("trials.jsonl");
+        let mut offset = fs::metadata(&ledger).map_or(0, |m| m.len());
         let (tx, rx) = async_channel::unbounded::<ProcessEvent>();
         let control = match process::spawn_streaming(&program, &args, &root, tx, Some(log_path)) {
             Ok(control) => control,
@@ -1183,6 +1199,28 @@ impl Forge {
         };
         let app_tx = self.events.clone();
         let run_id = request.id.clone();
+        if request.mode == Mode::Run {
+            let weak = std::sync::Arc::downgrade(&control);
+            let sender = app_tx.clone();
+            let id = run_id.clone();
+            // Some installs delay progress on stderr. Follow new ledger entries only.
+            std::thread::spawn(move || {
+                while weak.strong_count() > 0 {
+                    for trial in optimizer::pending_trials(&ledger, &mut offset) {
+                        if sender
+                            .send_blocking(AppEvent::PendingTrial {
+                                run_id: id.clone(),
+                                trial,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(750));
+                }
+            });
+        }
         std::thread::spawn(move || {
             while let Ok(event) = rx.recv_blocking() {
                 if app_tx
@@ -1221,6 +1259,10 @@ impl Forge {
         let modal = self.s.modal.take();
         self.s.pending_confirm = None;
         match modal {
+            Some(Modal::Confirm(PickPurpose::DiscardSettings(page))) => {
+                self.revert_settings(cx);
+                self.navigate(page, window, cx);
+            }
             Some(Modal::Confirm(PickPurpose::ConfirmRun)) => {
                 self.start_run(window, cx);
             }
@@ -1457,12 +1499,7 @@ impl Forge {
         }
         match mode {
             PickerMode::OutputFolder => {
-                self.s.settings.runs_dir = path.clone();
-                let _ = fs::create_dir_all(Path::new(&path));
-                match self.persist_settings() {
-                    Ok(()) => self.notice(format!("Output folder set to {path}"), false),
-                    Err(e) => self.notice(format!("Could not save settings: {e}"), true),
-                }
+                self.s.settings.runs_dir = path;
                 self.s.modal = None;
                 window.focus(&self.focus);
                 cx.notify();
@@ -1470,6 +1507,10 @@ impl Forge {
             PickerMode::ModelsFolder => {
                 self.s.settings.models_dir = path.clone();
                 self.set_input("models-dir", &path, cx);
+                if self.s.page == Page::Settings {
+                    self.close_modal(window, cx);
+                    return;
+                }
                 match self.persist_settings() {
                     Ok(()) => self.notice(format!("Models folder set to {path}"), false),
                     Err(e) => self.notice(format!("Could not save settings: {e}"), true),
@@ -1510,8 +1551,32 @@ impl Forge {
         }
     }
 
+    pub fn revert_settings(&mut self, cx: &mut Context<Self>) {
+        self.s.validate_serial += 1;
+        self.s.validating = false;
+        self.s.settings = self.s.saved_settings.clone();
+        let saved = self.s.saved_settings.clone();
+        self.set_input("install-path", &saved.root, cx);
+        self.set_input("models-dir", &saved.models_dir, cx);
+        self.set_input("python", &saved.python, cx);
+        self.clear_notice();
+        self.validate_install(cx);
+    }
+
     pub fn save_settings(&mut self, cx: &mut Context<Self>) {
-        let _ = fs::create_dir_all(Path::new(&self.s.settings.runs_dir));
+        if (self.s.settings.root != self.s.saved_settings.root
+            || self.s.settings.python != self.s.saved_settings.python)
+            && !self.s.report.as_ref().is_some_and(|r| {
+                install::report_matches(r, &self.s.settings.root, &self.s.settings.python)
+            })
+        {
+            self.notice("Check the new install successfully before saving.", true);
+            return;
+        }
+        if let Err(e) = fs::create_dir_all(Path::new(&self.s.settings.runs_dir)) {
+            self.notice(format!("Cannot create output folder: {e}"), true);
+            return;
+        }
         match self.persist_settings() {
             Ok(()) => self.notice("Settings saved.", false),
             Err(e) => self.notice(format!("Could not save settings: {e}"), true),

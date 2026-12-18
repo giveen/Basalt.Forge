@@ -266,6 +266,39 @@ fn last_lines(stdout: &[u8], stderr: &[u8]) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn limit_ram(doc: &mut Value, root: &Path, membership: &str) {
+    let Some(relative) = membership
+        .lines()
+        .find_map(|line| line.strip_prefix("0::/"))
+    else {
+        return;
+    };
+    if relative.split('/').any(|p| p == "..") {
+        return;
+    }
+    let leaf = root.join(relative);
+    for dir in leaf.ancestors().take_while(|p| p.starts_with(root)) {
+        let read = |name: &str| {
+            fs::read_to_string(dir.join(name))
+                .ok()?
+                .trim()
+                .parse::<u64>()
+                .ok()
+        };
+        if let (Some(limit), Some(used)) = (read("memory.max"), read("memory.current")) {
+            for (key, bytes) in [
+                ("total_mib", limit),
+                ("available_mib", limit.saturating_sub(used)),
+            ] {
+                if let Some(host) = doc["ram"][key].as_u64() {
+                    doc["ram"][key] = Value::from(host.min((bytes / 1048576).max(1)));
+                }
+            }
+        }
+    }
+}
+
 fn describe_doctor(doc: &Value) -> String {
     let mut parts = Vec::new();
     if let Some(gpus) = doc["gpus"].as_array() {
@@ -549,6 +582,14 @@ pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
         match result {
             Ok(out) => {
                 let doc: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+                #[cfg(target_os = "linux")]
+                let doc = {
+                    let mut doc = doc;
+                    if let Ok(membership) = fs::read_to_string("/proc/self/cgroup") {
+                        limit_ram(&mut doc, Path::new("/sys/fs/cgroup"), &membership);
+                    }
+                    doc
+                };
                 let summary = describe_doctor(&doc);
                 report.ram_total_mib = doc["ram"]["total_mib"].as_u64().unwrap_or(0);
                 report.ram_available_mib = doc["ram"]["available_mib"].as_u64().unwrap_or(0);
@@ -816,6 +857,24 @@ exit 2
         assert_ne!(resolved, fs::canonicalize(&target).unwrap());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn machine_summary_uses_parent_slice_limit_and_child_headroom() {
+        let temp = Temp::new("slice");
+        let root = temp.path();
+        fs::create_dir(root.join("child")).unwrap();
+        for (dir, limit, used) in [
+            (root.to_owned(), 110_u64, 10_u64),
+            (root.join("child"), 115, 25),
+        ] {
+            fs::write(dir.join("memory.max"), (limit << 30).to_string()).unwrap();
+            fs::write(dir.join("memory.current"), (used << 30).to_string()).unwrap();
+        }
+        let mut doc = serde_json::json!({"ram":{"total_mib":129024,"available_mib":119808}});
+        limit_ram(&mut doc, root, "0::/child");
+        assert!(describe_doctor(&doc).contains("110 GiB RAM (90 GiB available)"));
+    }
+
     #[test]
     fn busy_port_is_a_warning_but_other_doctor_failures_still_block() {
         let temp = Temp::new("port");
@@ -836,7 +895,8 @@ exit 2
             );
             let report = validate_install(&root, "");
             assert_eq!(report.valid, !mixed);
-            assert!(report.doctor_summary.contains("32 GiB RAM"));
+            assert!((1..=32768).contains(&report.ram_total_mib));
+            assert!(report.doctor_summary.contains("GiB RAM"));
             if mixed {
                 assert!(report.errors.join(" ").contains("driver missing"));
             } else {
