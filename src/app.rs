@@ -507,6 +507,16 @@ impl Forge {
         self.s.verify_serial = self.s.verify_serial.wrapping_add(1);
     }
 
+    pub fn verify_running(&self) -> bool {
+        self.verify_control.is_some()
+    }
+
+    fn history_saved(&mut self, saved: bool) {
+        if saved {
+            self.s.history_notice = None;
+        }
+    }
+
     pub fn verify_profile(&mut self, cx: &mut Context<Self>) {
         if self.s.active_run.is_some() {
             self.notice("Stop the active run before checking a profile.", true);
@@ -837,13 +847,21 @@ impl Forge {
                 self.s.models_root = key;
                 cx.notify();
             }
-            AppEvent::PendingTrial { run_id, trial } => {
+            AppEvent::TrialUpdate { run_id, trial } => {
                 if let Some(active) = self.s.active_run.as_mut()
                     && active.id == run_id
                 {
                     if let Some(existing) = active.live_trials.iter_mut().find(|t| t.id == trial.id)
                     {
-                        existing.retry = trial.retry;
+                        let started_at = existing.started_at;
+                        let retry = existing.retry.take().or(trial.retry.clone());
+                        let anomalies = existing.anomalies || trial.anomalies;
+                        if trial.status != "RUNNING" {
+                            *existing = trial;
+                        }
+                        existing.started_at = started_at;
+                        existing.retry = retry;
+                        existing.anomalies = anomalies;
                     } else {
                         active.live_trials.push(trial);
                     }
@@ -860,17 +878,6 @@ impl Forge {
                         if stream == StreamKind::Stderr
                             && let Some(trial) = optimizer::parse_trial_line(&text)
                         {
-                            if trial.status == "OK" {
-                                if trial.tg > active.best_tg {
-                                    active.best_tg = trial.tg;
-                                }
-                                if trial.pp > active.best_pp {
-                                    active.best_pp = trial.pp;
-                                }
-                                if trial.ctx > active.max_ctx {
-                                    active.max_ctx = trial.ctx;
-                                }
-                            }
                             let mut trial = trial;
                             if let Some(existing) = active
                                 .live_trials
@@ -879,6 +886,7 @@ impl Forge {
                             {
                                 trial.started_at = existing.started_at;
                                 trial.retry = existing.retry.take().or(trial.retry);
+                                trial.anomalies |= existing.anomalies;
                                 *existing = trial;
                             } else {
                                 if trial.status == "RUNNING" {
@@ -1053,7 +1061,8 @@ impl Forge {
             self.s.recent.insert(0, record.clone());
             record
         };
-        settings::upsert_recent(&mut self.s.recent, updated.clone());
+        let saved = settings::upsert_recent(&mut self.s.recent, updated.clone());
+        self.history_saved(saved);
         let result = artifacts::load_result(&run_dir, Some(updated));
         self.s.show_log = status != "done";
         self.s.show_settings_detail = false;
@@ -1175,7 +1184,8 @@ impl Forge {
             config_path: request.config_path.clone(),
             report_path: request.report_path.clone(),
         };
-        settings::upsert_recent(&mut self.s.recent, record);
+        let saved = settings::upsert_recent(&mut self.s.recent, record);
+        self.history_saved(saved);
         self.spawn_request(request, window, cx);
     }
 
@@ -1196,7 +1206,8 @@ impl Forge {
                     record.detail = e.clone();
                     record.updated = now;
                     let updated = record.clone();
-                    settings::upsert_recent(&mut self.s.recent, updated);
+                    let saved = settings::upsert_recent(&mut self.s.recent, updated);
+                    self.history_saved(saved);
                 }
                 self.notice(format!("Could not start the optimizer. {e}"), true);
                 self.s.page = Page::Optimize;
@@ -1207,14 +1218,6 @@ impl Forge {
         let ledger = log_path.with_file_name("trials.jsonl");
         let mut offset = fs::metadata(&ledger).map_or(0, |m| m.len());
         let live_trials = optimizer::prior_trials(&ledger, offset);
-        let mut best_tg = 0.0_f64;
-        let mut best_pp = 0.0_f64;
-        let mut max_ctx = 0;
-        for trial in live_trials.iter().filter(|t| t.status == "OK") {
-            best_tg = best_tg.max(trial.tg);
-            best_pp = best_pp.max(trial.pp);
-            max_ctx = max_ctx.max(trial.ctx);
-        }
         let (tx, rx) = async_channel::unbounded::<ProcessEvent>();
         let control = match process::spawn_streaming(&program, &args, &root, tx, Some(log_path)) {
             Ok(control) => control,
@@ -1225,7 +1228,8 @@ impl Forge {
                     record.detail = e.clone();
                     record.updated = now;
                     let updated = record.clone();
-                    settings::upsert_recent(&mut self.s.recent, updated);
+                    let saved = settings::upsert_recent(&mut self.s.recent, updated);
+                    self.history_saved(saved);
                 }
                 self.notice(format!("Could not start the optimizer. {e}"), true);
                 self.s.page = Page::Optimize;
@@ -1241,9 +1245,9 @@ impl Forge {
             // Some installs delay progress on stderr. Follow new ledger entries only.
             std::thread::spawn(move || {
                 while weak.strong_count() > 0 {
-                    for trial in optimizer::pending_trials(&ledger, &mut offset) {
+                    for trial in optimizer::live_trial_updates(&ledger, &mut offset) {
                         if sender
-                            .send_blocking(AppEvent::PendingTrial {
+                            .send_blocking(AppEvent::TrialUpdate {
                                 run_id: id.clone(),
                                 trial,
                             })
@@ -1280,9 +1284,6 @@ impl Forge {
             started: std::time::Instant::now(),
             live_trials,
             log: Vec::new(),
-            best_tg,
-            best_pp,
-            max_ctx,
         });
         self.s.page = Page::Run;
         self.s.notice = None;
@@ -1316,7 +1317,8 @@ impl Forge {
                         record.detail = "Stopping…".into();
                         record.updated = chrono::Local::now().to_rfc3339();
                     }
-                    settings::save_recent(&self.s.recent).ok();
+                    let saved = settings::save_recent(&self.s.recent).is_ok();
+                    self.history_saved(saved);
                     self.notice("Stopping the optimizer and its benchmark processes…", false);
                 }
                 window.focus(&self.focus);
@@ -1396,7 +1398,8 @@ impl Forge {
             slot.elapsed_secs = Some(0);
             slot.updated = now;
         }
-        settings::save_recent(&self.s.recent).ok();
+        let saved = settings::save_recent(&self.s.recent).is_ok();
+        self.history_saved(saved);
         self.spawn_request(resume_request, window, cx);
     }
 
@@ -1454,6 +1457,7 @@ impl Forge {
             self.notice(format!("Could not remove run. {err:#}"), true);
             return;
         }
+        self.history_saved(true);
         if self
             .s
             .result
@@ -1464,6 +1468,9 @@ impl Forge {
             self.s.result = None;
             self.s.selected_trial = None;
             self.reset_verify();
+            if self.s.page == Page::Result {
+                self.navigate(Page::Runs, window, cx);
+            }
         }
         self.notice(
             if with_files {

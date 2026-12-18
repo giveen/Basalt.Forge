@@ -122,6 +122,55 @@ pub struct RunRecord {
     pub report_path: String,
 }
 
+fn recover_records(bytes: &[u8]) -> Vec<RunRecord> {
+    if let Ok(values) = serde_json::from_slice::<Vec<serde_json::Value>>(bytes) {
+        return values
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<RunRecord>(v).ok())
+            .filter(|r| !r.id.is_empty())
+            .collect();
+    }
+    // A truncated array is not valid JSON. Recover each complete object.
+    let mut records = Vec::new();
+    let mut depth = 0usize;
+    let mut start = None;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => {
+                if depth == 0 {
+                    start = Some(index);
+                }
+                depth += 1;
+            }
+            b'}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0
+                    && let Some(begin) = start.take()
+                    && let Ok(record) = serde_json::from_slice::<RunRecord>(&bytes[begin..=index])
+                    && !record.id.is_empty()
+                {
+                    records.push(record);
+                }
+            }
+            _ => {}
+        }
+    }
+    records
+}
+
 fn read_history(path: &Path) -> (Vec<RunRecord>, Option<String>) {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
@@ -134,12 +183,7 @@ fn read_history(path: &Path) -> (Vec<RunRecord>, Option<String>) {
             "Some history entries could not be read from {}. Forge will back up the index before the next change.",
             path.display()
         ));
-        serde_json::from_slice::<Vec<serde_json::Value>>(&bytes)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|v| serde_json::from_value::<RunRecord>(v).ok())
-            .filter(|r| !r.id.is_empty())
-            .collect()
+        recover_records(&bytes)
     });
     let mut interrupted = false;
     for record in &mut records {
@@ -281,9 +325,9 @@ pub fn upsert_in(records: &mut Vec<RunRecord>, record: RunRecord) {
     records.sort_by(|a, b| b.updated.cmp(&a.updated));
 }
 
-pub fn upsert_recent(records: &mut Vec<RunRecord>, record: RunRecord) {
+pub fn upsert_recent(records: &mut Vec<RunRecord>, record: RunRecord) -> bool {
     upsert_in(records, record);
-    let _ = save_recent(records);
+    save_recent(records).is_ok()
 }
 
 pub fn grouped_number(n: u64) -> String {
@@ -526,6 +570,20 @@ mod tests {
                 .flatten()
                 .any(|f| fs::read(f.path()).unwrap() == original)
         );
+    }
+
+    #[test]
+    fn truncated_history_recovers_complete_entries() {
+        let temp = Temp::new("truncated");
+        let path = temp.path().join("recent-runs.json");
+        let original = br#"[{"id":"first","status":"done","detail":"brace } and \"quote\""},{"id":"second","status":"done"},{"id":"cut"#;
+        fs::write(&path, original).unwrap();
+        let (rows, notice) = read_history(&path);
+        assert!(notice.is_some());
+        let ids = rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, vec!["first", "second"]);
+        assert_eq!(rows[0].detail, "brace } and \"quote\"");
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
 
     #[test]

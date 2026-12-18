@@ -949,6 +949,19 @@ class MeasurementTests(unittest.TestCase):
         self.assertIn("How to read the measurements", doc)
         self.assertIn("Measurements and notes", self.render_report([dict(row, anomalies=["Noisy"])]))
 
+    def test_report_uses_multi_user_label_and_shows_retry_reason(self) -> None:
+        row = trial("t2", tg=50.0, pp=0.0, ctx=65536, config={"kv": "int8"})
+        row.update(use_case="multi-user", fixtures="conversation",
+                   retry_reason="Re-measuring t1 as t2. Throughput varied by 40%.")
+        doc = self.render_report([row])
+        self.assertIn("Multi-user · Conversation prompts", doc)
+        self.assertIn("Re-measuring t1 as t2. Throughput varied by 40%.", doc)
+        missing = trial("t3", tg=50.0, pp=0.0, ctx=65536, config={"kv": "int8"})
+        missing.update(use_case="multi-user")
+        doc = self.render_report([missing])
+        self.assertNotIn("— prompts", doc)
+        self.assertIn("Multi-user", doc)
+
     def test_report_rejected_trials_have_no_rates_and_escape_text(self):
         rows = []
         for status in ("ERROR", "SKIP_PRED"):
@@ -1203,6 +1216,31 @@ class ReportAndSelectionTests(unittest.TestCase):
         self.assertEqual(picks["max_context"]["trial_id"], "long")
         empty = select_picks([trial("bad", status="ERROR")], metric_key="tg_tps")
         self.assertEqual(empty, {"fastest": None, "balanced": None, "max_context": None})
+
+    def test_select_picks_prefers_clean_remeasurement_of_same_config(self) -> None:
+        flagged = trial("flagged", tg=200.0, ctx=16384, config={"kv": "int8"})
+        flagged["anomalies"] = ["Throughput varied by 40%."]
+        clean = trial("clean", tg=180.0, ctx=16384, config={"kv": "int8"})
+        other = trial("other-flagged", tg=150.0, ctx=8192, config={"kv": "fp16"})
+        other["anomalies"] = ["Noisy"]
+        only = trial("only-flagged", tg=100.0, ctx=32768, config={"kv": "fp8"})
+        only["anomalies"] = ["Noisy"]
+        picks = select_picks([flagged, clean, other, only], metric_key="tg_tps")
+        self.assertEqual(picks["fastest"]["trial_id"], "clean")
+        self.assertEqual(picks["balanced"]["trial_id"], "clean")
+        self.assertEqual(picks["max_context"]["trial_id"], "only-flagged")
+
+    def test_select_picks_keeps_flagged_trial_when_clean_duplicate_has_no_score(self) -> None:
+        flagged = trial("flagged", tg=200.0, ctx=16384, config={"kv": "int8"})
+        flagged["anomalies"] = ["Noisy"]
+        zero = trial("zero", tg=0.0, ctx=16384, config={"kv": "int8"})
+        picks = select_picks([flagged, zero], metric_key="tg_tps")
+        self.assertEqual(picks["fastest"]["trial_id"], "flagged")
+        flagged_string = trial("flagged-string", tg=200.0, ctx=16384, config={"kv": "fp8"})
+        flagged_string["anomalies"] = "Noisy"
+        clean = trial("clean", tg=180.0, ctx=16384, config={"kv": "fp8"})
+        picks = select_picks([flagged_string, clean], metric_key="tg_tps")
+        self.assertEqual(picks["fastest"]["trial_id"], "clean")
 
     def test_baseline_helpers(self) -> None:
         self.assertEqual(_norm_slug("Qwen3.8-Flash-Next"), "qwen38flashnext")

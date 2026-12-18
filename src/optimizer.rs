@@ -721,6 +721,7 @@ pub fn resume_args(request: &RunRequest) -> Result<Vec<String>, String> {
 pub struct LiveTrial {
     pub earlier: bool,
     pub retry: Option<String>,
+    pub anomalies: bool,
     pub id: String,
     pub status: String,
     pub tg: f64,
@@ -759,29 +760,39 @@ pub fn ledger_results(path: &Path, previous_bytes: u64) -> Vec<Value> {
     rows
 }
 
+fn live_trial_from_row(row: &Value, earlier: bool) -> LiveTrial {
+    LiveTrial {
+        earlier,
+        retry: row["retry_reason"].as_str().map(str::to_owned),
+        anomalies: has_anomalies(row),
+        id: row["trial_id"].as_str().unwrap_or_default().into(),
+        status: row["status"].as_str().unwrap_or_default().into(),
+        tg: rate_of(row, "tg_tps"),
+        aggregate: row["agg_tps"].as_f64(),
+        pp: rate_of(row, "pp_tps"),
+        ctx: context_of(row),
+        elapsed: rate_of(row, "elapsed_s") as u64,
+        started_at: None,
+        stage: None,
+        depths: serde_json::from_value(row["pp_by_depth"].clone()).unwrap_or_default(),
+        ttft_ms: ttft_ms_of(row),
+        error: row["error"].as_str().map(str::to_owned),
+    }
+}
+
 pub fn prior_trials(path: &Path, boundary: u64) -> Vec<LiveTrial> {
     ledger_results(path, boundary)
         .into_iter()
-        .map(|row| LiveTrial {
-            earlier: row["earlier"] == true,
-            retry: row["retry_reason"].as_str().map(str::to_owned),
-            id: row["trial_id"].as_str().unwrap_or_default().into(),
-            status: row["status"].as_str().unwrap_or_default().into(),
-            tg: rate_of(&row, "tg_tps"),
-            aggregate: row["agg_tps"].as_f64(),
-            pp: rate_of(&row, "pp_tps"),
-            ctx: context_of(&row),
-            elapsed: rate_of(&row, "elapsed_s") as u64,
-            started_at: None,
-            stage: None,
-            depths: serde_json::from_value(row["pp_by_depth"].clone()).unwrap_or_default(),
-            ttft_ms: ttft_ms_of(&row),
-            error: row["error"].as_str().map(str::to_owned),
+        .map(|row| {
+            let earlier = row["earlier"] == true;
+            live_trial_from_row(&row, earlier)
         })
         .collect()
 }
 
-pub fn pending_trials(path: &Path, offset: &mut u64) -> Vec<LiveTrial> {
+/// Read new complete ledger lines. PENDING rows start a running trial.
+/// RESULT rows carry the final status and measurement warnings.
+pub fn live_trial_updates(path: &Path, offset: &mut u64) -> Vec<LiveTrial> {
     use std::io::{BufRead, BufReader, Seek, SeekFrom};
     let mut trials = Vec::new();
     let Ok(mut file) = fs::File::open(path) else {
@@ -797,17 +808,23 @@ pub fn pending_trials(path: &Path, offset: &mut u64) -> Vec<LiveTrial> {
             break;
         }
         *offset += n as u64;
-        if let Ok(row) = serde_json::from_slice::<Value>(&line)
-            && row["event"] == "PENDING"
-            && let Some(id) = row["trial_id"].as_str()
-        {
-            let ctx = row["config"]["max_context"].as_u64().unwrap_or_default();
-            if let Some(mut trial) =
-                parse_trial_line(&format!("[{id}] RUNNING tg=0 pp=0 ctx={ctx} (0s)"))
+        if let Ok(row) = serde_json::from_slice::<Value>(&line) {
+            if row["event"] == "PENDING"
+                && let Some(id) = row["trial_id"].as_str()
             {
-                trial.started_at = Some(std::time::Instant::now());
-                trial.retry = row["retry_reason"].as_str().map(str::to_owned);
-                trials.push(trial);
+                let ctx = row["config"]["max_context"].as_u64().unwrap_or_default();
+                if let Some(mut trial) =
+                    parse_trial_line(&format!("[{id}] RUNNING tg=0 pp=0 ctx={ctx} (0s)"))
+                {
+                    trial.started_at = Some(std::time::Instant::now());
+                    trial.retry = row["retry_reason"].as_str().map(str::to_owned);
+                    trials.push(trial);
+                }
+            } else if row["event"] == "RESULT"
+                && row["trial_id"].is_string()
+                && row["status"].is_string()
+            {
+                trials.push(live_trial_from_row(&row, false));
             }
         }
         line.clear();
@@ -826,6 +843,7 @@ pub fn parse_trial_line(line: &str) -> Option<LiveTrial> {
     Some(LiveTrial {
         earlier: false,
         retry: None,
+        anomalies: false,
         id: caps.get(1)?.as_str().to_string(),
         status: caps.get(2)?.as_str().to_string(),
         tg: caps.get(3)?.as_str().parse().ok()?,
@@ -912,12 +930,46 @@ fn value_u64(v: &Value, key: &str) -> u64 {
     v.get(key).and_then(|x| x.as_u64()).unwrap_or(0)
 }
 
+pub fn has_anomalies(trial: &Value) -> bool {
+    match trial.get("anomalies") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(v)) => *v,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+    }
+}
+
+fn config_signature(trial: &Value) -> Option<String> {
+    let cfg = trial.get("config")?.as_object()?;
+    let mut entries = cfg
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<Vec<_>>();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    serde_json::to_string(&entries).ok()
+}
+
 pub fn select_picks(trials: &[Value], metric: &str) -> Picks {
-    let ok: Vec<&Value> = trials
+    let ok_trials: Vec<(&Value, Option<String>)> = trials
         .iter()
         .filter(|t| {
             t.get("status").and_then(|s| s.as_str()) == Some("OK") && value_f64(t, metric) > 0.0
         })
+        .map(|t| (t, config_signature(t)))
+        .collect();
+    let clean_configs: std::collections::HashSet<String> = ok_trials
+        .iter()
+        .filter(|(t, _)| !has_anomalies(t))
+        .filter_map(|(_, sig)| sig.clone())
+        .collect();
+    let ok: Vec<&Value> = ok_trials
+        .iter()
+        .filter(|(t, sig)| {
+            !has_anomalies(t) || sig.as_ref().is_none_or(|sig| !clean_configs.contains(sig))
+        })
+        .map(|(t, _)| *t)
         .collect();
     if ok.is_empty() {
         return Picks::default();
@@ -1753,7 +1805,9 @@ mod tests {
         let path = temp.path().join("trials.jsonl");
         let old = concat!(
             "{bad}\n",
-            r#"{"event":"RESULT","trial_id":"t001","status":"OK","agg_tps":217.2,"context":16384}"#,
+            r#"{"event":"RESULT","trial_id":"t001","status":"OK","agg_tps":217.2,"context":16384,"anomalies":["Throughput varied by 40%."]}"#,
+            "\n",
+            r#"{"event":"RESULT","trial_id":"t004","status":"OK","agg_tps":200.0,"context":8192}"#,
             "\n",
             r#"{"event":"PENDING","trial_id":"t002"}"#,
             "\n"
@@ -1761,10 +1815,12 @@ mod tests {
         fs::write(&path, old).unwrap();
         let offset = old.len() as u64;
         let trials = prior_trials(&path, offset);
-        assert_eq!(trials.len(), 1);
+        assert_eq!(trials.len(), 2);
         assert!(trials[0].earlier);
+        assert!(trials[0].anomalies);
         assert_eq!(trials[0].aggregate, Some(217.2));
         assert_eq!(trials[0].ctx, 16384);
+        assert!(!trials[1].anomalies);
         fs::write(
             &path,
             format!(r#"{old}{{"event":"RESULT","trial_id":"t003","status":"OK"}}"#),
@@ -1772,7 +1828,67 @@ mod tests {
         .unwrap();
         let rows = ledger_results(&path, offset);
         assert_eq!(rows[0]["earlier"], true);
-        assert_eq!(rows[1]["earlier"], false);
+        assert_eq!(rows[1]["earlier"], true);
+        assert_eq!(rows[2]["earlier"], false);
+    }
+
+    #[test]
+    fn picks_prefer_a_clean_remeasurement_of_the_same_config() {
+        let trials = vec![
+            json!({"trial_id": "flagged", "status": "OK", "tg_tps": 200.0, "context": 16384,
+                   "config": {"kv": "int8"}, "anomalies": ["Throughput varied by 40%."]}),
+            json!({"trial_id": "clean", "status": "OK", "tg_tps": 180.0, "context": 16384,
+                   "config": {"kv": "int8"}}),
+            json!({"trial_id": "other-flagged", "status": "OK", "tg_tps": 150.0, "context": 8192,
+                   "config": {"kv": "fp16"}, "anomalies": ["Noisy"]}),
+            json!({"trial_id": "only-flagged", "status": "OK", "tg_tps": 100.0, "context": 32768,
+                   "config": {"kv": "fp8"}, "anomalies": ["Noisy"]}),
+        ];
+        let picks = select_picks(&trials, "tg_tps");
+        assert_eq!(picks.fastest.unwrap()["trial_id"], "clean");
+        assert_eq!(picks.balanced.unwrap()["trial_id"], "clean");
+        assert_eq!(picks.max_context.unwrap()["trial_id"], "only-flagged");
+
+        // A clean duplicate with no positive metric does not displace a flagged trial.
+        let zero = vec![
+            json!({"trial_id": "flagged", "status": "OK", "tg_tps": 200.0, "context": 16384,
+                   "config": {"kv": "int8"}, "anomalies": ["Noisy"]}),
+            json!({"trial_id": "zero", "status": "OK", "tg_tps": 0.0, "context": 16384,
+                   "config": {"kv": "int8"}}),
+        ];
+        assert_eq!(
+            select_picks(&zero, "tg_tps").fastest.unwrap()["trial_id"],
+            "flagged"
+        );
+
+        // A malformed truthy anomalies value still counts as a warning.
+        let malformed = vec![
+            json!({"trial_id": "flagged", "status": "OK", "tg_tps": 200.0, "context": 16384,
+                   "config": {"kv": "int8"}, "anomalies": "Noisy"}),
+            json!({"trial_id": "clean", "status": "OK", "tg_tps": 180.0, "context": 16384,
+                   "config": {"kv": "int8"}}),
+        ];
+        assert_eq!(
+            select_picks(&malformed, "tg_tps").fastest.unwrap()["trial_id"],
+            "clean"
+        );
+    }
+
+    #[test]
+    fn live_updates_include_final_status_and_anomalies() {
+        let temp = Temp::new("live-result");
+        let path = temp.path().join("trials.jsonl");
+        let row = json!({
+            "event": "RESULT", "trial_id": "t003", "status": "OK", "tg_tps": 100.0,
+            "context": 16384, "anomalies": ["Throughput varied by 40%."]
+        });
+        fs::write(&path, format!("{row}\n")).unwrap();
+        let mut offset = 0;
+        let trials = live_trial_updates(&path, &mut offset);
+        assert_eq!(trials.len(), 1);
+        assert_eq!(trials[0].status, "OK");
+        assert!(trials[0].anomalies);
+        assert!(!trials[0].earlier);
     }
 
     #[test]
@@ -1785,7 +1901,7 @@ mod tests {
         )
         .unwrap();
         let mut offset = 0;
-        assert_eq!(pending_trials(&path, &mut offset)[0].id, "t003");
+        assert_eq!(live_trial_updates(&path, &mut offset)[0].id, "t003");
         assert_eq!(offset, fs::metadata(path).unwrap().len());
     }
 
@@ -1808,13 +1924,13 @@ mod tests {
             serde_json::json!({"event":"PENDING","trial_id":"t002","config":{"max_context":32768}})
         )
         .unwrap();
-        assert!(pending_trials(&path, &mut offset).is_empty());
+        assert!(live_trial_updates(&path, &mut offset).is_empty());
         writeln!(f).unwrap();
-        let rows = pending_trials(&path, &mut offset);
+        let rows = live_trial_updates(&path, &mut offset);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, "t002");
         assert_eq!(rows[0].ctx, 32768);
-        assert!(pending_trials(&path, &mut offset).is_empty());
+        assert!(live_trial_updates(&path, &mut offset).is_empty());
     }
 
     #[test]

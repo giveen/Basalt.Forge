@@ -91,12 +91,20 @@ impl Forge {
 
         let trial_count = run.live_trials.len();
         let server = crate::optimizer::metric_key(&run.request.goal) == "agg_tps";
-        let best_total = run
+        let mut best_tg = 0.0_f64;
+        let mut best_pp = 0.0_f64;
+        let mut max_ctx = 0_u64;
+        let mut best_total = 0.0_f64;
+        for trial in run
             .live_trials
             .iter()
-            .filter(|t| t.status == "OK")
-            .filter_map(|t| t.aggregate)
-            .fold(0.0, f64::max);
+            .filter(|t| t.status == "OK" && !t.anomalies)
+        {
+            best_tg = best_tg.max(trial.tg);
+            best_pp = best_pp.max(trial.pp);
+            max_ctx = max_ctx.max(trial.ctx);
+            best_total = best_total.max(trial.aggregate.unwrap_or(0.0));
+        }
         let stats = row()
             .w_full()
             .flex_wrap()
@@ -121,8 +129,8 @@ impl Forge {
                 } else {
                     "Best decode"
                 },
-                if run.best_tg > 0.0 {
-                    format!("{:.1} t/s", run.best_tg)
+                if best_tg > 0.0 {
+                    format!("{:.1} t/s", best_tg)
                 } else {
                     "—".into()
                 },
@@ -132,8 +140,8 @@ impl Forge {
                 if server { "Best total" } else { "Best prefill" },
                 if server && best_total > 0. {
                     format!("{best_total:.1} t/s")
-                } else if !server && run.best_pp > 0.0 {
-                    format!("{:.1} t/s", run.best_pp)
+                } else if !server && best_pp > 0.0 {
+                    format!("{:.1} t/s", best_pp)
                 } else {
                     "—".into()
                 },
@@ -141,8 +149,8 @@ impl Forge {
             ))
             .child(stat_card(
                 "Max context",
-                if run.max_ctx > 0 {
-                    fmt_ctx(run.max_ctx)
+                if max_ctx > 0 {
+                    fmt_ctx(max_ctx)
                 } else {
                     "—".into()
                 },
@@ -263,10 +271,19 @@ impl Forge {
                         ),
                 );
                 if trial.earlier {
-                    table = table.child(label(format!("{} · Before resume", trial.id), 12., SOFT));
+                    table = table.child(
+                        label(format!("{} · Before resume", trial.id), 12., SOFT).px(px(6.)),
+                    );
                 }
                 if let Some(reason) = &trial.retry {
-                    table = table.child(label(reason.clone(), 12., AMBER).w_full());
+                    table = table.child(label(reason.clone(), 12., AMBER).w_full().px(px(6.)));
+                }
+                if trial.anomalies {
+                    table = table.child(
+                        label(format!("{} · Measurement warning", trial.id), 12., AMBER)
+                            .w_full()
+                            .px(px(6.)),
+                    );
                 }
                 if let Some(error) = &trial.error {
                     let copied = error.clone();

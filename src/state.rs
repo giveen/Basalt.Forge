@@ -76,9 +76,6 @@ pub struct ActiveRun {
     pub started: Instant,
     pub live_trials: Vec<LiveTrial>,
     pub log: Vec<LogLine>,
-    pub best_tg: f64,
-    pub best_pp: f64,
-    pub max_ctx: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -97,7 +94,7 @@ pub struct Notice {
 }
 
 pub enum AppEvent {
-    PendingTrial {
+    TrialUpdate {
         run_id: String,
         trial: LiveTrial,
     },

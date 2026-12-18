@@ -18,12 +18,21 @@ def _serve_cmd(engine_bin: str, model_path: str, cfg: dict[str, Any], probe: Pro
     return " ".join([engine_bin, "serve", model_path, *flags])
 
 
+def _config_signature(trial: dict[str, Any]) -> str | None:
+    cfg = trial.get("config")
+    return json.dumps(cfg, sort_keys=True, separators=(",", ":")) if isinstance(cfg, dict) else None
+
+
 def select_picks(
     trials: list[dict[str, Any]],
     metric_key: str = "tg_tps",
     balanced_ctx_floor: int = 8192,
 ) -> dict[str, dict[str, Any] | None]:
-    ok = [t for t in trials if t.get("status") == "OK" and float(t.get(metric_key, 0) or 0) > 0]
+    ok = [(t, _config_signature(t)) for t in trials
+          if t.get("status") == "OK" and float(t.get(metric_key, 0) or 0) > 0]
+    clean = {sig for t, sig in ok if not t.get("anomalies") and sig is not None}
+    ok = [t for t, sig in ok
+          if not t.get("anomalies") or sig is None or sig not in clean]
     if not ok:
         return {"fastest": None, "balanced": None, "max_context": None}
 
@@ -276,11 +285,15 @@ def write_html_report(
             selected = t
         spill = f"{t['spill_bytes'] / 1024**3:.1f}" if t.get("spill_bytes") else "—"
         disk_cell = f"<td>{spill}</td>" if show_spill else ""
-        fixtures = " · ".join(fixture_labels.get(f, f) for f in str(t.get("fixtures", "—")).split(","))
+        raw_fixtures = str(t.get("fixtures") or "").strip()
+        fixtures = (" · ".join(fixture_labels.get(f, f) for f in raw_fixtures.split(","))
+                    if raw_fixtures else "—")
         if t.get("use_case") in ("agents", "multi-user"):
-            goal_label = "Multiple agents" if t["use_case"] == "agents" else "Multiple users"
-            fixtures = f"{goal_label} · {fixtures} prompts"
+            goal_label = "Multiple agents" if t["use_case"] == "agents" else "Multi-user"
+            fixtures = f"{goal_label} · {fixtures} prompts" if raw_fixtures else goal_label
         notes = [*t.get("anomalies", [])]
+        if t.get("retry_reason"):
+            notes.append(str(t["retry_reason"]))
         if t.get("refinement"):
             notes.append(f"Changed {t['refinement']['factor']} from trial {t['refinement']['from']}.")
         if t.get("reference"):

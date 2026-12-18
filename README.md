@@ -132,6 +132,7 @@ The folder contains:
 - `recent-runs.json`: run history.
 - `runs/`: one folder per run.
 - `optimizer/`: extracted built-in optimizer files.
+- `forge.lock`: single-instance lock file.
 
 ## Usage
 
@@ -203,7 +204,7 @@ The optimizer CLI accepts `--quick --use-case single --compare-config /path/to/p
 
 **Longest tested** compares successful benchmark trials. A single trial can also win Fastest and Balanced. Forge shows that trial once. For a longer serving context, choose the Max context goal and check the saved limit after benchmarking.
 
-Confidence is a heuristic. Clean measurements start at Medium. Three valid repetitions or a successful early stop with corroborating community data can raise it to High. A warning lowers it to Low. Forge flags missing or inconsistent measurements, throughput spread above 15%, large GPU clock changes and possible RAM spill. The HTML report lists individual trial warnings.
+Confidence is a heuristic. Clean measurements start at Medium. Three valid repetitions or a successful early stop with corroborating community data can raise it to High. A warning lowers it to Low. Forge flags missing or inconsistent measurements, throughput spread above 15%, large GPU clock changes and possible RAM spill. The HTML report lists individual trial warnings and retry reasons.
 
 Spread is the fastest rate minus the slowest, divided by the median. Forge rounds the percentage to one decimal place for both retry decisions and warnings. For variable server trials with at least three scored batches, the warning also shows the first batch and the spread of the remaining batches. The first batch still counts toward the score. Diagnostic replay is excluded.
 
@@ -241,7 +242,7 @@ The **Run summary** shows **Install**, **Model**, **Goal**, **Mode**, **Depth**,
 
 For **Run optimizer**, Forge opens **Run the optimizer?** with **Cancel** and **Run optimizer** before it starts because the optimizer uses the GPU heavily. The **Running optimizer** page (sidebar **Current run**) shows **Elapsed**, **Trials**, **Best decode**, **Best prefill**, **Max context**, the **Trials** table (with **TTFT** for server trials), and **Output**.
 
-Select **Stop run** and confirm to stop the benchmark. Open **Profiles & runs → Details** to review completed trials, or select **Resume** to continue. Forge marks older measurements **Before resume** and explains when an unstable result needs another measurement. Total elapsed time adds recorded sessions and excludes pauses.
+Select **Stop run** and confirm to stop the benchmark. Open **Profiles & runs → Details** to review completed trials, or select **Resume** to continue. Forge marks older measurements **Before resume** and explains when an unstable result needs another measurement. Total elapsed time adds recorded sessions and excludes pauses. For a stopped run, **Details** shows the trials saved in the ledger and display-only picks for the last goal.
 
 ### 7. Profiles & runs
 
@@ -259,7 +260,7 @@ Runs are grouped by model path, most recent first. Forge initially shows five ru
 
 If the history index is damaged, Forge shows any entries it can recover and saves the original index as a timestamped `.bak` file before replacing it. This leaves the individual run folders intact.
 
-**Delete** opens a confirmation for one entry. **Remove from history** keeps its files on disk. **Move to Trash** also removes the run folder, including any saved profile, report and logs. Update commands that point to that profile before moving it. Forge leaves the model pack alone. If the folder is missing, contains extra files or cannot be verified, only history removal is available.
+**Delete** opens a confirmation for one entry. **Remove from history** keeps its files on disk. **Move to Trash** also removes the run folder, including any saved profile, report and logs. Update commands that point to that profile before moving it. Forge leaves the model pack alone. If the folder is missing, contains extra files (including leftover temporary files) or cannot be verified, only history removal is available.
 
 ### 8. Settings
 

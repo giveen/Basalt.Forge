@@ -314,7 +314,7 @@ impl Forge {
             .h(px(30.))
             .px(px(10.))
             .text_size(px(12.));
-        let mut actions = row().flex_none().gap(px(6.));
+        let mut actions = row().flex_none().gap(px(6.)).flex_wrap();
         if record.status == "done" && record.mode != "plan" && !record.config_path.is_empty() {
             let tip_text = record.config_path.clone();
             let copy_path = record.config_path.clone();
@@ -386,7 +386,7 @@ impl Forge {
                         .child(icon_box)
                         .child(info_col),
                 )
-                .child(row().w_full().justify_end().child(actions))
+                .child(actions.w_full().justify_end())
         } else {
             panel().gap(px(0.)).p(px(12.)).child(
                 row()

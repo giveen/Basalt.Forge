@@ -529,6 +529,7 @@ fn speed_comparison(winner: &Value, trials: &[Value], metric: &str) -> Option<St
             t["status"] == "OK"
                 && t["trial_id"] != winner["trial_id"]
                 && t["fixtures"] == winner["fixtures"]
+                && !crate::optimizer::has_anomalies(t)
         })
         .map(|t| rate_of(t, metric))
         .fold(0., f64::max);
@@ -548,6 +549,17 @@ fn speed_comparison(winner: &Value, trials: &[Value], metric: &str) -> Option<St
             (1. - rate / other) * 100.
         )
     })
+}
+
+fn pick_title(title: &str, single_context: bool) -> String {
+    if !single_context {
+        return title.to_owned();
+    }
+    title
+        .split(" · ")
+        .filter(|part| *part != "Longest tested")
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 fn profile_summary(
@@ -620,12 +632,10 @@ fn profile_summary(
             .gap(px(8.))
             .child(status_pill("Saved", GREEN));
         if let Some((title, _, _)) = cards.iter().find(|(_, t, _)| *t == trial) {
-            let title = if single_context {
-                title.replace(" · Longest tested", "")
-            } else {
-                title.clone()
-            };
-            badges = badges.child(label(title, 13., FG).font_family("BasaltMedium"));
+            let title = pick_title(title, single_context);
+            if !title.is_empty() {
+                badges = badges.child(label(title, 13., FG).font_family("BasaltMedium"));
+            }
         }
         let source = if info.as_ref().is_some_and(|i| i.cached) || trial["cached"] == true {
             "Cached measurement"
@@ -720,24 +730,40 @@ fn profile_summary(
     } else if goal == "auto" {
         card = card.child(label("Auto saves the longest successful context if it reaches at least 97% of the balanced pick’s throughput. Otherwise it saves the balanced pick.", 12., MUTED));
     }
+    let picked_warning = !saved
+        && [&picks.fastest, &picks.balanced, &picks.max_context]
+            .into_iter()
+            .flatten()
+            .any(crate::optimizer::has_anomalies);
+    if picked_warning {
+        card = card.child(label(
+            "Some picks have measurement warnings. Check the trial table.",
+            12.,
+            AMBER,
+        ));
+    }
     for (title, trial, _) in cards {
         if Some(trial) == winner {
             continue;
         }
+        let title = pick_title(&title, single_context);
         let rates = speed_metrics(trial, metric)
             .map(|(name, speed)| format!("{name} {speed}"))
             .join("   ·   ");
-        card = card.child(
-            col()
-                .w_full()
-                .border_t_1()
-                .border_color(rgba(BORDER))
-                .pt(px(9.))
-                .gap(px(4.))
-                .child(label(title, 13., FG).font_family("BasaltSemibold"))
-                .child(mono(rates, 12., SOFT))
-                .child(mono(config_brief(trial), 11., MUTED)),
-        );
+        let mut entry = col()
+            .w_full()
+            .border_t_1()
+            .border_color(rgba(BORDER))
+            .pt(px(9.))
+            .gap(px(4.));
+        if !title.is_empty() {
+            entry = entry.child(label(title, 13., FG).font_family("BasaltSemibold"));
+        }
+        card = card.child(entry.child(mono(rates, 12., SOFT)).child(mono(
+            config_brief(trial),
+            11.,
+            MUTED,
+        )));
     }
     Some(card)
 }
@@ -1049,10 +1075,28 @@ impl Forge {
                 cx.notify();
             }));
             if trial["earlier"] == true {
-                table = table.child(label(format!("{id} · Before resume"), 12., SOFT));
+                table = table.child(label(format!("{id} · Before resume"), 12., SOFT).px(px(6.)));
             }
             if let Some(reason) = trial["retry_reason"].as_str() {
-                table = table.child(label(reason.to_owned(), 12., AMBER).w_full());
+                table = table.child(label(reason.to_owned(), 12., AMBER).w_full().px(px(6.)));
+            }
+            if crate::optimizer::has_anomalies(trial) {
+                let text = trial["anomalies"]
+                    .as_array()
+                    .map(|notes| {
+                        notes
+                            .iter()
+                            .filter_map(|value| value.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    })
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| "Measurement warning".into());
+                table = table.child(
+                    label(format!("{id} · {text}"), 12., AMBER)
+                        .w_full()
+                        .px(px(6.)),
+                );
             }
             if let Some(bytes) = trial["spill_bytes"].as_u64().filter(|n| *n > 0) {
                 table = table.child(label(
@@ -1211,7 +1255,7 @@ impl Forge {
         };
         let profile_path = res.config_path.as_ref().filter(|_| res.status == "done");
         let can_verify = profile_path.is_some_and(|path| path.is_file()) && res.request.is_some();
-        let verifying = self.s.verify.as_ref().is_some_and(|verify| verify.running);
+        let verifying = self.verify_running();
         let mut header_actions = row().gap(px(8.));
         if mode == Mode::Plan
             && res.status == "done"
@@ -1422,9 +1466,23 @@ impl Forge {
                 let (metric, trials) = groups.last().map_or(("tg_tps", &[][..]), |(uc, trials)| {
                     (metric_key(uc), trials.as_slice())
                 });
-                if let Some(summary) =
-                    profile_summary(res, trials, metric, profile_path.is_some(), &goal)
-                {
+                let mut summary =
+                    profile_summary(res, trials, metric, profile_path.is_some(), &goal);
+                if summary.is_none() {
+                    // A stopped run has no summary. Show display-only picks from the ledger.
+                    let mut merged = groups.clone();
+                    include_history(&mut merged, &res.ledger);
+                    if let Some((uc, trials)) = merged.last() {
+                        summary = profile_summary(
+                            res,
+                            trials,
+                            metric_key(uc),
+                            profile_path.is_some(),
+                            &goal,
+                        );
+                    }
+                }
+                if let Some(summary) = summary {
                     body = body.child(summary);
                 }
 
@@ -1704,7 +1762,7 @@ impl Forge {
                                     workload_label(&doc["fixtures"])
                                 ),
                                 Some("multi-user") => format!(
-                                    "Multiple users · {} prompts",
+                                    "Multi-user · {} prompts",
                                     workload_label(&doc["fixtures"])
                                 ),
                                 _ => workload_label(&doc["fixtures"]),
@@ -2180,6 +2238,32 @@ mod tests {
         assert_eq!(
             super::speed_comparison(&new, &groups[0].1, "agg_tps").unwrap(),
             "The saved profile was 5.0% faster than the next fastest profile."
+        );
+    }
+
+    #[test]
+    fn speed_comparison_ignores_anomalous_trials() {
+        let winner = json!({"trial_id":"t1","status":"OK","fixtures":"conv","tg_tps":200.0});
+        let flagged = json!({"trial_id":"t2","status":"OK","fixtures":"conv","tg_tps":300.0,"anomalies":["Noisy"]});
+        let clean = json!({"trial_id":"t3","status":"OK","fixtures":"conv","tg_tps":180.0});
+        assert_eq!(
+            super::speed_comparison(&winner, &[winner.clone(), flagged.clone(), clean], "tg_tps")
+                .as_deref(),
+            Some("The saved profile was 11.1% faster than the next fastest profile.")
+        );
+        assert!(super::speed_comparison(&winner, &[winner.clone(), flagged], "tg_tps").is_none());
+    }
+
+    #[test]
+    fn single_context_titles_drop_longest_tested() {
+        assert_eq!(
+            super::pick_title("Fastest · Longest tested", true),
+            "Fastest"
+        );
+        assert_eq!(super::pick_title("Longest tested", true), "");
+        assert_eq!(
+            super::pick_title("Fastest · Longest tested", false),
+            "Fastest · Longest tested"
         );
     }
 
