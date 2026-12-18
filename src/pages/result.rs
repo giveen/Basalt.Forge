@@ -153,7 +153,7 @@ fn baseline_lines(baseline: &Value) -> Vec<String> {
             "{rows} community runs · expected decode {:.1} t/s",
             expected
         ));
-        lines.push("Community results may use different prompts, quantization and settings. They are a reference, not a direct comparison.".into());
+        lines.push("Expected decode comes from community runs, while Forge measures its own conversation prompt. Quantization, KV settings and prompts may differ; match percentage describes hardware and quantization similarity, not a speed guarantee.".into());
     }
     if let Some(top) = baseline["top_matches"].as_array().and_then(|a| a.first()) {
         let submitter = top["submitter"].as_str().unwrap_or("Unknown");
@@ -472,10 +472,19 @@ impl Forge {
         cx: &Context<Self>,
     ) -> Div {
         let metric = metric_key(&use_case);
-        let mut group = panel().child(section_title(
-            format!("Goal: {use_case}"),
-            "Trials recorded for this goal.",
-        ));
+        let heading = if use_case == "single"
+            && self
+                .s
+                .result
+                .as_ref()
+                .and_then(|r| r.request.as_ref())
+                .is_some_and(|r| r.goal == "auto")
+        {
+            "Auto · single-stream trials".to_string()
+        } else {
+            format!("Goal: {use_case}")
+        };
+        let mut group = panel().child(section_title(heading, "Trials recorded for this goal."));
         if trials.is_empty() {
             return group.child(label("No trials were recorded for this goal.", 13., MUTED));
         }
@@ -513,7 +522,9 @@ impl Forge {
             let status = trial["status"].as_str().unwrap_or("—").to_string();
             let status_color = if status == "OK" { GREEN } else { AMBER };
             let rate = rate_of(trial, metric);
-            let rate_text = if metric == "agg_tps" {
+            let rate_text = if status != "OK" {
+                "—".to_string()
+            } else if metric == "agg_tps" {
                 format!("{rate:.1} agg")
             } else {
                 format!("{rate:.1} t/s")
@@ -580,10 +591,22 @@ impl Forge {
                 cx.notify();
             }));
             if let Some(error) = trial["error"].as_str().filter(|s| !s.is_empty()) {
+                let copied = error.to_string();
                 table = table.child(
-                    label(format!("{id} · {error}"), 12., AMBER)
+                    row()
                         .w_full()
-                        .px(px(6.)),
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(6.))
+                        .child(label(format!("{id} · {error}"), 12., AMBER).flex_1())
+                        .child(action(
+                            cx,
+                            SharedString::from(format!(
+                                "trial-error-copy-{group_index}-{row_index}"
+                            )),
+                            secondary_button("Copy error"),
+                            move |ui, _, cx| ui.copy_text(copied.clone(), "Error copied.", cx),
+                        )),
                 );
             }
         }
@@ -624,7 +647,14 @@ impl Forge {
                         22.,
                         FG,
                     ))
-                    .child(label("Decode is measured on a short prompt; it does not represent speed at the full configured context.", 11., MUTED).w_full())
+                    .child(label(
+                        if is_agg {
+                            "Aggregate throughput across streams; each stream may run at a different speed."
+                        } else {
+                            "Decode is measured on a short prompt; it does not represent speed at the full configured context."
+                        },
+                        11., MUTED,
+                    ).w_full())
                     .child(
                         mono(
                             if is_agg {
@@ -1053,17 +1083,29 @@ impl Forge {
                     let recommended = ceiling["recommended_ctx"].as_u64().unwrap_or(0);
                     let at_max = ceiling["at_model_max"].as_bool().unwrap_or(false);
                     let tg = ceiling["tg_tps"].as_f64().unwrap_or(0.0);
-                    facts.push(fact_card(
-                        "Context ceiling",
-                        "The probe checks fit separately. It does not change the saved context.",
-                        vec![format!(
-                            "Ceiling {} tokens{} · with headroom {} tokens · trial decode {:.1} t/s",
-                            crate::pages::run::fmt_ctx(ceiling_ctx),
-                            if at_max { " (model maximum)" } else { "" },
-                            crate::pages::run::fmt_ctx(recommended),
-                            tg
-                        )],
-                    ));
+                    let measured = ceiling["measured"].as_bool().unwrap_or(tg > 0.0);
+                    if measured {
+                        facts.push(fact_card(
+                            "Context ceiling",
+                            "The probe checks fit separately. It does not change the saved context.",
+                            vec![format!(
+                                "Ceiling {} tokens{} · with headroom {} tokens · trial decode {:.1} t/s",
+                                crate::pages::run::fmt_ctx(ceiling_ctx),
+                                if at_max { " (model maximum)" } else { "" },
+                                crate::pages::run::fmt_ctx(recommended),
+                                tg
+                            )],
+                        ));
+                    } else {
+                        facts.push(fact_card(
+                            "Context limit",
+                            "No separate ceiling probe ran.",
+                            vec![format!(
+                                "{} tokens is the configured limit. This separate check did not measure fit or speed there; see the trial rows for measured results.",
+                                crate::pages::run::fmt_ctx(ceiling_ctx)
+                            )],
+                        ));
+                    }
                 }
                 if !facts.is_empty() {
                     body = body.child(

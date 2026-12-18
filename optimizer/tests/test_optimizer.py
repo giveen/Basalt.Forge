@@ -46,6 +46,7 @@ from tools.optimize.drivers import (  # noqa: E402
     _classify_failure,
     clamped_prefill_depths,
     decode_rate,
+    probe_context_ceiling,
     run_bench_trial,
     validate_measurements,
 )
@@ -553,6 +554,25 @@ class QuickComparisonTests(unittest.TestCase):
 
 
 class PrefillClampTests(unittest.TestCase):
+    def test_ceiling_distinguishes_configured_limit_from_measured_fit(self) -> None:
+        machine = make_probe()
+        with patch("tools.optimize.drivers.run_bench_trial") as bench:
+            configured = probe_context_ceiling(
+                "bench", "model", {"kv": "fp16", "max_context": 262144},
+                machine, USE_CASES["max-context"],
+            )
+            bench.assert_not_called()
+        self.assertFalse(configured["measured"])
+        self.assertEqual(configured["ceiling_ctx"], 262144)
+
+        with patch("tools.optimize.drivers.run_bench_trial", return_value={"status": "OK", "tg_tps": 42.0}):
+            measured = probe_context_ceiling(
+                "bench", "model", {"kv": "fp16", "max_context": 65536},
+                machine, USE_CASES["max-context"],
+            )
+        self.assertTrue(measured["measured"])
+        self.assertEqual(measured["tg_tps"], 42.0)
+
     def test_max_context_trial_reserves_prompt_headroom(self) -> None:
         # Regression: 65,536 context previously asked for a 65,024-token
         # prefill, and the bench prompt template pushed it past the slot.

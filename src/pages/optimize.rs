@@ -529,14 +529,20 @@ impl Forge {
                         goal_chip(cx, row_index * 3 + col_index, *goal, form.goal == *goal)
                     }))
             }));
-        if let (Some(model), Some(report)) = (selected, s.report.as_ref())
-            && report.ram_total_mib > 0
-            && model.size > report.ram_total_mib.saturating_mul(1024 * 1024)
-        {
-            model_panel = model_panel.child(label(
-                "This pack is larger than system RAM. Some data may need to stream from disk, so loading and trials can take longer. Available memory and process limits may further constrain the run.",
-                12., AMBER,
-            ).w_full());
+        if let (Some(model), Some(report)) = (selected, s.report.as_ref()) {
+            let limit_mib = report.ram_available_mib;
+            let total_mib = report.ram_total_mib;
+            if total_mib > 0 && model.size > total_mib.saturating_mul(1024 * 1024) {
+                model_panel = model_panel.child(label(
+                    "This pack exceeds system RAM. Experts may stream from disk, so loading and trials can take longer. Default Quick limits retries and stops after a host RAM failure.",
+                    12., AMBER,
+                ).w_full());
+            } else if limit_mib > 0 && model.size > limit_mib.saturating_mul(1024 * 1024) {
+                model_panel = model_panel.child(label(
+                    "This pack exceeds currently available RAM. Other processes or memory limits may force disk streaming and longer trials.",
+                    12., AMBER,
+                ).w_full());
+            }
         }
         let goal_panel = panel()
             .child(section_title(

@@ -719,6 +719,7 @@ def probe_context_ceiling(
             "ceiling_ctx": lo,
             "recommended_ctx": lo,
             "tg_tps": 0.0,
+            "measured": False,
             "at_model_max": (lo >= model_max),
             "config": dict(base_cfg, max_context=lo),
         }
@@ -744,6 +745,7 @@ def probe_context_ceiling(
             "ceiling_ctx": hi,
             "recommended_ctx": hi,
             "tg_tps": float(hi_res.get("tg_tps", 0.0)),
+            "measured": True,
             "at_model_max": (hi >= model_max),
             "config": hi_cfg,
         }
@@ -751,6 +753,7 @@ def probe_context_ceiling(
     floor_ctx = lo
     best_ctx = lo
     best_tg = 0.0
+    best_measured = False
     best_cfg = dict(base_cfg, max_context=lo)
 
     for _ in range(max_steps):
@@ -765,6 +768,7 @@ def probe_context_ceiling(
         if status == "OK":
             best_ctx = mid
             best_tg = float(res.get("tg_tps", 0.0))
+            best_measured = True
             best_cfg = cand
             lo = mid
         elif status == "OOM":
@@ -778,6 +782,7 @@ def probe_context_ceiling(
         "ceiling_ctx": best_ctx,
         "recommended_ctx": rec,
         "tg_tps": best_tg,
+        "measured": best_measured,
         "at_model_max": False,
         "config": rec_cfg,
     }
