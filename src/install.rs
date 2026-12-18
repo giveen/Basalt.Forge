@@ -375,7 +375,7 @@ pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
             report.optimizer = path.clone();
             report.checks.push(CheckItem {
                 label: "Optimizer".into(),
-                detail: "Built-in optimizer (PR #2756)".into(),
+                detail: "Built-in Forge optimizer".into(),
                 status: CheckStatus::Ok,
             });
             Some(path)
@@ -928,7 +928,7 @@ exit 2
         assert!(report.live_ready);
         let check = failed_check(&report, "Optimizer");
         assert_eq!(check.status, CheckStatus::Ok);
-        assert!(check.detail.contains("Built-in optimizer"));
+        assert_eq!(check.detail, "Built-in Forge optimizer");
         let selftest = failed_check(&report, "Optimizer self-test");
         assert_eq!(selftest.status, CheckStatus::Ok);
     }

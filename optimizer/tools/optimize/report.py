@@ -194,10 +194,18 @@ def write_html_report(
     svg_h = max(40, 20 + len(effect_bars) * 24)
     effects_svg = f'<svg width="560" height="{svg_h}" xmlns="http://www.w3.org/2000/svg">{"".join(effect_bars)}</svg>'
 
+    # A missing measurement is not a measured zero, and rejected trials have no rates.
+    def measurement(trial, key):
+        value = trial.get(key)
+        if trial.get("status") != "OK" or value is None or float(value) <= 0:
+            return "—"
+        return f"{float(value):.1f}"
+
+    show_aggregate = metric_key == "agg_tps" or any(t.get("agg_tps") for t in trials)
+    aggregate_heading = "<th>Total t/s</th>" if show_aggregate else ""
     rows_html = []
     for t in trials:
         cfg = html.escape(json.dumps(t.get("config") or {}, sort_keys=True))
-        ttft = t.get("ttft_ms")
         spill = f"{t['spill_bytes'] / 1024**3:.1f}" if "spill_bytes" in t else "—"
         notes = [*t.get("anomalies", [])]
         if t.get("pp_by_depth"):
@@ -210,24 +218,34 @@ def write_html_report(
         source = "Cached" if t.get("cached") else "Skipped" if t.get("status") == "SKIP_PRED" else "Local"
         if (t.get("config") or {}).get("source") == "saved":
             source = "Saved settings"
-        ttft_html = f"{float(ttft):.1f}" if ttft is not None else "—"
+        aggregate_cell = f"<td>{measurement(t, 'agg_tps')}</td>" if show_aggregate else ""
+        brief = " · ".join(f"{key}={t['config'][key]}" for key in
+                           ("gpu_topology", "kv", "max_context", "max_running", "spec")
+                           if key in (t.get("config") or {}))
         rows_html.append(
             f"<tr><td>{html.escape(str(t.get('trial_id', '')))}</td>"
             f"<td>{html.escape(str(t.get('status', '')))}</td>"
             f"<td>{source}</td><td>{html.escape(' '.join(notes))}</td>"
             f"<td>{html.escape(str(t.get('fixtures', '—')))}</td>"
-            f"<td>{float(t.get('tg_tps', 0) or 0):.1f}</td>"
-            f"<td>{float(t.get('agg_tps', 0) or 0):.1f}</td>"
-            f"<td>{float(t.get('pp_tps', 0) or 0):.1f}</td>"
-            f"<td>{ttft_html}</td>"
+            f"<td>{measurement(t, 'tg_tps')}</td>"
+            f"{aggregate_cell}"
+            f"<td>{measurement(t, 'pp_tps')}</td>"
+            f"<td>{measurement(t, 'ttft_ms')}</td>"
             f"<td>{int(t.get('context', 0) or 0)}</td>"
-            f"<td>{spill}</td><td><details><summary>Settings</summary><code>{cfg}</code></details></td></tr>"
+            f"<td>{spill}</td><td>{html.escape(brief)}<details><summary>Full settings</summary><code>{cfg}</code></details></td></tr>"
         )
 
     pareto_rows = "".join(
         f"<li>ctx={int(t.get('context', 0))} | {metric_key}={float(t.get(metric_key, 0)):.1f} t/s | kv={html.escape(str((t.get('config') or {}).get('kv', '-')))}</li>"
         for t in frontier
     )
+
+    # Quick comparisons do not estimate main effects; a lone point is not a trade-off.
+    analysis_html = ""
+    if len(frontier) > 1:
+        analysis_html += f"<h2>Context / throughput trade-offs</h2><ul>{pareto_rows}</ul>"
+    if effects:
+        analysis_html += f"<h2>Estimated setting effects</h2>{effects_svg}"
 
     selection = "<p>No validated profile was saved.</p>"
     if recommendation:
@@ -254,15 +272,17 @@ code {{ color: #a5f3fc; }}
 </head>
 <body>
 <h1>basalt-optimize: {html.escape(probe.pack.model or probe.pack.arch)} ({html.escape(probe.pack.quant)})</h1>
-<p>CPU: {html.escape(probe.hardware.cpu_name)} | RAM: {probe.hardware.ram_total_mib // 1024} GiB ({probe.hardware.ram_gbps:.1f} GB/s) | Baseline rows: {baseline.total_rows_for_model}</p>
+<p>CPU: {html.escape(probe.hardware.cpu_name)} | RAM: {probe.hardware.ram_total_mib / 1024:.0f} GiB ({probe.hardware.ram_gbps:.1f} GB/s) | Baseline rows: {baseline.total_rows_for_model}</p>
 {selection}
-<h2>Pareto Frontier</h2>
-<ul>{pareto_rows or "<li>No passing trials</li>"}</ul>
-<h2>Taguchi Main Effects</h2>
-{effects_svg}
+<p>Decode is per stream; total throughput, when measured, sums concurrent streams.
+Context is the configured limit, not the prompt depth used for the decode measurement.
+A dash means not measured or not applicable. Single-stream trials do not measure TTFT; Verify profile measures it separately.</p>
+<p>Community speeds use different prompts and may differ in quantization and KV settings;
+a hardware match is not a speed guarantee.</p>
+{analysis_html}
 <h2>All Trials ({len(trials)})</h2>
 <table>
-<thead><tr><th>Trial</th><th>Status</th><th>Source</th><th>Warnings</th><th>Fixtures</th><th>tg t/s</th><th>agg t/s</th><th>pp t/s</th><th>TTFT ms</th><th>Context</th><th>Experts on disk (GiB)</th><th>Config</th></tr></thead>
+<thead><tr><th>Trial</th><th>Status</th><th>Source</th><th>Warnings</th><th>Fixtures</th><th>Decode / stream t/s</th>{aggregate_heading}<th>Prefill t/s</th><th>TTFT ms</th><th>Context</th><th>Experts on disk (GiB)</th><th>Config</th></tr></thead>
 <tbody>{"".join(rows_html)}</tbody>
 </table>
 </body>

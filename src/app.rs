@@ -275,6 +275,7 @@ impl Forge {
         let (events, rx) = async_channel::unbounded::<AppEvent>();
         let saved_settings = settings.clone();
         let s = ForgeState {
+            bootstrapping: !settings.root.trim().is_empty(),
             settings,
             saved_settings,
             recent: settings::load_recent(),
@@ -736,6 +737,7 @@ impl Forge {
                     return;
                 }
                 self.s.validating = false;
+                self.s.bootstrapping = false;
                 match result {
                     Ok(report) => {
                         self.s.install_error = None;
@@ -1585,7 +1587,15 @@ impl Forge {
 impl Render for Forge {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let window_width = window.viewport_size().width;
-        let body = if self.s.page == Page::Setup {
+        let body = if self.s.bootstrapping {
+            col()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap(px(12.))
+                .child(label("Basalt Forge", 24., FG).font_family("BasaltSemibold"))
+                .child(label("Checking your saved Basalt setup…", 14., SOFT))
+        } else if self.s.page == Page::Setup {
             self.setup_page(window_width, cx)
         } else {
             let content = match self.s.page {

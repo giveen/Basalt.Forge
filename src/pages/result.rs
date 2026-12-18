@@ -749,6 +749,20 @@ impl Forge {
             res.config_path.as_ref().is_some_and(|path| path.is_file()) && res.request.is_some();
         let verifying = self.s.verify.as_ref().is_some_and(|verify| verify.running);
         let mut header_actions = row().gap(px(8.));
+        if mode == Mode::Run
+            && matches!(res.status.as_str(), "cancelled" | "interrupted")
+            && self.s.active_run.is_none()
+            && !verifying
+            && let Some(record) = &res.record
+        {
+            let id = record.id.clone();
+            header_actions = header_actions.child(action(
+                cx,
+                "result-resume",
+                primary_button("Resume run"),
+                move |ui, window, cx| ui.resume_record(&id, window, cx),
+            ));
+        }
         if can_verify && !verifying {
             header_actions = header_actions.child(action(
                 cx,
@@ -845,8 +859,7 @@ impl Forge {
                                     },
                                 ))
                             }),
-                    )
-                    .child(div().flex_none().child(toggle_output)),
+                    ),
             );
 
         let run_folder = res
@@ -1069,7 +1082,7 @@ impl Forge {
                 if !base_lines.is_empty() {
                     facts.push(fact_card(
                         "Community baseline",
-                        "Nearest matches from baseline.json.",
+                        "Community measurements are reference points, not promised speeds.",
                         base_lines,
                     ));
                 }
@@ -1207,9 +1220,9 @@ impl Forge {
                         .gap(px(0.))
                         .child(summary_line("Model", compact_value(&doc["model"])))
                         .child(summary_line("Quant", compact_value(&doc["quant"])))
-                        .child(summary_line("Goal", compact_value(&doc["use_case"])))
+                        .child(summary_line("Goal", goal.clone()))
                         .child(summary_line(
-                            "Available multi-GPU modes",
+                            "Supported multi-GPU modes (not all are tested)",
                             if modes.is_empty() {
                                 "None".into()
                             } else {
@@ -1419,11 +1432,16 @@ impl Forge {
             )));
         }
 
+        let mut log_panel = panel().child(
+            row()
+                .w_full()
+                .gap(px(10.))
+                .child(
+                    section_title("Output", "Diagnostics to copy when asking for help.").flex_1(),
+                )
+                .child(toggle_output),
+        );
         if self.s.show_log {
-            let mut log_panel = panel().child(section_title(
-                "Output",
-                "Saved log from the optimizer run. The same file is in the run folder.",
-            ));
             if res.log_tail.trim().is_empty() {
                 log_panel = log_panel.child(label("No output was captured.", 13., MUTED));
             } else {
@@ -1465,8 +1483,8 @@ impl Forge {
                     move |ui, _, cx| ui.open_path(&log_path, cx),
                 ));
             }
-            body = body.child(log_panel);
         }
+        body = body.child(log_panel);
 
         self.page_scroll("result-scroll", width, body)
     }

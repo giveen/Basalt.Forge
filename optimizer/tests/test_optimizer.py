@@ -724,6 +724,54 @@ class MeasurementTests(unittest.TestCase):
             self.assertIn("<th>TTFT ms</th>", doc)
             self.assertIn("123.4", doc)
 
+    def render_report(self, rows, effects=None, *, metric_key="tg_tps", ram_mib=131072):
+        machine = make_probe()
+        machine.hardware.ram_total_mib = ram_mib
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_html_report(Path(tmp) / "report.html", machine,
+                                     BaselineSummary(model="Test", total_rows_for_model=0),
+                                     rows, effects or [], metric_key=metric_key)
+            return path.read_text(encoding="utf-8")
+
+    def test_quick_report_omits_empty_analysis_and_unmeasured_aggregate(self):
+        doc = self.render_report([trial("t1", pp=0, config={"kv": "int8"})], ram_mib=128700)
+        self.assertNotIn("<svg", doc)
+        self.assertNotIn("trade-offs</h2>", doc)
+        self.assertNotIn("<th>Total t/s</th>", doc)
+        self.assertIn("<td>100.0</td><td>—</td><td>—</td>", doc)
+        self.assertIn("RAM: 126 GiB", doc)
+        self.assertIn("not the prompt depth", doc)
+        self.assertIn("Verify profile measures it separately", doc)
+        self.assertIn("kv=int8<details>", doc)
+
+    def test_server_report_labels_total_and_per_stream_measurements(self):
+        row = trial("t1", tg=42, pp=0)
+        row.update(agg_tps=168, ttft_ms=123.4)
+        doc = self.render_report([row], metric_key="agg_tps")
+        self.assertIn("<th>Decode / stream t/s</th><th>Total t/s</th>", doc)
+        self.assertIn("<td>42.0</td><td>168.0</td><td>—</td><td>123.4</td>", doc)
+
+    def test_report_rejected_trials_have_no_rates_and_escape_text(self):
+        rows = []
+        for status in ("ERROR", "SKIP_PRED"):
+            row = trial(status, status=status, tg=10, pp=20, config={"kv": "<unsafe>"})
+            row.update(agg_tps=40, ttft_ms=30, error="<failure & reason>")
+            rows.append(row)
+        doc = self.render_report(rows)
+        self.assertEqual(doc.count("<td>—</td><td>—</td><td>—</td><td>—</td>"), 2)
+        self.assertIn("&lt;failure &amp; reason&gt;", doc)
+        self.assertIn("kv=&lt;unsafe&gt;", doc)
+        self.assertNotIn("<unsafe>", doc)
+
+    def test_report_keeps_meaningful_frontier_and_effects(self):
+        from tools.optimize.doe import MainEffect
+        effect = MainEffect("kv", {"int8": 100, "fp16": 50}, 50, "int8")
+        doc = self.render_report([trial("fast", tg=100, ctx=16384),
+                                  trial("long", tg=50, ctx=65536)], [effect])
+        self.assertIn("<h2>Context / throughput trade-offs</h2>", doc)
+        self.assertIn("<h2>Estimated setting effects</h2>", doc)
+        self.assertIn("<svg", doc)
+
     def test_failure_classification(self) -> None:
         self.assertEqual(_classify_failure(1, "CUDA error: out of memory"), "OOM")
         self.assertEqual(_classify_failure(1, "model does not fit"), "OOM")
