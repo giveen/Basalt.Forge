@@ -280,17 +280,21 @@ fn hardware_lines(probe: &Value) -> Vec<String> {
     let cpu = hw["cpu_name"].as_str().unwrap_or("");
     let cores = hw["cpu_cores"].as_u64().unwrap_or(0);
     let ram = hw["ram_total_mib"].as_u64().unwrap_or(0);
-    if !cpu.is_empty() || ram > 0 {
-        lines.push(format!(
-            "CPU: {}{} · RAM: {:.0} GiB",
-            if cpu.is_empty() { "CPU" } else { cpu },
-            if cores > 0 {
-                format!(" ({cores} cores)")
-            } else {
-                String::new()
-            },
-            ram as f64 / 1024.0
+    if !cpu.is_empty() {
+        lines.push(format!("CPU: {cpu}"));
+    }
+    let mut capacity = Vec::new();
+    if cores > 0 {
+        capacity.push(format!(
+            "{cores} CPU core{}",
+            if cores == 1 { "" } else { "s" }
         ));
+    }
+    if ram > 0 {
+        capacity.push(format!("{:.0} GiB RAM", ram as f64 / 1024.0));
+    }
+    if !capacity.is_empty() {
+        lines.push(capacity.join(" · "));
     }
     if let Some(gpus) = hw["gpus"].as_array() {
         for gpu in gpus {
@@ -368,13 +372,16 @@ fn row_cell(text: String, width: f32, color: u32, mono_font: bool) -> Div {
 }
 
 fn fact_card(title: &'static str, detail: &'static str, lines: Vec<String>) -> Div {
+    // At the exact three-card breakpoint, a zero flex basis can leave GPUI
+    // wrapping the text at its initial zero-width measurement.
     let mut card = panel()
-        .flex_1()
-        .min_w(px(300.))
+        .w(px(300.))
+        .flex_shrink_0()
+        .flex_grow()
         .gap(px(8.))
         .child(section_title(title, detail));
     for line in lines {
-        card = card.child(mono(line, 11.5, SOFT).w_full().min_w_0());
+        card = card.child(mono(line, 11.5, SOFT));
     }
     card
 }
@@ -842,14 +849,15 @@ impl Forge {
                         .px(px(6.))
                         .child(
                             label(format!("{ids} · {}", readable_error(error)), 12., AMBER)
-                                .flex_1(),
+                                .flex_1()
+                                .min_w_0(),
                         )
                         .child(action(
                             cx,
                             SharedString::from(format!(
                                 "trial-error-copy-{group_index}-{row_index}"
                             )),
-                            secondary_button("Copy error"),
+                            secondary_button("Copy error").flex_none(),
                             move |ui, _, cx| ui.copy_text(copied.clone(), "Error copied.", cx),
                         )),
                 );
@@ -1873,6 +1881,19 @@ mod tests {
         }
         assert!(super::show_decode_reference("auto"));
         assert!(super::show_decode_reference("single"));
+    }
+
+    #[test]
+    fn hardware_card_separates_cpu_name_and_capacity() {
+        let hw = json!({"hardware":{"cpu_name":"Intel Core Ultra 9 285K","cpu_cores":24,"ram_total_mib":252928}});
+        assert_eq!(
+            super::hardware_lines(&hw),
+            ["CPU: Intel Core Ultra 9 285K", "24 CPU cores · 247 GiB RAM"]
+        );
+        assert_eq!(
+            super::hardware_lines(&json!({"hardware":{"ram_total_mib":8192}})),
+            ["8 GiB RAM"]
+        );
     }
 
     #[test]

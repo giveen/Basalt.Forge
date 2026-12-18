@@ -251,11 +251,15 @@ impl Forge {
                             .items_center()
                             .gap(px(8.))
                             .px(px(6.))
-                            .child(label(format!("{} · {error}", trial.id), 12., AMBER).flex_1())
+                            .child(
+                                label(format!("{} · {error}", trial.id), 12., AMBER)
+                                    .flex_1()
+                                    .min_w_0(),
+                            )
                             .child(action(
                                 cx,
                                 SharedString::from(format!("live-trial-error-copy-{}", trial.id)),
-                                secondary_button("Copy error"),
+                                secondary_button("Copy error").flex_none(),
                                 move |ui, _, cx| ui.copy_text(copied.clone(), "Error copied.", cx),
                             )),
                     );
