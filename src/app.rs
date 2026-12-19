@@ -1476,7 +1476,10 @@ impl Forge {
             || self.s.active_run.as_ref().is_some_and(|run| {
                 run.id == record.id
                     || (!record.config_path.is_empty()
-                        && run.request.options.compare_config.trim() == record.config_path)
+                        && crate::paths::same_path(
+                            Path::new(run.request.options.compare_config.trim()),
+                            Path::new(&record.config_path),
+                        ))
             })
             || self
                 .verify_control

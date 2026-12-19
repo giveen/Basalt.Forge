@@ -10,13 +10,13 @@ pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let Some(text) = path.to_str() else {
         return path.to_path_buf();
     };
-    if let Some(rest) = text
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| text.strip_prefix(r"\\?\unc\"))
-    {
-        return PathBuf::from(format!(r"\\{rest}"));
-    }
     if let Some(rest) = text.strip_prefix(r"\\?\") {
+        if rest
+            .get(..4)
+            .is_some_and(|head| head.eq_ignore_ascii_case(r"UNC\"))
+        {
+            return PathBuf::from(format!(r"\\{}", &rest[4..]));
+        }
         let mut chars = rest.chars();
         let drive = chars.next();
         let colon = chars.next();
@@ -48,10 +48,17 @@ pub fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
 }
 
 fn windows_path_key(path: &Path) -> String {
-    strip_verbatim_prefix(path)
+    let text = strip_verbatim_prefix(path)
         .to_string_lossy()
-        .replace('/', r"\")
-        .to_lowercase()
+        .replace('/', r"\");
+    let trimmed = text.trim_end_matches('\\');
+    // Keep the root separator: `C:\` and `\` are roots, `C:` is relative.
+    let key = if trimmed.len() != text.len() && (trimmed.is_empty() || trimmed.ends_with(':')) {
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_string()
+    };
+    key.to_lowercase()
 }
 
 fn same_path_on(a: &Path, b: &Path, windows: bool) -> bool {
@@ -87,6 +94,10 @@ mod tests {
         assert_eq!(
             strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\models\pack.basalt")),
             PathBuf::from(r"\\server\share\models\pack.basalt")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\Unc\Server\Share")),
+            PathBuf::from(r"\\Server\Share")
         );
     }
 
@@ -154,6 +165,17 @@ mod tests {
             Path::new(r"\\server\share\models"),
             true
         ));
+        assert!(same_path_on(
+            Path::new(r"C:\Models\Test.basalt\"),
+            Path::new(r"C:\Models\Test.basalt"),
+            true
+        ));
+        assert!(same_path_on(
+            Path::new(r"\\?\UNC\Server\Share\"),
+            Path::new(r"\\server\share"),
+            true
+        ));
+        assert!(!same_path_on(Path::new(r"C:\"), Path::new(r"C:"), true));
         assert!(!same_path_on(
             Path::new(r"C:\Models\one.basalt"),
             Path::new(r"C:\Models\two.basalt"),
