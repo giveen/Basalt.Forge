@@ -1862,7 +1862,7 @@ impl Forge {
                         "Run files"
                     },
                     if profile_path.is_some() {
-                        "You can override the port with --port N."
+                        "Start Basalt with this profile. Your current Basalt configuration stays unchanged."
                     } else {
                         "No profile was saved."
                     },
@@ -1886,7 +1886,7 @@ impl Forge {
                             });
                     } else {
                         profile = profile.child(label(
-                            "No basalt_config.json was written for this run. Check the output or use the Trials table.",
+                            "Forge did not save a profile for this run. Check the output or the trials table.",
                             13.,
                             MUTED,
                         ));
@@ -2059,7 +2059,9 @@ impl Forge {
                                         bytes as f64 / 1073741824.,
                                         compact_value(&trial["spill_experts"])
                                     ),
-                                    None => "Full configuration for this trial.".to_string(),
+                                    None => {
+                                        "The settings Forge recorded for this trial.".to_string()
+                                    }
                                 },
                             ))
                             .when(!failure.is_empty(), |d| {
@@ -2362,7 +2364,7 @@ impl Forge {
 
         if res.outcome.is_null() && res.summary.is_null() && res.status == "done" {
             body = body.child(panel().child(label(
-                "The optimizer exited cleanly but wrote no result file. Show the output below.",
+                "The optimizer finished, but Forge did not get a result. The output below may say why.",
                 13.,
                 MUTED,
             )));
@@ -2373,7 +2375,11 @@ impl Forge {
                 .w_full()
                 .gap(px(10.))
                 .child(
-                    section_title("Output", "Diagnostics to copy when asking for help.").flex_1(),
+                    section_title(
+                        "Output",
+                        "The optimizer log. Copy it when you ask for help.",
+                    )
+                    .flex_1(),
                 )
                 .child(toggle_output),
         );
