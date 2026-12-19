@@ -27,6 +27,25 @@ fn short_model(name: &str) -> String {
     format!("{head}…{tail}")
 }
 
+pub(super) fn fmt_fixed(value: f64, decimals: u32) -> String {
+    let scale = 10_u64.pow(decimals);
+    let scaled = (value * scale as f64).round().max(0.) as u64;
+    format!(
+        "{}.{:0width$}",
+        crate::settings::grouped_number(scaled / scale),
+        scaled % scale,
+        width = decimals as usize
+    )
+}
+
+pub(super) fn fmt_speed(rate: f64) -> String {
+    format!("{} t/s", fmt_fixed(rate, 1))
+}
+
+pub(super) fn fmt_ms(ms: f64) -> String {
+    format!("{} ms", fmt_fixed(ms, 1))
+}
+
 fn trial_status(status: &str) -> &str {
     match status {
         "OK" => "Passed",
@@ -786,4 +805,8 @@ fn sidebar_keeps_model_family_and_ending() {
     let name = short_model("DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt");
     assert_eq!(name, "DeepSeek-V4.1…Q8Trunk");
     assert_eq!(trial_status("SKIP_PRED"), "Skipped");
+    assert_eq!(fmt_speed(1234.5), "1,234.5 t/s");
+    assert_eq!(fmt_ms(1234.56), "1,234.6 ms");
+    assert_eq!(fmt_fixed(123456.789, 2), "123,456.79");
+    assert_eq!(fmt_fixed(0.5, 2), "0.50");
 }

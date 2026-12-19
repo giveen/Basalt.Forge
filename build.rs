@@ -20,6 +20,20 @@ fn main() {
     fs::write(out_dir.join("icons.rs"), icons).unwrap();
 
     link_xkbcommon_x11_fallback(&out_dir);
+    embed_windows_icon();
+}
+
+/// Add the app icon to the Windows executable. Explorer, the title bar and the
+/// taskbar read the icon from this resource.
+fn embed_windows_icon() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    println!("cargo:rerun-if-changed=assets/basalt-forge.rc");
+    println!("cargo:rerun-if-changed=assets/basalt-forge.ico");
+    embed_resource::compile("assets/basalt-forge.rc", embed_resource::NONE)
+        .manifest_optional()
+        .expect("could not embed the Windows icon");
 }
 
 /// GPUI links the xkbcommon-x11 development library. Some Linux systems only

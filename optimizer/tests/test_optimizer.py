@@ -73,6 +73,7 @@ from tools.optimize.probe import (  # noqa: E402
 )
 from tools.optimize.report import (  # noqa: E402
     build_result_view,
+    format_terminal_report,
     select_picks,
     select_retry_targets,
     write_html_report,
@@ -1146,6 +1147,22 @@ class MeasurementTests(unittest.TestCase):
             doc = path.read_text(encoding="utf-8")
             self.assertIn("<th>TTFT ms</th>", doc)
             self.assertIn("123.4", doc)
+
+    def test_terminal_report_omits_single_point_frontier_and_unmeasured_aggregate(self):
+        def render(rows):
+            return format_terminal_report(
+                make_probe(),
+                BaselineSummary(model="Test", total_rows_for_model=0),
+                rows, [], [], {},
+                engine_bin="basalt-optimize", model_path="/tmp/test.basalt",
+            )
+        row = trial("t1", pp=0, config={"kv": "int8"})
+        row["agg_tps"] = 0.0
+        text = render([row])
+        self.assertNotIn("Pareto frontier", text)
+        self.assertNotIn("agg=", text)
+        other = trial("t2", tg=120.0, pp=0, ctx=32768, config={"kv": "int8"})
+        self.assertIn("Pareto frontier", render([row, other]))
 
     def render_report(self, rows, effects=None, *, metric_key="tg_tps", ram_mib=131072):
         machine = make_probe()

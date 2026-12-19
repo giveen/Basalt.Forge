@@ -18,7 +18,7 @@ pub(super) fn fmt_ctx(tokens: u64) -> String {
 
 pub(super) fn fmt_ttft(ms: Option<f64>) -> String {
     match ms {
-        Some(value) if value > 0.0 => format!("{value:.1} ms"),
+        Some(value) if value > 0.0 => super::fmt_ms(value),
         _ => "—".into(),
     }
 }
@@ -143,7 +143,7 @@ impl Forge {
                     "Best decode"
                 },
                 if best_tg > 0.0 {
-                    format!("{:.1} t/s", best_tg)
+                    super::fmt_speed(best_tg)
                 } else {
                     "—".into()
                 },
@@ -156,9 +156,9 @@ impl Forge {
             .child(stat_card(
                 if server { "Best total" } else { "Best prefill" },
                 if server && best_total > 0. {
-                    format!("{best_total:.1} t/s")
+                    super::fmt_speed(best_total)
                 } else if !server && best_pp > 0.0 {
-                    format!("{:.1} t/s", best_pp)
+                    super::fmt_speed(best_pp)
                 } else {
                     "—".into()
                 },
@@ -264,7 +264,7 @@ impl Forge {
                                 {
                                     "—".into()
                                 } else {
-                                    format!("{:.1} t/s", trial.tg)
+                                    super::fmt_speed(trial.tg)
                                 },
                                 12.,
                                 FG,
@@ -277,9 +277,9 @@ impl Forge {
                                     trial
                                         .aggregate
                                         .filter(|_| trial.status == "OK")
-                                        .map_or_else(|| "—".into(), |v| format!("{v:.1} t/s"))
+                                        .map_or_else(|| "—".into(), super::fmt_speed)
                                 } else if trial.pp > 0. {
-                                    format!("{:.1} t/s", trial.pp)
+                                    super::fmt_speed(trial.pp)
                                 } else {
                                     "—".into()
                                 },

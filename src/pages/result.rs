@@ -535,8 +535,7 @@ fn speed_text(rate: f64) -> String {
     if !rate.is_finite() || rate <= 0. {
         return "Not measured".into();
     }
-    let tenths = (rate * 10.).round() as u64;
-    format!("{}.{} t/s", grouped_number(tenths / 10), tenths % 10)
+    super::fmt_speed(rate)
 }
 
 fn speed_metrics(trial: &Value, metric: &str) -> [(&'static str, String); 2] {
@@ -818,7 +817,13 @@ fn legacy_trial_notes(trial: &Value) -> Vec<TrialNote> {
             add("Prefill ".to_owned()
                 + &rows
                     .iter()
-                    .map(|(depth, rate)| format!("at {depth} tokens {rate:.2} t/s"))
+                    .map(|(depth, rate)| {
+                        format!(
+                            "at {} tokens {} t/s",
+                            grouped_number(*depth),
+                            super::fmt_fixed(*rate, 2)
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join(", "));
         }
@@ -1121,9 +1126,20 @@ fn verify_panel(verify: &crate::state::VerifyState) -> Div {
                 .border_b_1()
                 .border_color(rgba(DIVIDER))
                 .child(label(prompt.name.clone(), 12.5, FG).w(px(110.)))
-                .child(mono(prompt.tokens.to_string(), 12., SOFT).w(px(80.)))
-                .child(mono(format!("{:.1} t/s", prompt.decode_tps), 12., FG).w(px(130.)))
-                .child(mono(format!("{:.1} ms", prompt.ttft_ms), 12., SOFT).w(px(110.)))
+                .child(mono(grouped_number(prompt.tokens), 12., SOFT).w(px(80.)))
+                .child(
+                    mono(
+                        if prompt.decode_tps.is_finite() && prompt.decode_tps > 0. {
+                            super::fmt_speed(prompt.decode_tps)
+                        } else {
+                            "—".into()
+                        },
+                        12.,
+                        FG,
+                    )
+                    .w(px(130.)),
+                )
+                .child(mono(super::fmt_ms(prompt.ttft_ms), 12., SOFT).w(px(110.)))
                 .child(mono(format!("{:.1}s", prompt.wall_s), 12., MUTED).flex_1()),
         );
     }
@@ -1150,7 +1166,8 @@ fn verify_panel(verify: &crate::state::VerifyState) -> Div {
         card = card.child(
             label(
                 format!(
-                    "The server reported {reasoning} reasoning tokens, but reasoning was requested off."
+                    "The server reported {} reasoning tokens, but reasoning was requested off.",
+                    grouped_number(reasoning)
                 ),
                 12.,
                 AMBER,
@@ -1347,7 +1364,7 @@ impl Forge {
                 trial[key]
                     .as_f64()
                     .filter(|v| status == "OK" && *v > 0.)
-                    .map_or_else(|| "—".to_string(), |v| format!("{v:.1} t/s"))
+                    .map_or_else(|| "—".to_string(), super::fmt_speed)
             };
             let ctx = context_of(trial);
             let elapsed = trial["elapsed_s"].as_f64().unwrap_or(0.0);

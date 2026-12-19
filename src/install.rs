@@ -1,5 +1,4 @@
 use serde_json::Value;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -288,7 +287,7 @@ fn limit_ram(doc: &mut Value, root: &Path, membership: &str) {
     let leaf = root.join(relative);
     for dir in leaf.ancestors().take_while(|p| p.starts_with(root)) {
         let read = |name: &str| {
-            fs::read_to_string(dir.join(name))
+            std::fs::read_to_string(dir.join(name))
                 .ok()?
                 .trim()
                 .parse::<u64>()
@@ -593,7 +592,7 @@ pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
                 #[cfg(target_os = "linux")]
                 let doc = {
                     let mut doc = doc;
-                    if let Ok(membership) = fs::read_to_string("/proc/self/cgroup") {
+                    if let Ok(membership) = std::fs::read_to_string("/proc/self/cgroup") {
                         limit_ram(&mut doc, Path::new("/sys/fs/cgroup"), &membership);
                     }
                     doc
@@ -700,6 +699,7 @@ pub fn check_resume_paths(root: &Path, model: &Path, python_override: &str) -> R
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 

@@ -293,7 +293,7 @@ def format_terminal_report(
         ctx = int(t.get("context", 0) or 0)
         ref = t.get("reference")
         pct_str = f"  ({tg / ref['decode_tps']:.0%} of matching {ref['fixtures']} reference)" if ref else ""
-        extra = f"  agg={t['agg_tps']:.1f} t/s  min_stream={t['min_stream_tps']:.1f} t/s" if "agg_tps" in t else ""
+        extra = f"  agg={t['agg_tps']:.1f} t/s  min_stream={t['min_stream_tps']:.1f} t/s" if t.get("agg_tps") else ""
         if t.get("ttft_ms") is not None:
             extra += f"  ttft={float(t['ttft_ms']):.1f} ms"
         lines.append(f"\n### {label}")
@@ -315,7 +315,8 @@ def format_terminal_report(
             lines.append(f"  serve:  {_serve_cmd(engine_bin, model_path, ceiling_info['config'], probe)}")
 
     frontier = pareto_frontier(trials, x_key="context", y_key=metric_key)
-    if frontier:
+    # A lone measured context is not a trade-off.
+    if len(frontier) > 1:
         lines.append("\n### Pareto frontier (context vs throughput)")
         for t in frontier:
             lines.append(f"  ctx={int(t.get('context', 0)):>7d}  {metric_key}={float(t.get(metric_key, 0)):>6.1f} t/s  kv={t.get('config', {}).get('kv', '-')}")

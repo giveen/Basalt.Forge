@@ -5,6 +5,9 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+[build-dependencies]
+embed-resource = "3"
+
 [dependencies]
 gpui = { version = "0.2.2", features = ["runtime_shaders", "font-kit"] }
 serde = { version = "1", features = ["derive"] }
