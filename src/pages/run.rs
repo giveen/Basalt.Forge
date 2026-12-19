@@ -315,7 +315,12 @@ impl Forge {
                     );
                 }
                 if let Some(reason) = &trial.retry {
-                    table = table.child(label(reason.clone(), 12., AMBER).w_full().px(px(6.)));
+                    let text = super::result::retry_note(reason).unwrap_or_else(|| reason.clone());
+                    table = table.child(
+                        label(format!("{} · {text}", trial.id), 12., SOFT)
+                            .w_full()
+                            .px(px(6.)),
+                    );
                 }
                 if trial.anomalies {
                     table = table.child(

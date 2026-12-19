@@ -915,28 +915,10 @@ def main(argv: list[str] | None = None) -> int:
         trial_counter += 1
         tid = f"t{offset + trial_counter:03d}"
         retrying = bool(confirm and (a.retry_flagged or a.retry_trial))
-        if fit_cache is not None and not retrying:
-            fv = fit_cache.check(cfg)
-            if not fv.ok:
-                rec = {
-                    "trial_id": tid,
-                    "config_key": ckey,
-                    "config": cfg,
-                    "use_case": uc.name,
-                    "status": "SKIP_PRED",
-                    "tg_tps": 0.0,
-                    "pp_tps": 0.0,
-                    "context": int(cfg.get("max_context") or 8192),
-                    "error": fv.why or "fit_pruner rejected",
-                }
-                ledger.record_result(rec)
-                refresh_picks(uc)
-                print(f"[{tid}] SKIP_PRED tg=0 pp=0 ctx={rec['context']} (0s) · {rec['error']}",
-                      file=sys.stderr if a.json else sys.stdout, flush=True)
-                return rec
-
         res = None if confirm or a.compare_config or a.isolate else cache.get(ckey, uc)
         retry_reason = ""
+        # Record the link and the stopped row before the fit check, so a
+        # fit-skipped retry still points back to the interrupted trial.
         if res is None and existing and existing.get("status") == "CRASHED_PREV" and not confirm:
             old_id = str(existing.get("trial_id") or "")
             old_cfg = existing.get("config") or cfg
@@ -959,6 +941,29 @@ def main(argv: list[str] | None = None) -> int:
             first_note = str(note[0]) if isinstance(note, list) and note else str(note)
             retry_reason = f"Re-measuring {existing['trial_id']} as {tid}. {first_note}"
             print(retry_reason, file=sys.stderr, flush=True)
+
+        if fit_cache is not None and not retrying:
+            fv = fit_cache.check(cfg)
+            if not fv.ok:
+                rec = {
+                    "trial_id": tid,
+                    "config_key": ckey,
+                    "config": cfg,
+                    "use_case": uc.name,
+                    "status": "SKIP_PRED",
+                    "tg_tps": 0.0,
+                    "pp_tps": 0.0,
+                    "context": int(cfg.get("max_context") or 8192),
+                    "error": fv.why or "fit_pruner rejected",
+                }
+                if retry_reason:
+                    rec["retry_reason"] = retry_reason
+                ledger.record_result(rec)
+                refresh_picks(uc)
+                print(f"[{tid}] SKIP_PRED tg=0 pp=0 ctx={rec['context']} (0s) · {rec['error']}",
+                      file=sys.stderr if a.json else sys.stdout, flush=True)
+                return rec
+
         retry_field = f" retry={quote(retry_reason, safe='')}" if retry_reason else ""
         ledger.record_pending(tid, ckey, cfg, retry_reason)
         if res is not None:

@@ -97,10 +97,18 @@ def _anomaly_list(trial: dict[str, Any]) -> list[str]:
 
 
 def _trial_warnings(trial: dict[str, Any]) -> list[str]:
-    warnings = _anomaly_list(trial)
-    if trial.get("retry_reason"):
-        warnings.append(str(trial["retry_reason"]))
-    return warnings
+    return _anomaly_list(trial)
+
+
+def _retry_note(reason: Any) -> str:
+    """Short neutral link line for a trial run again or re-measured."""
+    link = _retry_link(reason)
+    if not link:
+        return str(reason)
+    old, _ = link
+    if str(reason).startswith("Re-measuring "):
+        return f"Re-measure of {old}."
+    return f"Re-run of {old}. The earlier trial stopped before it finished."
 
 
 def trial_notes(trial: dict[str, Any]) -> list[dict[str, Any]]:
@@ -111,6 +119,8 @@ def trial_notes(trial: dict[str, Any]) -> list[dict[str, Any]]:
 
     for warning in _trial_warnings(trial):
         add(warning, True)
+    if trial.get("retry_reason"):
+        add(_retry_note(trial["retry_reason"]))
     if trial.get("refinement"):
         add(f"Changed {trial['refinement']['factor']} from trial {trial['refinement']['from']}.")
     if trial.get("reference"):

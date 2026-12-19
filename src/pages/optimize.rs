@@ -490,7 +490,7 @@ impl Forge {
                         cx,
                         "model-rescan",
                         secondary_button("Rescan"),
-                        |ui, _, cx| ui.discover_models(cx),
+                        |ui, _, cx| ui.rescan_models(cx),
                     ))
                 })
                 .when(s.scanning, |d| d.child(disabled_button("Scanning…"))),
@@ -669,16 +669,29 @@ impl Forge {
                         .when(scroll_max > 0.0, |d| d.child(scrollbar)),
                 ),
             );
+        } else if s.scanning {
+            model_panel = model_panel.child(label("Looking for .basalt files…", 12.5, MUTED));
         } else {
-            model_panel = model_panel.child(label(
-                if s.scanning {
-                    "Looking for .basalt files…"
-                } else {
-                    "No models found. Choose the folder that contains your .basalt files."
-                },
-                12.5,
-                MUTED,
-            ));
+            model_panel = model_panel
+                .child(label(
+                    "No models found. Choose the folder that contains your .basalt files.",
+                    12.5,
+                    MUTED,
+                ))
+                .child(label(
+                    "Forge does not download models. Get a pack from Hugging Face, then choose the folder that holds it. For example:",
+                    12.,
+                    SOFT,
+                ).w_full().min_w_0())
+                .child(
+                    mono(
+                        "uv tool run --from huggingface-hub hf download jesdga/Gemma-4-Basalt Gemma-4-12B-it-F8.basalt --local-dir models",
+                        11.,
+                        SOFT,
+                    )
+                    .w_full()
+                    .min_w_0(),
+                );
         }
 
         // Goal card
@@ -1050,6 +1063,10 @@ impl Forge {
                     .gap(px(6.))
                     .children(machine_badges.into_iter().map(spec_badge)),
             );
+        let baselines_missing = s
+            .report
+            .as_ref()
+            .is_some_and(crate::install::community_baselines_missing);
         let description = match form.mode {
             Mode::Instant => "Uses the hardware probe and fit check. No benchmarks run.",
             Mode::Plan => "Runs the system probe and builds the plan. No benchmarks run.",
@@ -1065,6 +1082,9 @@ impl Forge {
                     || matches!(form.goal, Goal::Agents | Goal::MultiUser) =>
             {
                 "Fresh requests determine the score. A separate replay measures cache reuse. Variable speeds can add two passes."
+            }
+            Mode::Run if baselines_missing => {
+                "Quick tries up to four settings to find two that work. This install has no community baselines, so Auto cannot stop early on a community match."
             }
             Mode::Run => {
                 "Quick tries up to four settings to find two that work. Auto can stop early when the first reaches the model’s full context and matches community speeds closely."

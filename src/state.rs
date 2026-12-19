@@ -42,6 +42,7 @@ pub enum PickPurpose {
     ConfirmStop,
     DiscardSettings(Page),
     DiscardAndClose,
+    StopAndClose,
 }
 
 #[derive(Clone, Debug)]

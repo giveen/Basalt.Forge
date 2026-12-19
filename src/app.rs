@@ -222,6 +222,12 @@ pub(crate) fn run() {
                                 cx.notify();
                                 return false;
                             }
+                            if ui.s.active_run.is_some() || ui.verify_control.is_some() {
+                                ui.s.modal = Some(Modal::Confirm(PickPurpose::StopAndClose));
+                                window.focus(&ui.focus);
+                                cx.notify();
+                                return false;
+                            }
                             if let Some((_, control)) = ui.verify_control.take() {
                                 control.stop();
                             }
@@ -347,12 +353,16 @@ impl Forge {
                         window.activate_window();
                     }
                     let mut changed = false;
-                    if let Some(notice) = &ui.s.notice
-                        && !notice.error
-                        && notice.shown_at.elapsed() > Duration::from_secs(3)
-                    {
-                        ui.s.notice = None;
-                        changed = true;
+                    if let Some(notice) = &ui.s.notice {
+                        let limit = if notice.error {
+                            Duration::from_secs(20)
+                        } else {
+                            Duration::from_secs(3)
+                        };
+                        if notice.shown_at.elapsed() > limit {
+                            ui.s.notice = None;
+                            changed = true;
+                        }
                     }
                     if ui.window_dirty {
                         ui.window_dirty = false;
@@ -706,6 +716,16 @@ impl Forge {
             let _ = sender.send_blocking(AppEvent::Validated { serial, result });
         });
         cx.notify();
+    }
+
+    pub fn rescan_models(&mut self, cx: &mut Context<Self>) {
+        if !self.s.settings.model_path.trim().is_empty() {
+            self.s.settings.model_path.clear();
+            if let Err(e) = self.persist_settings() {
+                self.notice(format!("Could not save settings: {e}"), true);
+            }
+        }
+        self.discover_models(cx);
     }
 
     pub fn discover_models(&mut self, cx: &mut Context<Self>) {
@@ -1270,6 +1290,23 @@ impl Forge {
         self.s.pending_confirm = None;
         match modal {
             Some(Modal::Confirm(PickPurpose::DiscardAndClose)) => {
+                if let Some((_, control)) = self.verify_control.take() {
+                    control.stop();
+                }
+                self.capture_window_bounds(window);
+                self.persist_window();
+                window.remove_window();
+            }
+            Some(Modal::Confirm(PickPurpose::StopAndClose)) => {
+                if let Some(active) = &self.s.active_run {
+                    active.control.stop();
+                    if let Some(record) = self.s.recent.iter_mut().find(|r| r.id == active.id) {
+                        record.detail = "Stopping…".into();
+                        record.updated = chrono::Local::now().to_rfc3339();
+                    }
+                    let saved = settings::save_recent(&self.s.recent).is_ok();
+                    self.history_saved(saved);
+                }
                 if let Some((_, control)) = self.verify_control.take() {
                     control.stop();
                 }
@@ -1864,7 +1901,7 @@ impl Render for Forge {
                     .absolute()
                     .right(px(22.))
                     .bottom(px(20.))
-                    .max_w(px(460.))
+                    .max_w(relative(0.86))
                     .gap(px(10.))
                     .px(px(14.))
                     .py(px(10.))
@@ -1873,7 +1910,7 @@ impl Render for Forge {
                     .border_1()
                     .border_color(rgba((color << 8) | 0x59))
                     .occlude()
-                    .child(label(notice.text.clone(), 13., SOFT).flex_1())
+                    .child(label(notice.text.clone(), 13., SOFT).flex_1().min_w_0())
                     .when(notice.error, |row| {
                         row.child(action(
                             cx,

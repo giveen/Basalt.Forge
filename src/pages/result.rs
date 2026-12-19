@@ -206,11 +206,7 @@ pub(super) fn readable_error(detail: &str) -> String {
     if detail.contains("expert cache") || detail.contains("not enough device memory") {
         return "This configuration needs more GPU memory. Lower the context, choose a smaller KV format or use more GPUs.".into();
     }
-    detail
-        .strip_prefix("Optimizer exited with code ")
-        .and_then(|s| s.split_once(". "))
-        .map_or(detail, |(_, cause)| cause)
-        .to_owned()
+    detail.to_owned()
 }
 
 fn config_brief(trial: &Value) -> String {
@@ -660,15 +656,18 @@ fn anomaly_values(trial: &Value) -> Vec<String> {
 }
 
 fn warning_texts(trial: &Value) -> Vec<String> {
-    let mut warnings = anomaly_values(trial);
-    if let Some(reason) = trial
-        .get("retry_reason")
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-    {
-        warnings.push(reason.to_owned());
+    anomaly_values(trial)
+}
+
+pub(super) fn retry_note(reason: &str) -> Option<String> {
+    let (old, _) = retry_link(reason)?;
+    if reason.starts_with("Re-measuring ") {
+        Some(format!("Re-measure of {old}."))
+    } else {
+        Some(format!(
+            "Re-run of {old}. The earlier trial stopped before it finished."
+        ))
     }
-    warnings
 }
 
 fn legacy_pick_cards(trials: &[Value], metric: &str) -> Option<Value> {
@@ -744,14 +743,16 @@ fn saved_trial_notes(
     Some(
         raw.iter()
             .filter_map(|item| {
-                let text = item.get("text")?.as_str()?.to_owned();
-                Some(TrialNote {
-                    text,
-                    warning: item
-                        .get("warning")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                })
+                let mut text = item.get("text")?.as_str()?.to_owned();
+                let mut warning = item
+                    .get("warning")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if let Some(short) = retry_note(&text) {
+                    text = short;
+                    warning = false;
+                }
+                Some(TrialNote { text, warning })
             })
             .collect(),
     )
@@ -765,6 +766,14 @@ fn legacy_trial_notes(trial: &Value) -> Vec<TrialNote> {
             warning: true,
         })
         .collect();
+    if let Some(reason) = trial["retry_reason"].as_str()
+        && let Some(note) = retry_note(reason)
+    {
+        notes.push(TrialNote {
+            text: note,
+            warning: false,
+        });
+    }
     let mut add = |text: String| {
         notes.push(TrialNote {
             text,
@@ -1442,6 +1451,11 @@ impl Forge {
                 }
                 table = table.child(warning_row);
             }
+            if let Some(reason) = trial["retry_reason"].as_str()
+                && let Some(link) = retry_note(reason)
+            {
+                table = table.child(label(format!("{id} · {link}"), 12., SOFT).px(px(6.)));
+            }
             if let Some(bytes) = trial["spill_bytes"].as_u64().filter(|n| *n > 0) {
                 table = table.child(label(
                     format!(
@@ -1688,26 +1702,33 @@ impl Forge {
             ));
         let header = self.page_header(title, detail, Some(header_actions.into_any_element()));
 
-        let status_color = match res.status.as_str() {
-            "done" => GREEN,
-            "failed" => RED,
-            "cancelled" | "interrupted" => AMBER,
-            _ => MUTED,
+        let status_color = if verifying {
+            AMBER
+        } else {
+            match res.status.as_str() {
+                "done" => GREEN,
+                "failed" => RED,
+                "cancelled" | "interrupted" => AMBER,
+                _ => MUTED,
+            }
         };
-        let detail_line = res
-            .error
-            .clone()
-            .or_else(|| {
-                res.record
-                    .as_ref()
-                    .map(|r| r.detail.clone())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_else(|| match mode {
-                Mode::Run => "The optimizer finished and saved its files.".into(),
-                Mode::Plan => "The plan was generated without GPU runs.".into(),
-                Mode::Instant => "The instant profile was generated without benchmarks.".into(),
-            });
+        let detail_line = if verifying {
+            "Checking the saved profile with 3 short prompts…".to_string()
+        } else {
+            res.error
+                .clone()
+                .or_else(|| {
+                    res.record
+                        .as_ref()
+                        .map(|r| r.detail.clone())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| match mode {
+                    Mode::Run => "The optimizer finished and saved its files.".into(),
+                    Mode::Plan => "The plan was generated without GPU runs.".into(),
+                    Mode::Instant => "The instant profile was generated without benchmarks.".into(),
+                })
+        };
         let toggle_output = action(
             cx,
             "result-toggle-log",
@@ -1732,10 +1753,14 @@ impl Forge {
                     .w_full()
                     .gap(px(10.))
                     .child(
-                        icon(match res.status.as_str() {
-                            "done" => "check",
-                            "failed" => "x",
-                            _ => "bulb",
+                        icon(if verifying {
+                            "bulb"
+                        } else {
+                            match res.status.as_str() {
+                                "done" => "check",
+                                "failed" => "x",
+                                _ => "bulb",
+                            }
                         })
                         .size(px(16.))
                         .text_color(rgb(status_color))
@@ -1746,7 +1771,8 @@ impl Forge {
                             .flex_1()
                             .min_w_0()
                             .gap(px(4.))
-                        .when(res.status == "done", |d| d.child(row().child(status_badge("Completed", status_color))))
+                        .when(verifying, |d| d.child(row().child(status_badge("Verifying", AMBER))))
+                        .when(!verifying && res.status == "done", |d| d.child(row().child(status_badge("Completed", status_color))))
                         .when(mode == Mode::Run && matches!(res.status.as_str(), "cancelled" | "interrupted"), |d| {
                             d.child(label("Resume can reuse matching results. Forge repeats trials flagged for unstable measurements.", 12., SOFT))
                         })

@@ -216,7 +216,8 @@ impl Forge {
                             label(short_model(&model), 11.5, FG)
                                 .font_family("BasaltMedium")
                                 .w_full()
-                                .min_w_0(),
+                                .min_w_0()
+                                .truncate(),
                         )
                         .child(
                             mono(
@@ -230,7 +231,8 @@ impl Forge {
                                 SOFT,
                             )
                             .w_full()
-                            .min_w_0(),
+                            .min_w_0()
+                            .truncate(),
                         ),
                     |ui, window, cx| ui.navigate(Page::Run, window, cx),
                 );
@@ -314,6 +316,7 @@ impl Forge {
             }
             Some(Modal::Confirm(PickPurpose::ConfirmRun)) => self.confirm_run_view(cx),
             Some(Modal::Confirm(PickPurpose::ConfirmStop)) => self.confirm_stop_view(cx),
+            Some(Modal::Confirm(PickPurpose::StopAndClose)) => self.stop_and_close_view(cx),
             Some(Modal::Confirm(
                 PickPurpose::DiscardSettings(_) | PickPurpose::DiscardAndClose,
             )) => modal_layer(
@@ -424,6 +427,59 @@ impl Forge {
                 .occlude()
                 .child(body)
                 .child(actions),
+        )
+    }
+
+    fn stop_and_close_view(&self, cx: &Context<Self>) -> Div {
+        let checking = self.s.active_run.is_none();
+        let (title, body) = if checking {
+            (
+                "A profile check is in progress",
+                "Stop the profile check and close Forge?",
+            )
+        } else {
+            (
+                "A run is in progress",
+                "Stop the run and close Forge? The trial ledger stays in the run folder, so you can resume the run later.",
+            )
+        };
+        modal_layer(
+            col()
+                .w(px(480.))
+                .max_w(relative(0.92))
+                .gap(px(12.))
+                .p(px(22.))
+                .rounded(px(12.))
+                .bg(rgb(CARD))
+                .border_1()
+                .border_color(rgba(BORDER_STRONG))
+                .occlude()
+                .child(
+                    col()
+                        .w_full()
+                        .gap(px(10.))
+                        .child(label(title, 18., FG).font_family("BasaltSemibold"))
+                        .child(label(body, 14., SOFT)),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .justify_end()
+                        .gap(px(8.))
+                        .mt(px(8.))
+                        .child(action(
+                            cx,
+                            "stop-and-close-cancel",
+                            secondary_button("Keep running"),
+                            |ui, window, cx| ui.close_modal(window, cx),
+                        ))
+                        .child(action(
+                            cx,
+                            "stop-and-close-confirm",
+                            danger_button("Stop and close"),
+                            |ui, window, cx| ui.confirm_modal(window, cx),
+                        )),
+                ),
         )
     }
 

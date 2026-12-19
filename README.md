@@ -253,7 +253,7 @@ For Auto and Single stream, default Quick measures conversation and prefill. Sel
 
 ### 5. Advanced options
 
-**Saved profile port** applies to Instant and Optimize. Leave it blank to try 8080 and fall back to a free loopback port at save time. Enter a port from 1 to 65535 to require it (`--serve-port N`). If that port is busy, Forge preserves the previous profile. A port can become occupied after saving. In that case append `--port N` to the Basalt start command. Trial and verification servers always use temporary ports.
+**Saved profile port** applies to Instant and Optimize. Leave it blank to save 8080 when it is free, or a random free loopback port when it is not. The result page shows the saved port. Enter a port from 1 to 65535 to require it (`--serve-port N`). If that port is busy, Forge preserves the previous profile. A port can become occupied after saving. In that case append `--port N` to the Basalt start command. Trial and verification servers always use temporary ports.
 
 Open **Advanced options** to set:
 

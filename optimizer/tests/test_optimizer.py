@@ -53,6 +53,7 @@ from tools.optimize.drivers import (  # noqa: E402
 )
 from tools.optimize.factors import (  # noqa: E402
     USE_CASES,
+    FitVerdict,
     _filter_kv_levels,
     _vram_share_ratio,
     config_key,
@@ -449,7 +450,75 @@ class QuickComparisonTests(unittest.TestCase):
             self.assertIn("retry=Re-measuring", err2.getvalue())
             report = (Path(tmp) / "report.html").read_text()
             self.assertIn("Trial picks", report)
-            self.assertIn("Re-measuring t001 as t002", report)
+            self.assertIn("Re-measure of t001.", report)
+
+    def test_resume_records_interrupted_trial_when_retry_is_fit_skipped(self):
+        machine = make_probe()
+
+        class StableCache:
+            fingerprint = "fixed"
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def get(self, ckey, uc):
+                return None
+
+            def put(self, *args):
+                pass
+
+        allow = {"fit": True}
+
+        class ToggleFit:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def check(self, cfg):
+                if allow["fit"]:
+                    return FitVerdict(ok=True, verdict="ok")
+                return FitVerdict(
+                    ok=False,
+                    verdict="reject",
+                    why="gpu-mode peer: GPU 1 would hold nothing: no room for an expert",
+                )
+
+        def measure(_bench, _model, config, _probe, uc, **kwargs):
+            return {"status": "OK", "tg_tps": 110.0, "pp_tps": 1500.0,
+                    "pp_by_depth": {"16384": 1500}, "fixtures": "conv",
+                    "context": config.get("max_context", 8192)}
+
+        base = ["test.basalt", "--json", "--run", "--quick", "--use-case", "single",
+                "--no-probe-ceiling"]
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(cli, "probe_system", return_value=machine),
+            patch.object(cli, "run_bench_trial", side_effect=measure),
+            patch.object(cli, "MeasurementCache", StableCache),
+            patch.object(cli, "_validate_config", return_value=True),
+            patch.object(cli, "FitCache", ToggleFit),
+        ):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main([*base, "--max-runs", "1",
+                                           "--community-dir", tmp, "--out", tmp]), 0)
+            ledger_path = Path(tmp) / "trials.jsonl"
+            rows = [json.loads(line) for line in ledger_path.read_text().splitlines() if line.strip()]
+            first = next(r for r in rows if r.get("event") == "RESULT" and r.get("trial_id") == "t001")
+            pending = {"event": "PENDING", "trial_id": "t001", "config_key": first["config_key"],
+                       "config": first["config"], "ts": first.get("ts", 0.0)}
+            ledger_path.write_text(json.dumps(pending) + "\n")
+            allow["fit"] = False
+            with (
+                contextlib.redirect_stdout(io.StringIO()) as out,
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertNotEqual(cli.main([*base, "--community-dir", tmp, "--resume", tmp]), 0)
+            doc = json.loads(out.getvalue())
+            skip = doc["trials"][0]
+            self.assertEqual(skip["status"], "SKIP_PRED")
+            self.assertIn("Re-run of t001 as t002", skip.get("retry_reason", ""))
+            written = [json.loads(line) for line in ledger_path.read_text().splitlines() if line.strip()]
+            stopped = next(r for r in written if r.get("event") == "RESULT" and r.get("trial_id") == "t001")
+            self.assertEqual(stopped["status"], "STOPPED")
 
     def test_resume_links_interrupted_trial_to_its_rerun(self):
         machine = make_probe()
@@ -1117,12 +1186,14 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(view["labels"]["goal"], "Multi-user")
         self.assertEqual(view["picks"]["fastest"]["trial_id"], "t2")
         self.assertIn("Throughput varied by 40%.", view["picks"]["fastest"]["warnings"])
+        self.assertNotIn("Re-measuring t0 as t2. Noisy", view["picks"]["fastest"]["warnings"])
         self.assertTrue(view["trial_notes"]["t2"][0]["warning"])
+        self.assertIn({"text": "Re-measure of t0.", "warning": False}, view["trial_notes"]["t2"])
         doc = self.render_report([clean, flagged])
         self.assertIn("Trial picks", doc)
         self.assertIn("Fastest · t2", doc)
         self.assertIn("Throughput varied by 40%.", doc)
-        self.assertIn("Re-measuring t0 as t2. Noisy", doc)
+        self.assertIn("Re-measure of t0.", doc)
 
     def test_retry_targets_only_include_flagged_trials(self) -> None:
         clean = trial("t1", tg=100.0, pp=0.0, ctx=16384, config={"kv": "int8"})
@@ -1158,7 +1229,7 @@ class MeasurementTests(unittest.TestCase):
         rerun["retry_reason"] = "Re-run of t0 as t3. The earlier trial stopped before it finished."
         doc = self.render_report([stopped, rerun])
         self.assertIn("Replaced by t3.", doc)
-        self.assertIn("Re-run of t0 as t3.", doc)
+        self.assertIn("Re-run of t0. The earlier trial stopped before it finished.", doc)
 
     def test_report_uses_multi_user_label_and_shows_retry_reason(self) -> None:
         row = trial("t2", tg=50.0, pp=0.0, ctx=65536, config={"kv": "int8"})
@@ -1166,7 +1237,7 @@ class MeasurementTests(unittest.TestCase):
                    retry_reason="Re-measuring t1 as t2. Throughput varied by 40%.")
         doc = self.render_report([row])
         self.assertIn("Multi-user · Conversation prompts", doc)
-        self.assertIn("Re-measuring t1 as t2. Throughput varied by 40%.", doc)
+        self.assertIn("Re-measure of t1.", doc)
         missing = trial("t3", tg=50.0, pp=0.0, ctx=65536, config={"kv": "int8"})
         missing.update(use_case="multi-user")
         doc = self.render_report([missing])

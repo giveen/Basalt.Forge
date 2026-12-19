@@ -199,7 +199,14 @@ pub fn resolve_root(input: &str) -> Result<PathBuf, String> {
     ))
 }
 
+pub fn community_baselines_missing(report: &InstallReport) -> bool {
+    report.checks.iter().any(|check| {
+        check.label == "Community baselines" && !matches!(&check.status, CheckStatus::Ok)
+    })
+}
+
 fn configure_command(_cmd: &mut Command) {
+    _cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -497,7 +504,7 @@ pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
             status: CheckStatus::Ok,
         });
     } else {
-        let detail = "Missing docs/community/runs; baseline matching will be empty.".to_string();
+        let detail = "This install has no docs/community/runs. Forge cannot compare speeds with community results, and Auto cannot stop early on a community match.".to_string();
         report.warnings.push(detail.clone());
         report.checks.push(CheckItem {
             label: "Community baselines".into(),
