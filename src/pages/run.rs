@@ -95,15 +95,28 @@ impl Forge {
         let mut best_pp = 0.0_f64;
         let mut max_ctx = 0_u64;
         let mut best_total = 0.0_f64;
-        for trial in run
-            .live_trials
-            .iter()
-            .filter(|t| t.status == "OK" && !t.anomalies)
-        {
-            best_tg = best_tg.max(trial.tg);
-            best_pp = best_pp.max(trial.pp);
-            max_ctx = max_ctx.max(trial.ctx);
-            best_total = best_total.max(trial.aggregate.unwrap_or(0.0));
+        let mut best_tg_warn = false;
+        let mut best_pp_warn = false;
+        let mut max_ctx_warn = false;
+        let mut best_total_warn = false;
+        for trial in run.live_trials.iter().filter(|t| t.status == "OK") {
+            if trial.tg > best_tg {
+                best_tg = trial.tg;
+                best_tg_warn = trial.anomalies;
+            }
+            if trial.pp > best_pp {
+                best_pp = trial.pp;
+                best_pp_warn = trial.anomalies;
+            }
+            if trial.ctx > max_ctx {
+                max_ctx = trial.ctx;
+                max_ctx_warn = trial.anomalies;
+            }
+            let total = trial.aggregate.unwrap_or(0.0);
+            if total > best_total {
+                best_total = total;
+                best_total_warn = trial.anomalies;
+            }
         }
         let stats = row()
             .w_full()
@@ -134,7 +147,11 @@ impl Forge {
                 } else {
                     "—".into()
                 },
-                "From passing trials",
+                if best_tg_warn {
+                    "Best trial has a warning"
+                } else {
+                    "From passing trials"
+                },
             ))
             .child(stat_card(
                 if server { "Best total" } else { "Best prefill" },
@@ -145,7 +162,17 @@ impl Forge {
                 } else {
                     "—".into()
                 },
-                "From passing trials",
+                if server {
+                    if best_total_warn {
+                        "Best trial has a warning"
+                    } else {
+                        "From passing trials"
+                    }
+                } else if best_pp_warn {
+                    "Best trial has a warning"
+                } else {
+                    "From passing trials"
+                },
             ))
             .child(stat_card(
                 "Max context",
@@ -154,9 +181,18 @@ impl Forge {
                 } else {
                     "—".into()
                 },
-                "Largest passing context setting",
+                if max_ctx_warn {
+                    "Best trial has a warning"
+                } else {
+                    "Largest passing context setting"
+                },
             ));
 
+        let replaced: std::collections::HashMap<String, String> = run
+            .live_trials
+            .iter()
+            .filter_map(|trial| super::result::retry_link(trial.retry.as_deref()?))
+            .collect();
         let mut trials_panel =
             panel().child(section_title("Trials", "Latest results appear first."));
         if run.live_trials.is_empty() {
@@ -188,7 +224,7 @@ impl Forge {
                     .border_b_1()
                     .border_color(rgba(BORDER))
                     .child(label("Trial", 11.5, MUTED).w(px(66.)))
-                    .child(label("Status", 11.5, MUTED).w(px(122.)).flex_none())
+                    .child(label("Status", 11.5, MUTED).w(px(150.)).flex_none())
                     .child(
                         label(if server { "Per stream" } else { "Decode" }, 11.5, MUTED)
                             .w(px(110.)),
@@ -211,13 +247,15 @@ impl Forge {
                         .child(mono(trial.id.clone(), 12., FG).w(px(66.)))
                         .child(
                             row()
-                                .w(px(122.))
-                                .pr(px(10.))
+                                .w(px(150.))
+                                .pr(px(6.))
                                 .flex_none()
+                                .gap(px(5.))
                                 .child(status_badge(
                                     super::trial_status(&trial.status).to_owned(),
                                     color,
-                                )),
+                                ))
+                                .when(trial.earlier, |d| d.child(label("Earlier", 10.5, SOFT))),
                         )
                         .child(
                             mono(
@@ -270,9 +308,10 @@ impl Forge {
                             .flex_1(),
                         ),
                 );
-                if trial.earlier {
+                if let Some(new_id) = replaced.get(&trial.id) {
                     table = table.child(
-                        label(format!("{} · Before resume", trial.id), 12., SOFT).px(px(6.)),
+                        label(format!("{} · Replaced by {new_id}.", trial.id), 12., SOFT)
+                            .px(px(6.)),
                     );
                 }
                 if let Some(reason) = &trial.retry {
@@ -294,9 +333,17 @@ impl Forge {
                             .gap(px(8.))
                             .px(px(6.))
                             .child(
-                                label(format!("{} · {error}", trial.id), 12., AMBER)
-                                    .flex_1()
-                                    .min_w_0(),
+                                label(
+                                    format!(
+                                        "{} · {}",
+                                        trial.id,
+                                        super::result::readable_error(error)
+                                    ),
+                                    12.,
+                                    AMBER,
+                                )
+                                .flex_1()
+                                .min_w_0(),
                             )
                             .child(action(
                                 cx,
@@ -314,6 +361,7 @@ impl Forge {
                     .max_h(px(240.))
                     .overflow_y_scroll()
                     .overflow_x_scroll()
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                     .rounded(px(8.))
                     .bg(rgb(WELL))
                     .border_1()
@@ -366,6 +414,7 @@ impl Forge {
                         .max_h(px(300.))
                         .overflow_y_scroll()
                         .overflow_x_scroll()
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                         .gap(px(1.))
                         .p(px(10.))
                         .rounded(px(8.))

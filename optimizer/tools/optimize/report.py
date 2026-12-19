@@ -50,11 +50,39 @@ FIXTURE_LABELS = {"conv": "Conversation", "conversation": "Conversation", "struc
 PICK_LABELS = {"fastest": "Fastest", "balanced": "Balanced", "max_context": "Longest tested"}
 
 
+def _retry_link(reason: Any) -> tuple[str, str] | None:
+    """Read the old and new trial ids from a retry note."""
+    if not isinstance(reason, str):
+        return None
+    for prefix in ("Re-measuring ", "Re-run of "):
+        rest = reason.removeprefix(prefix)
+        if rest == reason:
+            continue
+        old, sep, after = rest.partition(" as ")
+        if not sep:
+            continue
+        new = ""
+        for char in after:
+            if not char.isalnum():
+                break
+            new += char
+        old = old.strip()
+        if old.startswith("t") and new.startswith("t") and len(old) > 1 and len(new) > 1:
+            return old, new
+    return None
+
+
 def select_retry_targets(
     trials: list[dict[str, Any]],
     only_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    flagged = [t for t in trials if t.get("anomalies") and isinstance(t.get("config"), dict)]
+    replaced = set()
+    for trial in trials:
+        link = _retry_link(trial.get("retry_reason"))
+        if link:
+            replaced.add(link[0])
+    flagged = [t for t in trials if t.get("anomalies") and isinstance(t.get("config"), dict)
+               and t.get("trial_id") not in replaced]
     if only_ids:
         wanted = set(only_ids)
         flagged = [t for t in flagged if t.get("trial_id") in wanted]
@@ -123,6 +151,18 @@ def build_result_view(
         single_context = len(contexts) <= 1
     if not use_case:
         use_case = next((str(t.get("use_case")) for t in trials if t.get("use_case")), "")
+    replaced: dict[str, str] = {}
+    for trial in trials:
+        link = _retry_link(trial.get("retry_reason"))
+        if link:
+            replaced[link[0]] = link[1]
+    notes_view: dict[str, list[dict[str, Any]]] = {}
+    for trial in trials:
+        tid = str(trial.get("trial_id"))
+        notes = trial_notes(trial)
+        if tid in replaced:
+            notes.insert(0, {"text": f"Replaced by {replaced[tid]}.", "warning": False})
+        notes_view[tid] = notes
     pick_view: dict[str, dict[str, Any] | None] = {}
     for key in ("fastest", "balanced", "max_context"):
         picked = picks.get(key)
@@ -139,7 +179,7 @@ def build_result_view(
         "labels": {"goal": GOAL_LABELS.get(use_case, use_case), "goals": GOAL_LABELS,
                    "fixtures": FIXTURE_LABELS, "picks": PICK_LABELS},
         "picks": pick_view,
-        "trial_notes": {str(t.get("trial_id")): trial_notes(t) for t in trials},
+        "trial_notes": notes_view,
         "single_context": bool(single_context),
         "selected_trial": (recommendation or {}).get("trial_id"),
     }
@@ -411,7 +451,7 @@ def write_html_report(
                            [("gpu_topology", "GPU"), ("spec", "draft"), ("max_running", "streams"), ("kv", "kv")]
                            if key in settings)
         status = {"OK": "Passed", "SKIP_PRED": "Skipped", "ERROR": "Failed", "OOM": "Out of memory",
-                  "TIMEOUT": "Timed out"}.get(t.get("status"), str(t.get("status","")))
+                  "TIMEOUT": "Timed out", "STOPPED": "Stopped"}.get(t.get("status"), str(t.get("status","")))
         if notes:
             items = "".join(
                 f'<li class="warn">{html.escape(str(note["text"]))}</li>' if note.get("warning")

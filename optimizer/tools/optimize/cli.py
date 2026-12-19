@@ -937,7 +937,23 @@ def main(argv: list[str] | None = None) -> int:
 
         res = None if confirm or a.compare_config or a.isolate else cache.get(ckey, uc)
         retry_reason = ""
-        if (res is None and existing and existing.get("anomalies")
+        if res is None and existing and existing.get("status") == "CRASHED_PREV" and not confirm:
+            old_id = str(existing.get("trial_id") or "")
+            old_cfg = existing.get("config") or cfg
+            retry_reason = f"Re-run of {old_id} as {tid}. The earlier trial stopped before it finished."
+            ledger.record_result({
+                "trial_id": old_id,
+                "config_key": ckey,
+                "config": old_cfg,
+                "use_case": uc.name,
+                "status": "STOPPED",
+                "tg_tps": 0.0,
+                "pp_tps": 0.0,
+                "context": int(old_cfg.get("max_context") or 8192),
+                "error": "Stopped before the trial finished.",
+            })
+            print(retry_reason, file=sys.stderr, flush=True)
+        elif (res is None and existing and existing.get("anomalies")
                 and (not confirm or retrying)):
             note = existing.get("anomalies")
             first_note = str(note[0]) if isinstance(note, list) and note else str(note)

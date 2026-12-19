@@ -578,6 +578,10 @@ impl Forge {
                 return;
             }
         };
+        let totals_cleanup: Vec<_> = verify::totals_files(&config_path, &root)
+            .into_iter()
+            .filter(|path| !path.exists())
+            .collect();
         self.s.verify_serial = self.s.verify_serial.wrapping_add(1);
         let serial = self.s.verify_serial;
         self.s.verify = Some(VerifyState {
@@ -604,6 +608,7 @@ impl Forge {
         let sender = self.events.clone();
         std::thread::spawn(move || {
             let mut stderr = String::new();
+            let mut result = None;
             while let Ok(event) = rx.recv_blocking() {
                 match event {
                     ProcessEvent::Line {
@@ -614,12 +619,17 @@ impl Forge {
                         stderr.push('\n');
                     }
                     ProcessEvent::Finished { code, stdout, .. } => {
-                        let result = verify::parse_output(&stdout, &stderr, code);
-                        let _ = sender.send_blocking(AppEvent::Verified { serial, result });
+                        result = Some(verify::parse_output(&stdout, &stderr, code));
                         break;
                     }
                     _ => {}
                 }
+            }
+            for path in &totals_cleanup {
+                let _ = std::fs::remove_file(path);
+            }
+            if let Some(result) = result {
+                let _ = sender.send_blocking(AppEvent::Verified { serial, result });
             }
         });
         cx.notify();

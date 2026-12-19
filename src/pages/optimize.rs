@@ -557,6 +557,7 @@ impl Forge {
                 .min_w_0()
                 .max_h(px(MODEL_LIST_H))
                 .overflow_y_scroll()
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .track_scroll(&s.models_scroll)
                 .gap(px(MODEL_ROW_GAP))
                 .p(px(4.))

@@ -451,6 +451,54 @@ class QuickComparisonTests(unittest.TestCase):
             self.assertIn("Trial picks", report)
             self.assertIn("Re-measuring t001 as t002", report)
 
+    def test_resume_links_interrupted_trial_to_its_rerun(self):
+        machine = make_probe()
+
+        class StableCache:
+            fingerprint = "fixed"
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def get(self, ckey, uc):
+                return None
+
+            def put(self, *args):
+                pass
+
+        def measure(_bench, _model, config, _probe, uc, **kwargs):
+            return {"status": "OK", "tg_tps": 110.0, "pp_tps": 1500.0,
+                    "pp_by_depth": {"16384": 1500}, "fixtures": "conv",
+                    "context": config.get("max_context", 8192)}
+
+        base = ["test.basalt", "--json", "--run", "--quick", "--use-case", "single",
+                "--no-fit-prune", "--no-probe-ceiling"]
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(cli, "probe_system", return_value=machine),
+            patch.object(cli, "run_bench_trial", side_effect=measure),
+            patch.object(cli, "MeasurementCache", StableCache),
+            patch.object(cli, "_validate_config", return_value=True),
+        ):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main([*base, "--max-runs", "1", "--community-dir", tmp,
+                                           "--out", tmp]), 0)
+            ledger_path = Path(tmp) / "trials.jsonl"
+            rows = [json.loads(line) for line in ledger_path.read_text().splitlines() if line.strip()]
+            first = next(r for r in rows if r.get("event") == "RESULT" and r.get("trial_id") == "t001")
+            pending = {"event": "PENDING", "trial_id": "t001", "config_key": first["config_key"],
+                       "config": first["config"], "ts": first.get("ts", 0.0)}
+            ledger_path.write_text(json.dumps(pending) + "\n")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main([*base, "--community-dir", tmp, "--resume", tmp]), 0)
+            doc = json.loads(out.getvalue())
+            rerun = next(t for t in doc["trials"] if t["trial_id"] == "t002")
+            self.assertIn("Re-run of t001 as t002", rerun["retry_reason"])
+            written = [json.loads(line) for line in ledger_path.read_text().splitlines() if line.strip()]
+            stopped = next(r for r in written if r.get("event") == "RESULT" and r.get("trial_id") == "t001")
+            self.assertEqual(stopped["status"], "STOPPED")
+
     def test_retry_keeps_saved_effects_and_out_of_bounds_in_rewritten_report(self):
         machine = make_probe()
         outcomes = [
@@ -1096,6 +1144,21 @@ class MeasurementTests(unittest.TestCase):
         )
         self.assertTrue(args.retry_flagged)
         self.assertEqual(args.retry_trial, ["t002"])
+
+    def test_replaced_trials_link_to_their_rerun_and_are_not_retried(self) -> None:
+        old = trial("t1", tg=100.0, pp=0.0, ctx=16384, config={"kv": "int8"})
+        old["anomalies"] = ["Noisy"]
+        new = trial("t2", tg=110.0, pp=0.0, ctx=16384, config={"kv": "int8"})
+        new["retry_reason"] = "Re-measuring t1 as t2. Noisy"
+        view = build_result_view([old, new], metric_key="tg_tps", use_case="single")
+        self.assertIn("Replaced by t2.", [note["text"] for note in view["trial_notes"]["t1"]])
+        self.assertEqual([t["trial_id"] for t in select_retry_targets([old, new])], [])
+        stopped = trial("t0", status="STOPPED", tg=0.0, pp=0.0, ctx=16384, config={"kv": "int8"})
+        rerun = trial("t3", tg=110.0, pp=0.0, ctx=16384, config={"kv": "int8"})
+        rerun["retry_reason"] = "Re-run of t0 as t3. The earlier trial stopped before it finished."
+        doc = self.render_report([stopped, rerun])
+        self.assertIn("Replaced by t3.", doc)
+        self.assertIn("Re-run of t0 as t3.", doc)
 
     def test_report_uses_multi_user_label_and_shows_retry_reason(self) -> None:
         row = trial("t2", tg=50.0, pp=0.0, ctx=65536, config={"kv": "int8"})

@@ -197,6 +197,12 @@ pub(super) fn readable_error(detail: &str) -> String {
             "Port {port} is already in use. Choose another port or leave it blank to let Forge pick one."
         );
     }
+    if detail.contains("would hold nothing") || detail.contains("no room for an expert") {
+        return "This GPU split leaves a card with no room for experts. Choose a different GPU mode or use fewer GPUs.".into();
+    }
+    if detail.contains("--kv-pool") && detail.contains("needs") && detail.contains("available") {
+        return "This configuration needs more GPU memory for the KV cache. Lower the context, choose a smaller KV format or use more GPUs.".into();
+    }
     if detail.contains("expert cache") || detail.contains("not enough device memory") {
         return "This configuration needs more GPU memory. Lower the context, choose a smaller KV format or use more GPUs.".into();
     }
@@ -254,6 +260,7 @@ fn config_json_block(value: &Value, max_h: f32, id: impl Into<ElementId>) -> Div
                 .w_full()
                 .max_h(px(max_h))
                 .overflow_y_scroll()
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .p(px(10.))
                 .child(
                     mono(json_pretty(value), 11., SECOND)
@@ -481,19 +488,51 @@ fn grouped_picks<'a>(
     groups
 }
 
+pub(super) fn retry_link(reason: &str) -> Option<(String, String)> {
+    let rest = reason
+        .strip_prefix("Re-measuring ")
+        .or_else(|| reason.strip_prefix("Re-run of "))?;
+    let (old, after) = rest.split_once(" as ")?;
+    let old = old.trim();
+    let new: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect();
+    (old.starts_with('t') && new.starts_with('t') && old.len() > 1 && new.len() > 1)
+        .then(|| (old.to_owned(), new.to_owned()))
+}
+
+fn replacements_from<'a>(
+    trials: impl Iterator<Item = &'a Value>,
+) -> std::collections::HashMap<String, String> {
+    trials
+        .filter_map(|trial| retry_link(trial["retry_reason"].as_str()?))
+        .collect()
+}
+
+fn replacements(trials: &[Value]) -> std::collections::HashMap<String, String> {
+    replacements_from(trials.iter())
+}
+
 fn result_has_anomalies(res: &crate::artifacts::ResultData) -> bool {
-    let any_in = |trials: &Value| {
-        trials
-            .as_array()
-            .is_some_and(|rows| rows.iter().any(has_anomalies))
+    let rows: Vec<&Value> = if let Some(trials) = res.outcome["trials"].as_array() {
+        trials.iter().collect()
+    } else if let Some(workloads) = res.summary["use_cases"].as_object() {
+        workloads
+            .values()
+            .filter_map(Value::as_array)
+            .flatten()
+            .collect()
+    } else {
+        res.ledger.iter().collect()
     };
-    if res.outcome["trials"].is_array() {
-        return any_in(&res.outcome["trials"]);
-    }
-    if let Some(workloads) = res.summary["use_cases"].as_object() {
-        return workloads.values().any(any_in);
-    }
-    res.ledger.iter().any(has_anomalies)
+    let replaced = replacements_from(rows.iter().copied());
+    rows.iter().any(|trial| {
+        has_anomalies(trial)
+            && !trial["trial_id"]
+                .as_str()
+                .is_some_and(|id| replaced.contains_key(id))
+    })
 }
 
 fn speed_text(rate: f64) -> String {
@@ -547,7 +586,6 @@ fn speed_comparison(winner: &Value, trials: &[Value], metric: &str) -> Option<St
             t["status"] == "OK"
                 && t["trial_id"] != winner["trial_id"]
                 && t["fixtures"] == winner["fixtures"]
-                && !crate::optimizer::has_anomalies(t)
         })
         .map(|t| rate_of(t, metric))
         .fold(0., f64::max);
@@ -1255,6 +1293,7 @@ impl Forge {
             },
         ));
         let changes = differences(&trials.iter().map(|t| &t["config"]).collect::<Vec<_>>());
+        let replaced = replacements(&trials);
         if trials.is_empty() {
             return group.child(label("No trials were recorded for this goal.", 13., MUTED));
         }
@@ -1270,7 +1309,7 @@ impl Forge {
                 .border_b_1()
                 .border_color(rgba(BORDER))
                 .child(row_cell("Trial".into(), 64., MUTED, false))
-                .child(row_cell("Status".into(), 122., MUTED, false))
+                .child(row_cell("Status".into(), 150., MUTED, false))
                 .child(row_cell(
                     if server {
                         "Per stream".into()
@@ -1303,6 +1342,7 @@ impl Forge {
             };
             let ctx = context_of(trial);
             let elapsed = trial["elapsed_s"].as_f64().unwrap_or(0.0);
+            let earlier = trial["earlier"] == true;
             let selected = self
                 .s
                 .selected_trial
@@ -1325,13 +1365,15 @@ impl Forge {
                 .child(row_cell(id.clone(), 64., SOFT, true))
                 .child(
                     row()
-                        .w(px(122.))
-                        .pr(px(10.))
+                        .w(px(150.))
+                        .pr(px(6.))
                         .flex_none()
+                        .gap(px(5.))
                         .child(status_badge(
                             super::trial_status(&status).to_owned(),
                             status_color,
-                        )),
+                        ))
+                        .when(earlier, |d| d.child(label("Earlier", 10.5, SOFT))),
                 )
                 .child(row_cell(speed("tg_tps"), 116., FG, true))
                 .child(row_cell(
@@ -1355,8 +1397,9 @@ impl Forge {
                 ui.s.selected_trial = Some((uc_clone.clone(), trial_clone.clone()));
                 cx.notify();
             }));
-            if trial["earlier"] == true {
-                table = table.child(label(format!("{id} · Before resume"), 12., SOFT).px(px(6.)));
+            if let Some(new_id) = replaced.get(&id) {
+                table = table
+                    .child(label(format!("{id} · Replaced by {new_id}."), 12., SOFT).px(px(6.)));
             }
             let saved_notes = self
                 .s
@@ -1382,6 +1425,7 @@ impl Forge {
                 if !rerun_added
                     && has_anomalies(trial)
                     && can_rerun
+                    && !replaced.contains_key(&id)
                     && let Some(record_id) = &rerun_id
                 {
                     let record_id = record_id.clone();
@@ -1472,6 +1516,7 @@ impl Forge {
                 .max_h(px(310.))
                 .overflow_y_scroll()
                 .overflow_x_scroll()
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .rounded(px(8.))
                 .bg(rgb(WELL))
                 .border_1()
@@ -2350,6 +2395,7 @@ impl Forge {
                         .max_h(px(300.))
                         .overflow_y_scroll()
                         .overflow_x_scroll()
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                         .p(px(10.))
                         .rounded(px(8.))
                         .bg(rgb(WELL))
@@ -2543,16 +2589,49 @@ mod tests {
     }
 
     #[test]
-    fn speed_comparison_ignores_anomalous_trials() {
+    fn speed_comparison_includes_flagged_trials_like_the_report() {
         let winner = json!({"trial_id":"t1","status":"OK","fixtures":"conv","tg_tps":200.0});
         let flagged = json!({"trial_id":"t2","status":"OK","fixtures":"conv","tg_tps":300.0,"anomalies":["Noisy"]});
         let clean = json!({"trial_id":"t3","status":"OK","fixtures":"conv","tg_tps":180.0});
         assert_eq!(
             super::speed_comparison(&winner, &[winner.clone(), flagged.clone(), clean], "tg_tps")
                 .as_deref(),
-            Some("The saved profile was 11.1% faster than the next fastest profile.")
+            Some("The saved profile was 33.3% slower than the fastest trial.")
         );
-        assert!(super::speed_comparison(&winner, &[winner.clone(), flagged], "tg_tps").is_none());
+        assert_eq!(
+            super::speed_comparison(&winner, &[winner.clone(), flagged], "tg_tps").as_deref(),
+            Some("The saved profile was 33.3% slower than the fastest trial.")
+        );
+        let flagged_winner = json!({"trial_id":"t4","status":"OK","fixtures":"conv","tg_tps":220.0,"anomalies":["Noisy"]});
+        let slow = json!({"trial_id":"t5","status":"OK","fixtures":"conv","tg_tps":48.0});
+        assert_eq!(
+            super::speed_comparison(&flagged_winner, &[flagged_winner.clone(), slow], "tg_tps")
+                .as_deref(),
+            Some("The saved profile was 358.3% faster than the next fastest profile.")
+        );
+    }
+
+    #[test]
+    fn retry_links_connect_old_and_new_trials() {
+        assert_eq!(
+            super::retry_link("Re-measuring t001 as t016. Throughput varied by 40%."),
+            Some(("t001".into(), "t016".into()))
+        );
+        assert_eq!(
+            super::retry_link(
+                "Re-run of t002 as t003. The earlier trial stopped before it finished."
+            ),
+            Some(("t002".into(), "t003".into()))
+        );
+        assert_eq!(super::retry_link("Throughput varied by 40%."), None);
+        let res = crate::artifacts::ResultData {
+            ledger: vec![
+                json!({"trial_id": "t001", "status": "OK", "anomalies": ["Noisy"]}),
+                json!({"trial_id": "t016", "status": "OK", "retry_reason": "Re-measuring t001 as t016. Noisy"}),
+            ],
+            ..Default::default()
+        };
+        assert!(!super::result_has_anomalies(&res));
     }
 
     #[test]

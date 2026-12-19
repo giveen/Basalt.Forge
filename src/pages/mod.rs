@@ -35,6 +35,7 @@ fn trial_status(status: &str) -> &str {
         "ERROR" => "Failed",
         "TIMEOUT" => "Timed out",
         "OOM" => "Out of memory",
+        "STOPPED" | "CRASHED_PREV" => "Stopped",
         other => other,
     }
 }
@@ -329,9 +330,9 @@ impl Forge {
                             self.s.modal,
                             Some(Modal::Confirm(PickPurpose::DiscardAndClose))
                         ) {
-                            "Stay to save your changes, or discard them and close Forge."
+                            "Keep editing to save your changes, or discard them and close Forge."
                         } else {
-                            "Stay on Settings to save your changes, or discard them and leave."
+                            "Keep editing to save your changes, or discard them and leave Settings."
                         },
                         14.,
                         SOFT,

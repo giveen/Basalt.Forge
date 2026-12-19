@@ -36,6 +36,23 @@ struct Envelope {
     prompts: Vec<PromptResult>,
 }
 
+pub fn totals_files(config: &Path, root: &Path) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    let mut push = |path: std::path::PathBuf| {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    };
+    if let Some(parent) = config.parent() {
+        push(parent.join("basalt_config.totals.json"));
+        if let Some(stem) = config.file_stem().and_then(|stem| stem.to_str()) {
+            push(parent.join(format!("{stem}.totals.json")));
+        }
+    }
+    push(root.join("basalt_config.totals.json"));
+    paths
+}
+
 pub fn verify_args(script: &Path, root: &Path, config: &Path) -> Vec<String> {
     vec![
         "-u".into(),
@@ -87,6 +104,21 @@ pub fn parse_output(stdout: &str, stderr: &str, code: Option<i32>) -> Result<Ver
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn totals_files_cover_profile_folder_and_working_folder() {
+        let files = totals_files(
+            Path::new("/tmp/run/basalt_config.json"),
+            Path::new("/tmp/basalt root"),
+        );
+        assert_eq!(
+            files,
+            vec![
+                std::path::PathBuf::from("/tmp/run/basalt_config.totals.json"),
+                std::path::PathBuf::from("/tmp/basalt root/basalt_config.totals.json"),
+            ]
+        );
+    }
 
     #[test]
     fn verify_args_keep_script_root_and_config_separate() {
