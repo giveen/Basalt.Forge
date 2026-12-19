@@ -133,8 +133,13 @@ impl Forge {
             .map(|r| r.engine_version.clone())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "Unknown".into());
-        let unsaved = s.settings.root != s.saved_settings.root
-            || s.settings.python != s.saved_settings.python;
+        let unsaved = !crate::paths::same_path(
+            std::path::Path::new(&s.settings.root),
+            std::path::Path::new(&s.saved_settings.root),
+        ) || !crate::paths::same_path(
+            std::path::Path::new(&s.settings.python),
+            std::path::Path::new(&s.saved_settings.python),
+        );
         let ready = s.report.as_ref().is_some_and(|r| r.valid);
         let status_color = if ready && !unsaved { GREEN } else { AMBER };
         let root_name = if unsaved {

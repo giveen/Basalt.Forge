@@ -27,6 +27,17 @@ pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Remove the Windows extended-length prefix from a saved path string.
+pub fn strip_verbatim_text(text: &str) -> String {
+    if text.contains(r"\\?\") {
+        strip_verbatim_prefix(Path::new(text))
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        text.to_string()
+    }
+}
+
 /// Canonicalize a path and return a plain path on Windows.
 ///
 /// Basalt resolves its own folders from the executable path. Windows extended
@@ -34,6 +45,29 @@ pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
 /// uses the same plain paths for runs, saves and display.
 pub fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
     fs::canonicalize(path).map(|path| strip_verbatim_prefix(&path))
+}
+
+fn windows_path_key(path: &Path) -> String {
+    strip_verbatim_prefix(path)
+        .to_string_lossy()
+        .replace('/', r"\")
+        .to_lowercase()
+}
+
+fn same_path_on(a: &Path, b: &Path, windows: bool) -> bool {
+    if windows {
+        windows_path_key(a) == windows_path_key(b)
+    } else {
+        strip_verbatim_prefix(a) == strip_verbatim_prefix(b)
+    }
+}
+
+/// Compare two paths the way the platform does.
+///
+/// Windows ignores case and accepts both slash styles. Other platforms compare
+/// path text as is.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    same_path_on(a, b, cfg!(windows))
 }
 
 #[cfg(test)]
@@ -69,6 +103,20 @@ mod tests {
     }
 
     #[test]
+    fn strips_saved_path_text_and_keeps_other_text() {
+        assert_eq!(
+            strip_verbatim_text(r"\\?\C:\Basalt\models\Test.basalt"),
+            r"C:\Basalt\models\Test.basalt"
+        );
+        assert_eq!(
+            strip_verbatim_text(r"\\?\Volume{6f9f2c1e-0000-0000-0000-100000000000}\data"),
+            r"\\?\Volume{6f9f2c1e-0000-0000-0000-100000000000}\data"
+        );
+        assert_eq!(strip_verbatim_text(r"C:\Basalt"), r"C:\Basalt");
+        assert_eq!(strip_verbatim_text(""), "");
+    }
+
+    #[test]
     fn canonicalize_returns_a_plain_absolute_path() {
         let base = std::env::temp_dir().join(format!(
             "basalt-forge-paths-{}-{}",
@@ -87,5 +135,69 @@ mod tests {
         );
         assert!(!plain.to_string_lossy().starts_with(r"\\?\"));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_paths_compare_without_case_or_slash_differences() {
+        assert!(same_path_on(
+            Path::new(r"C:\Models\Test.basalt"),
+            Path::new(r"c:\models\TEST.basalt"),
+            true
+        ));
+        assert!(same_path_on(
+            Path::new(r"\\?\C:\Models\Test.basalt"),
+            Path::new(r"C:/Models/Test.basalt"),
+            true
+        ));
+        assert!(same_path_on(
+            Path::new(r"\\?\UNC\Server\Share\Models"),
+            Path::new(r"\\server\share\models"),
+            true
+        ));
+        assert!(!same_path_on(
+            Path::new(r"C:\Models\one.basalt"),
+            Path::new(r"C:\Models\two.basalt"),
+            true
+        ));
+        assert!(!same_path_on(
+            Path::new("/Models/Test.basalt"),
+            Path::new("/models/test.basalt"),
+            false
+        ));
+        assert!(same_path(
+            Path::new("/Models/Test.basalt"),
+            Path::new("/Models/Test.basalt")
+        ));
+    }
+
+    #[test]
+    fn no_direct_canonicalize_calls_outside_this_module() {
+        fn scan(dir: &Path, offenders: &mut Vec<String>) {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    scan(&path, offenders);
+                    continue;
+                }
+                if path.extension().and_then(|ext| ext.to_str()) != Some("rs")
+                    || path.file_name().and_then(|name| name.to_str()) == Some("paths.rs")
+                {
+                    continue;
+                }
+                let text = fs::read_to_string(&path).unwrap();
+                if text.contains("fs::canonicalize") || text.contains(".canonicalize(") {
+                    offenders.push(path.display().to_string());
+                }
+            }
+        }
+        let mut offenders = Vec::new();
+        scan(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut offenders,
+        );
+        assert!(
+            offenders.is_empty(),
+            "Call paths::canonicalize instead of canonicalizing directly: {offenders:?}"
+        );
     }
 }

@@ -1631,8 +1631,14 @@ impl Forge {
             && self.s.active_run.is_none()
             && let Some(req) = &res.request
             && req.options == self.s.form
-            && req.model == self.s.settings.model_path
-            && req.root == self.s.settings.root
+            && crate::paths::same_path(
+                std::path::Path::new(&req.model),
+                std::path::Path::new(&self.s.settings.model_path),
+            )
+            && crate::paths::same_path(
+                std::path::Path::new(&req.root),
+                std::path::Path::new(&self.s.settings.root),
+            )
         {
             header_actions = header_actions.child(action(
                 cx,

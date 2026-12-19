@@ -781,7 +781,12 @@ impl Forge {
         if !path.is_file() {
             return None;
         }
-        if let Some(found) = self.s.models.iter().find(|m| m.path == raw) {
+        if let Some(found) = self
+            .s
+            .models
+            .iter()
+            .find(|m| crate::paths::same_path(Path::new(&m.path), Path::new(raw)))
+        {
             return Some(found.clone());
         }
         let meta = fs::metadata(&path).ok();
@@ -1766,12 +1771,15 @@ impl Forge {
     }
 
     pub fn save_settings(&mut self, cx: &mut Context<Self>) {
-        if (self.s.settings.root != self.s.saved_settings.root
-            || self.s.settings.python != self.s.saved_settings.python)
-            && !self.s.report.as_ref().is_some_and(|r| {
-                install::report_matches(r, &self.s.settings.root, &self.s.settings.python)
-            })
-        {
+        if (!crate::paths::same_path(
+            Path::new(&self.s.settings.root),
+            Path::new(&self.s.saved_settings.root),
+        ) || !crate::paths::same_path(
+            Path::new(&self.s.settings.python),
+            Path::new(&self.s.saved_settings.python),
+        )) && !self.s.report.as_ref().is_some_and(|r| {
+            install::report_matches(r, &self.s.settings.root, &self.s.settings.python)
+        }) {
             self.notice("Check the new install successfully before saving.", true);
             return;
         }

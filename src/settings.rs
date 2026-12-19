@@ -81,6 +81,14 @@ impl Settings {
                 .unwrap_or_else(default_runs_dir);
             settings.runs_dir = fallback.to_string_lossy().into_owned();
         }
+        // Older Windows versions saved extended paths. Turn them back into
+        // plain paths so the folder checks and Basalt lookup work again.
+        settings.root = crate::paths::strip_verbatim_text(&settings.root);
+        settings.python = crate::paths::strip_verbatim_text(&settings.python);
+        settings.models_dir = crate::paths::strip_verbatim_text(&settings.models_dir);
+        settings.runs_dir = crate::paths::strip_verbatim_text(&settings.runs_dir);
+        settings.model_path = crate::paths::strip_verbatim_text(&settings.model_path);
+        settings.last_model_dir = crate::paths::strip_verbatim_text(&settings.last_model_dir);
         settings
     }
 
@@ -93,10 +101,10 @@ impl Settings {
     }
 
     pub fn form_matches(&self, other: &Settings) -> bool {
-        self.root == other.root
-            && self.python == other.python
-            && self.models_dir == other.models_dir
-            && self.runs_dir == other.runs_dir
+        crate::paths::same_path(Path::new(&self.root), Path::new(&other.root))
+            && crate::paths::same_path(Path::new(&self.python), Path::new(&other.python))
+            && crate::paths::same_path(Path::new(&self.models_dir), Path::new(&other.models_dir))
+            && crate::paths::same_path(Path::new(&self.runs_dir), Path::new(&other.runs_dir))
     }
 }
 
@@ -260,13 +268,33 @@ fn read_records_dir(dir: &Path) -> (Vec<RunRecord>, Option<String>) {
     (records, damaged)
 }
 
-fn mark_interrupted(records: &mut [RunRecord]) -> Vec<String> {
+fn normalize_record_paths(record: &mut RunRecord) -> bool {
+    let dir = crate::paths::strip_verbatim_text(&record.dir);
+    let model = crate::paths::strip_verbatim_text(&record.model);
+    let config_path = crate::paths::strip_verbatim_text(&record.config_path);
+    let report_path = crate::paths::strip_verbatim_text(&record.report_path);
+    let changed = dir != record.dir
+        || model != record.model
+        || config_path != record.config_path
+        || report_path != record.report_path;
+    record.dir = dir;
+    record.model = model;
+    record.config_path = config_path;
+    record.report_path = report_path;
+    changed
+}
+
+fn normalize_records(records: &mut [RunRecord]) -> Vec<String> {
     let mut changed = Vec::new();
     for record in records {
+        let mut dirty = normalize_record_paths(record);
         if record.status == "running" {
             record.status = "interrupted".into();
             record.detail = "The app closed before this run finished.".into();
             record.updated = chrono::Local::now().to_rfc3339();
+            dirty = true;
+        }
+        if dirty {
             changed.push(record.id.clone());
         }
     }
@@ -282,7 +310,7 @@ fn read_history(path: &Path) -> (Vec<RunRecord>, Option<String>) {
     let dir = history_dir(path);
     if dir.is_dir() {
         let (mut records, mut notice) = read_records_dir(&dir);
-        let changed = mark_interrupted(&mut records);
+        let changed = normalize_records(&mut records);
         sort_records(&mut records);
         for record in records.iter().filter(|record| changed.contains(&record.id)) {
             if let Err(e) = write_record(&dir, record)
@@ -308,7 +336,7 @@ fn read_history(path: &Path) -> (Vec<RunRecord>, Option<String>) {
         ));
         recover_records(&bytes)
     });
-    mark_interrupted(&mut records);
+    normalize_records(&mut records);
     sort_records(&mut records);
     if let Err(e) = write_records(&dir, &records)
         && notice.is_none()
@@ -336,7 +364,7 @@ pub fn checked_run_folder(record: &RunRecord) -> Result<&Path> {
         dir.is_absolute()
             && dir.file_name().and_then(|n| n.to_str()) == Some(&record.id)
             && dir.symlink_metadata().is_ok_and(|m| m.is_dir())
-            && crate::paths::canonicalize(dir).is_ok_and(|p| p == dir),
+            && crate::paths::canonicalize(dir).is_ok_and(|p| crate::paths::same_path(&p, dir)),
         "The original run folder is missing or its location has changed."
     );
     for entry in fs::read_dir(dir)? {
@@ -364,10 +392,13 @@ pub fn checked_run_folder(record: &RunRecord) -> Result<&Path> {
         .context("Forge could not verify the original run request.")?;
     anyhow::ensure!(
         request.id == record.id
-            && request.run_dir == record.dir
-            && request.model == record.model
+            && crate::paths::same_path(Path::new(&request.run_dir), Path::new(&record.dir))
+            && crate::paths::same_path(Path::new(&request.model), Path::new(&record.model))
             && request.created == record.created
-            && Path::new(&request.config_path) == dir.join("basalt_config.json")
+            && crate::paths::same_path(
+                Path::new(&request.config_path),
+                &dir.join("basalt_config.json"),
+            )
             && !Path::new(&request.model).starts_with(dir),
         "The saved request does not match this run."
     );
@@ -752,6 +783,62 @@ mod tests {
 
         let missing = temp.path().join("missing.json");
         assert!(load_recent_file(&missing).is_empty());
+    }
+
+    #[test]
+    fn load_strips_old_windows_extended_paths() {
+        let temp = Temp::new("extended-settings");
+        let path = temp.path().join("settings.json");
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "root": r"\\?\C:\Basalt",
+                "python": r"\\?\C:\Basalt\.venv\Scripts\python.exe",
+                "models_dir": r"\\?\C:\Basalt\models",
+                "runs_dir": r"\\?\C:\Basalt Forge\runs",
+                "model_path": r"\\?\C:\Basalt\models\MoE.basalt",
+                "last_model_dir": r"\\?\C:\Basalt\models",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.root, r"C:\Basalt");
+        assert_eq!(loaded.python, r"C:\Basalt\.venv\Scripts\python.exe");
+        assert_eq!(loaded.models_dir, r"C:\Basalt\models");
+        assert_eq!(loaded.runs_dir, r"C:\Basalt Forge\runs");
+        assert_eq!(loaded.model_path, r"C:\Basalt\models\MoE.basalt");
+        assert_eq!(loaded.last_model_dir, r"C:\Basalt\models");
+    }
+
+    #[test]
+    fn history_load_strips_old_windows_extended_paths_and_saves_them_plain() {
+        let temp = Temp::new("extended-history");
+        let index = temp.path().join("recent-runs.json");
+        let mut old = record("old-run", "done", "2026-01-01T00:00:00+00:00");
+        old.dir = r"\\?\C:\Basalt Forge\runs\old-run".into();
+        old.model = r"\\?\C:\Basalt\models\MoE.basalt".into();
+        old.config_path = r"\\?\C:\Basalt Forge\runs\old-run\basalt_config.json".into();
+        old.report_path = r"\\?\C:\Basalt Forge\runs\old-run\report.html".into();
+        write_record(&history_dir(&index), &old).unwrap();
+
+        let loaded = load_recent_file(&index);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].dir, r"C:\Basalt Forge\runs\old-run");
+        assert_eq!(loaded[0].model, r"C:\Basalt\models\MoE.basalt");
+        assert_eq!(
+            loaded[0].config_path,
+            r"C:\Basalt Forge\runs\old-run\basalt_config.json"
+        );
+        assert_eq!(
+            loaded[0].report_path,
+            r"C:\Basalt Forge\runs\old-run\report.html"
+        );
+        let saved: RunRecord = serde_json::from_slice(
+            &fs::read(history_dir(&index).join(record_file_name("old-run"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.dir, r"C:\Basalt Forge\runs\old-run");
     }
 
     #[test]

@@ -2133,6 +2133,47 @@ mod tests {
     }
 
     #[test]
+    fn request_args_and_saved_request_use_plain_paths_with_spaces() {
+        let temp = Temp::new("plain paths");
+        let install = temp.path().join("Basalt Install");
+        let model_dir = temp.path().join("Models With Space");
+        fs::create_dir_all(&install).unwrap();
+        fs::create_dir_all(&model_dir).unwrap();
+        let model = model_dir.join("MoE Test.basalt");
+        fs::write(&model, b"pack").unwrap();
+        let runs = temp.path().join("Runs Output");
+        let opts = FormOptions {
+            mode: Mode::Run,
+            goal: Goal::Agents,
+            ..Default::default()
+        };
+        let request = prepare_request(&install, &model, &opts, "", &runs).unwrap();
+        for value in [
+            &request.root,
+            &request.model,
+            &request.run_dir,
+            &request.config_path,
+            &request.report_path,
+        ] {
+            assert!(Path::new(value).is_absolute(), "{value} is not absolute");
+            assert!(!value.contains(r"\\?\"), "{value} has an extended prefix");
+        }
+        assert!(
+            request.args.iter().all(|arg| !arg.contains(r"\\?\")),
+            "args contain an extended prefix: {:?}",
+            request.args
+        );
+        let saved =
+            fs::read_to_string(Path::new(&request.run_dir).join("forge-request.json")).unwrap();
+        assert!(!saved.contains(r"\\?\"), "{saved}");
+        let resumed = resume_args(&request).unwrap();
+        assert!(
+            resumed.iter().all(|arg| !arg.contains(r"\\?\")),
+            "resume args contain an extended prefix: {resumed:?}"
+        );
+    }
+
+    #[test]
     fn retry_flagged_args_resume_the_same_run_and_select_a_trial() {
         let temp = Temp::new("retry-args");
         let model = write_model(&temp);

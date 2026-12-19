@@ -49,14 +49,31 @@ pub fn save_result_json(dir: &Path, outcome: &Value) -> anyhow::Result<()> {
     write_json_atomic(&dir.join("forge-result.json"), outcome)
 }
 
+fn normalize_request_paths(request: &mut RunRequest) {
+    request.root = crate::paths::strip_verbatim_text(&request.root);
+    request.model = crate::paths::strip_verbatim_text(&request.model);
+    request.run_dir = crate::paths::strip_verbatim_text(&request.run_dir);
+    request.config_path = crate::paths::strip_verbatim_text(&request.config_path);
+    request.report_path = crate::paths::strip_verbatim_text(&request.report_path);
+    request.python_override = crate::paths::strip_verbatim_text(&request.python_override);
+    for arg in &mut request.args {
+        *arg = crate::paths::strip_verbatim_text(arg);
+    }
+}
+
 pub fn load_request(dir: &Path) -> Option<RunRequest> {
-    fs::read(dir.join("forge-request.json"))
+    let mut request = fs::read(dir.join("forge-request.json"))
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<RunRequest>(&bytes).ok())
+        .and_then(|bytes| serde_json::from_slice::<RunRequest>(&bytes).ok())?;
+    normalize_request_paths(&mut request);
+    Some(request)
 }
 
 pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
-    let dir = PathBuf::from(dir);
+    let dir = match dir.to_str() {
+        Some(text) => PathBuf::from(crate::paths::strip_verbatim_text(text)),
+        None => dir.to_path_buf(),
+    };
     let outcome = read_json(&dir.join("forge-result.json"));
     let summary = read_json(&dir.join("summary.json"));
     let probe = read_json(&dir.join("probe.json"));
@@ -67,7 +84,7 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
         .get("config_path")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+        .map(|s| PathBuf::from(crate::paths::strip_verbatim_text(s)));
     // A resumed run can leave the previous configuration in this folder.
     let rejected = outcome
         .get("valid")
@@ -90,7 +107,7 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
         .get("html_path")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+        .map(|s| PathBuf::from(crate::paths::strip_verbatim_text(s)));
     if report_path.is_none() {
         let fallback = dir.join("report.html");
         if fallback.is_file() {
@@ -334,6 +351,77 @@ mod tests {
         assert_eq!(done.outcome["ok"], true);
 
         assert!(load_request(&temp.path().join("missing")).is_none());
+    }
+
+    #[test]
+    fn old_windows_extended_paths_are_stripped_from_request_result_and_verify_args() {
+        let temp = Temp::new("extended-paths");
+        let run = temp.path().join("run");
+        fs::create_dir_all(&run).unwrap();
+        let model = temp.path().join("model.basalt");
+        fs::write(&model, b"pack").unwrap();
+        let mut req = request(&run, temp.path(), &model);
+        req.root = r"\\?\C:\Basalt".into();
+        req.model = r"\\?\C:\Basalt\models\MoE.basalt".into();
+        req.run_dir = r"\\?\C:\Basalt Forge\runs\run-1".into();
+        req.config_path = r"\\?\C:\Basalt Forge\runs\run-1\basalt_config.json".into();
+        req.report_path = r"\\?\C:\Basalt Forge\runs\run-1\report.html".into();
+        req.python_override = r"\\?\C:\Basalt\.venv\Scripts\python.exe".into();
+        req.args = vec![
+            "--run".into(),
+            "--basalt-root".into(),
+            r"\\?\C:\Basalt".into(),
+            "--out".into(),
+            r"\\?\C:\Basalt Forge\runs\run-1".into(),
+        ];
+        write_json_atomic(&run.join("forge-request.json"), &req).unwrap();
+        write_json_atomic(
+            &run.join("forge-result.json"),
+            &json!({
+                "ok": true,
+                "config_path": r"\\?\C:\Basalt Forge\runs\run-1\basalt_config.json",
+                "html_path": r"\\?\C:\Basalt Forge\runs\run-1\report.html",
+            }),
+        )
+        .unwrap();
+
+        let loaded = load_result(&run, None);
+        let request = loaded.request.as_ref().unwrap();
+        assert_eq!(request.root, r"C:\Basalt");
+        assert_eq!(request.model, r"C:\Basalt\models\MoE.basalt");
+        assert_eq!(request.run_dir, r"C:\Basalt Forge\runs\run-1");
+        assert_eq!(
+            request.config_path,
+            r"C:\Basalt Forge\runs\run-1\basalt_config.json"
+        );
+        assert_eq!(
+            request.report_path,
+            r"C:\Basalt Forge\runs\run-1\report.html"
+        );
+        assert_eq!(
+            request.python_override,
+            r"C:\Basalt\.venv\Scripts\python.exe"
+        );
+        assert!(request.args.iter().all(|arg| !arg.contains(r"\\?\")));
+        assert_eq!(request.args[2], r"C:\Basalt");
+        assert_eq!(request.args[4], r"C:\Basalt Forge\runs\run-1");
+        assert_eq!(
+            loaded.config_path.as_deref(),
+            Some(Path::new(r"C:\Basalt Forge\runs\run-1\basalt_config.json"))
+        );
+        assert_eq!(
+            loaded.report_path.as_deref(),
+            Some(Path::new(r"C:\Basalt Forge\runs\run-1\report.html"))
+        );
+
+        let verify = crate::verify::verify_args(
+            Path::new(r"C:\Basalt\tools\forge_verify.py"),
+            &request.root_path(),
+            loaded.config_path.as_ref().unwrap(),
+        );
+        assert!(verify.iter().all(|arg| !arg.contains(r"\\?\")));
+        assert!(verify.contains(&r"C:\Basalt".to_string()));
+        assert!(verify.contains(&r"C:\Basalt Forge\runs\run-1\basalt_config.json".to_string()));
     }
 
     #[test]

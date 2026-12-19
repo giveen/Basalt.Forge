@@ -410,7 +410,12 @@ impl Forge {
         let s = &self.s;
         let form = &s.form;
         // Render the last scan. request_run and start_run check the actual files.
-        let selected = s.models.iter().find(|m| m.path == s.settings.model_path);
+        let selected = s.models.iter().find(|m| {
+            crate::paths::same_path(
+                std::path::Path::new(&m.path),
+                std::path::Path::new(&s.settings.model_path),
+            )
+        });
         let narrow = window_is_narrow(width);
         let install_ready = s.report.as_ref().is_some_and(|r| r.valid);
         let blocker = if !install_ready {
@@ -568,7 +573,10 @@ impl Forge {
                 .when(visible.start > 0, |d| d.child(model_spacer(visible.start)))
                 .children(visible.map(|i| {
                     let model = &s.models[i];
-                    let is_selected = s.settings.model_path == model.path;
+                    let is_selected = crate::paths::same_path(
+                        std::path::Path::new(&s.settings.model_path),
+                        std::path::Path::new(&model.path),
+                    );
                     let path = model.path.clone();
                     let tooltip_path = if model.description.is_empty() {
                         path.clone()

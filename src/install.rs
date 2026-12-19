@@ -109,10 +109,11 @@ pub fn report_matches(report: &InstallReport, root: &str, python_override: &str)
         return false;
     }
     let root_path = absolute_path(&expand_path(root));
-    if report.root != root_path {
+    if !crate::paths::same_path(&report.root, &root_path) {
         return false;
     }
-    resolve_python(&root_path, python_override).to_string_lossy() == report.python
+    let python = resolve_python(&root_path, python_override);
+    crate::paths::same_path(&python, Path::new(&report.python))
 }
 
 fn is_basalt_engine(name: &str) -> bool {
