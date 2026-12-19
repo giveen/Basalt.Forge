@@ -1836,6 +1836,11 @@ impl Forge {
         cx.notify();
     }
 
+    pub fn set_vision(&mut self, vision: crate::optimizer::Vision, cx: &mut Context<Self>) {
+        self.s.form.vision = vision;
+        cx.notify();
+    }
+
     pub fn toggle_bool(&mut self, key: &'static str, cx: &mut Context<Self>) {
         match key {
             "screen" => self.s.form.screen = !self.s.form.screen,

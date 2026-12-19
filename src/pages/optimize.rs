@@ -1,5 +1,5 @@
 use crate::app::{Forge, content_padding, window_is_narrow};
-use crate::optimizer::{Ceiling, Goal, KvFloor, Mode};
+use crate::optimizer::{Ceiling, Goal, KvFloor, Mode, Vision};
 use crate::settings::format_size;
 use crate::state::Page;
 use crate::theme::*;
@@ -885,6 +885,27 @@ impl Forge {
                                     kv.label().into(),
                                     form.min_kv == *kv,
                                     move |ui, cx| ui.set_min_kv(*kv, cx),
+                                )
+                            }),
+                        )),
+                )
+                .child(
+                    col()
+                        .gap(px(6.))
+                        .child(label("Vision", 12.5, SOFT))
+                        .child(label(
+                            "Dynamic adds vision mode and the media cache when the model pack supports vision. Off disables vision.",
+                            11.5,
+                            MUTED,
+                        ))
+                        .child(row().flex_wrap().gap(px(6.)).children(
+                            Vision::ALL.iter().enumerate().map(|(i, vision)| {
+                                choice_chip(
+                                    cx,
+                                    ("vision", i),
+                                    vision.label().into(),
+                                    form.vision == *vision,
+                                    move |ui, cx| ui.set_vision(*vision, cx),
                                 )
                             }),
                         )),

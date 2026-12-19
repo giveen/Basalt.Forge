@@ -264,6 +264,7 @@ Open **Advanced options** to set:
 - **Minimum stream rate** and **Minimum decode rate**
 - **Iterate passes**, **Repetitions**, **Levels**, **Maximum runs**, and **Timeout (seconds)**
 - **Context ceiling probe**: **Default**, **On**, or **Off**. For **Run optimizer**, **On** adds `--probe-ceiling` and **Off** adds `--no-probe-ceiling`; **Default** adds neither.
+- **Vision**: **Dynamic** or **Off**. **Dynamic** is the default. It adds `--vision dynamic` and `--media-cache` when the model pack supports vision. **Off** adds `--no-vision` and leaves vision flags out of new trial configs and saved profiles. This applies to all modes.
 - Checkboxes: **Morris screening**, **Confirm optimum**, **Exhaustive sweep**, **Include experimental**, **Allow lossy settings**, and **Skip fit pruning**
 - **Pins (one NAME=VALUE per line)** and **Factor overrides (one NAME=v1,v2 per line)**
 

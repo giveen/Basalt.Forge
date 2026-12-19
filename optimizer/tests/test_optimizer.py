@@ -704,6 +704,45 @@ class QuickComparisonTests(unittest.TestCase):
             self.assertEqual(cfg["vision"], "dynamic")
             self.assertTrue(cfg["media_cache"])
 
+    def test_vision_can_be_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "profile.json"
+            options = ["--no-vision", "--no-probe-ceiling", "--config-out", str(cfg)]
+            calls, _ = self.run_cli(*options, vision=True)
+            _, preview = self.run_cli(*options, plan=True, vision=True)
+            self.assertTrue(calls)
+            self.assertEqual(preview["candidates"], calls)
+            for candidate in calls:
+                self.assertNotIn("vision", candidate)
+                self.assertNotIn("media_cache", candidate)
+            saved = json.loads(cfg.read_text())["models"][0]
+            self.assertNotIn("vision", saved)
+            self.assertNotIn("media-cache", saved)
+            saved_with_vision = Path(tmp) / "saved-vision.json"
+            saved_with_vision.write_text(json.dumps({
+                "version": 2,
+                "models": [{"model": str(Path("test.basalt").resolve()), "gpu": "0",
+                            "vision": "dynamic", "media-cache": True}],
+                "engine": {},
+            }))
+            compare = ["--compare-config", str(saved_with_vision), "--no-vision", "--no-probe-ceiling",
+                       "--config-out", str(Path(tmp) / "winner.json")]
+            calls, _ = self.run_cli(*compare, vision=True)
+            _, preview = self.run_cli(*compare, plan=True, vision=True)
+            self.assertTrue(calls)
+            self.assertEqual(preview["candidates"], calls)
+            for candidate in calls:
+                self.assertNotIn("vision", candidate)
+                self.assertNotIn("media_cache", candidate)
+            calls, instant = self.run_cli("--no-vision", "--instant-config", str(cfg), vision=True)
+            self.assertEqual(calls, [])
+            self.assertTrue(instant["valid"])
+            self.assertNotIn("vision", instant["config"])
+            self.assertNotIn("media_cache", instant["config"])
+            saved = json.loads(cfg.read_text())["models"][0]
+            self.assertNotIn("vision", saved)
+            self.assertNotIn("media-cache", saved)
+
     def test_auto_preview_uses_the_same_start_as_execution(self):
         options = ["--use-case", "auto", "--no-probe-ceiling"]
         _, preview = self.run_cli(*options, plan=True)

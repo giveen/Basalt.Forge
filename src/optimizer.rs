@@ -162,6 +162,23 @@ pub enum Ceiling {
     Off,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Vision {
+    Dynamic,
+    Off,
+}
+
+impl Vision {
+    pub const ALL: [Vision; 2] = [Vision::Dynamic, Vision::Off];
+    pub fn label(self) -> &'static str {
+        match self {
+            Vision::Dynamic => "Dynamic",
+            Vision::Off => "Off",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct FormOptions {
@@ -193,6 +210,7 @@ pub struct FormOptions {
     pub allow_lossy: bool,
     pub no_fit_prune: bool,
     pub ceiling: Ceiling,
+    pub vision: Vision,
     pub pins: String,
     pub factors: String,
 }
@@ -228,6 +246,7 @@ impl Default for FormOptions {
             allow_lossy: false,
             no_fit_prune: false,
             ceiling: Ceiling::Default,
+            vision: Vision::Dynamic,
             pins: String::new(),
             factors: String::new(),
         }
@@ -501,6 +520,9 @@ fn common_args(
     }
     if opts.no_fit_prune {
         push_flag(args, "--no-fit-prune");
+    }
+    if opts.vision == Vision::Off {
+        push_flag(args, "--no-vision");
     }
     for (name, value) in pins {
         push_value(args, "--pin", format!("{name}={value}"));
@@ -1393,6 +1415,31 @@ mod tests {
     }
 
     #[test]
+    fn vision_off_skips_vision_for_every_mode() {
+        let temp = Temp::new("vision");
+        let model = write_model(&temp);
+        let paths = run_paths(&temp);
+        let default = FormOptions::default();
+        assert_eq!(default.vision, Vision::Dynamic);
+        assert_eq!(Vision::ALL.map(Vision::label), ["Dynamic", "Off"]);
+        let restored: FormOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(restored.vision, Vision::Dynamic);
+        let mut opts = FormOptions {
+            vision: Vision::Off,
+            ..Default::default()
+        };
+        for mode in [Mode::Instant, Mode::Plan, Mode::Run] {
+            opts.mode = mode;
+            let args = make_args(temp.path(), &opts, &model, mode, &paths, false).unwrap();
+            assert!(args.contains(&"--no-vision".to_string()), "{mode:?}");
+        }
+        opts.mode = Mode::Run;
+        opts.vision = Vision::Dynamic;
+        let args = make_args(temp.path(), &opts, &model, Mode::Run, &paths, false).unwrap();
+        assert!(!args.contains(&"--no-vision".to_string()));
+    }
+
+    #[test]
     fn selected_kv_rejects_conflicting_advanced_pin() {
         let opts = FormOptions {
             min_kv: KvFloor::Int8,
@@ -1439,6 +1486,7 @@ mod tests {
             "--include-experimental",
             "--allow-lossy",
             "--no-fit-prune",
+            "--no-vision",
             "--pin",
             "--factor",
         ] {
@@ -1536,6 +1584,7 @@ mod tests {
             allow_lossy: true,
             no_fit_prune: true,
             ceiling: Ceiling::Off,
+            vision: Vision::Off,
             pins: "kv=fp16".into(),
             factors: "spec=6,10".into(),
         };
@@ -1569,6 +1618,7 @@ mod tests {
             "--include-experimental",
             "--allow-lossy",
             "--no-fit-prune",
+            "--no-vision",
         ] {
             assert!(plan.contains(&flag.to_string()), "missing {flag}");
         }
@@ -1603,6 +1653,7 @@ mod tests {
             "--include-experimental",
             "--allow-lossy",
             "--no-fit-prune",
+            "--no-vision",
             "--screen",
             "--confirm",
             "--exhaustive",
@@ -1666,6 +1717,7 @@ mod tests {
             allow_lossy: true,
             no_fit_prune: true,
             ceiling: Ceiling::On,
+            vision: Vision::Dynamic,
             pins: "kv=int8\n\n  spec = 16  \n".into(),
             factors: "kv=fp16,int8\nspec=6,10,16\n".into(),
         };
@@ -1704,6 +1756,7 @@ mod tests {
             assert!(args.contains(&flag.to_string()), "missing {flag}");
         }
         assert!(!args.contains(&"--no-probe-ceiling".to_string()));
+        assert!(!args.contains(&"--no-vision".to_string()));
         assert_eq!(
             flag_values(&args, "--pin"),
             vec!["kv=int8".to_string(), "spec=16".to_string()]

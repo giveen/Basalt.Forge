@@ -94,6 +94,10 @@ def _parse_pins(items: list[str]) -> dict[str, Any]:
     return pins
 
 
+def _without_vision(cfg: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in cfg.items() if k not in ("vision", "media_cache")}
+
+
 def _apply_pins(cfg: dict[str, Any], pins: dict[str, Any], probe=None) -> dict[str, Any]:
     out = dict(cfg)
     for k, v in pins.items():
@@ -377,6 +381,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--factor", action="append", default=[])
     ap.add_argument("--pin", action="append", default=[])
     ap.add_argument("--no-fit-prune", action="store_true")
+    ap.add_argument("--no-vision", action="store_true", help="Disable --vision dynamic and --media-cache for vision models")
     ap.add_argument("--out", default="")
     ap.add_argument("--resume", default="")
     ap.add_argument("--retry-flagged", action="store_true",
@@ -647,6 +652,8 @@ def main(argv: list[str] | None = None) -> int:
                 fit_cache=None if inst_uc.name == "multi-user" else inst_fit,
             )
             inst_cfg = _apply_pins(inst_cfg, pins, probe)
+            if a.no_vision:
+                inst_cfg = _without_vision(inst_cfg)
             inst_cfg = _size_context(inst_cfg, probe, inst_uc, a, anchor=True)
             if inst_fit is not None:
                 fv = inst_fit.check(inst_cfg)
@@ -687,6 +694,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             inst_cfg = recommend_instant_config(probe, baseline, USE_CASES["single"], fit_cache=inst_fit)
             inst_cfg = _apply_pins(inst_cfg, pins, probe)
+            if a.no_vision:
+                inst_cfg = _without_vision(inst_cfg)
             if inst_fit is not None:
                 fv = inst_fit.check(inst_cfg)
                 if not fv.ok:
@@ -793,10 +802,15 @@ def main(argv: list[str] | None = None) -> int:
             if reference:
                 oa_name = "Auto · native context first, second profile if below community target"
             preview_candidates = [anchor, *choices[:max(0, planned - 1)]]
-            if probe.pack.has_vision:
-                preview_candidates = [{"media_cache": True, **c, "vision": c.get("vision", "dynamic")}
-                                      for c in preview_candidates]
-                anchor = preview_candidates[0]
+            if a.no_vision:
+                preview_candidates = [_without_vision(c) for c in preview_candidates]
+            elif probe.pack.has_vision:
+                preview_candidates = [
+                    dict(c) if str(c.get("vision", "")).strip().lower() == "off"
+                    else {"media_cache": True, **c, "vision": c.get("vision", "dynamic")}
+                    for c in preview_candidates
+                ]
+            anchor = preview_candidates[0]
         plan_doc = {
             "mode": "plan-only",
             "model": probe.pack.model or probe.pack.arch,
@@ -903,7 +917,9 @@ def main(argv: list[str] | None = None) -> int:
         nonlocal trial_counter
         if not (a.compare_config or a.isolate):
             cfg = _size_context(cfg, probe, uc, a)
-        if probe.pack.has_vision and "vision" not in cfg:
+        if a.no_vision:
+            cfg = _without_vision(cfg)
+        elif probe.pack.has_vision and "vision" not in cfg:
             cfg = {"media_cache": True, **cfg, "vision": "dynamic"}
         ckey = retry_key or config_key({"config": cfg, "context": context})
         existing = ledger.get(ckey)
