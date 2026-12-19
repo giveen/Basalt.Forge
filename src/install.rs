@@ -77,7 +77,7 @@ pub fn absolute_path(path: &Path) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(path)
     };
-    fs::canonicalize(&joined).unwrap_or(joined)
+    crate::paths::canonicalize(&joined).unwrap_or(joined)
 }
 
 fn absolute_path_keep_last(path: &Path) -> PathBuf {
@@ -89,7 +89,7 @@ fn absolute_path_keep_last(path: &Path) -> PathBuf {
             .join(path)
     };
     if let (Some(parent), Some(name)) = (joined.parent(), joined.file_name())
-        && let Ok(parent) = fs::canonicalize(parent)
+        && let Ok(parent) = crate::paths::canonicalize(parent)
     {
         return parent.join(name);
     }
@@ -141,7 +141,7 @@ pub fn resolve_root(input: &str) -> Result<PathBuf, String> {
         return Err("Choose the Basalt folder or the basalt binary.".into());
     }
     let path = expand_path(raw);
-    let canonical = fs::canonicalize(&path)
+    let canonical = crate::paths::canonicalize(&path)
         .map_err(|_| format!("This path does not exist: {}", path.display()))?;
     if canonical.is_file() {
         let name = canonical
@@ -173,7 +173,7 @@ pub fn resolve_root(input: &str) -> Result<PathBuf, String> {
             candidates.push(grand.to_path_buf());
         }
         if let Some(root) = candidates.iter().find(|p| looks_like_root(p)) {
-            return Ok(fs::canonicalize(root).unwrap_or_else(|_| root.clone()));
+            return Ok(crate::paths::canonicalize(root).unwrap_or_else(|_| root.clone()));
         }
         return Err(format!(
             "Could not find a Basalt install around {}. Choose the Basalt project folder.",
@@ -191,7 +191,7 @@ pub fn resolve_root(input: &str) -> Result<PathBuf, String> {
         }
     }
     if let Some(root) = candidates.iter().find(|p| looks_like_root(p)) {
-        return Ok(fs::canonicalize(root).unwrap_or_else(|_| root.clone()));
+        return Ok(crate::paths::canonicalize(root).unwrap_or_else(|_| root.clone()));
     }
     Err(format!(
         "{} does not look like a Basalt project or install folder.",
@@ -346,7 +346,7 @@ fn describe_doctor(doc: &Value) -> String {
 }
 
 pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
-    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root = crate::paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut report = InstallReport {
         root: root.clone(),
         ..Default::default()
@@ -715,7 +715,7 @@ mod tests {
                 std::process::id()
             ));
             fs::create_dir_all(&base).unwrap();
-            Self(fs::canonicalize(&base).unwrap_or(base))
+            Self(crate::paths::canonicalize(&base).unwrap_or(base))
         }
         fn path(&self) -> &Path {
             &self.0
@@ -857,11 +857,11 @@ exit 2
         let resolved = resolve_python(&root, "");
         assert_eq!(
             resolved,
-            fs::canonicalize(root.join(".venv").join("bin"))
+            crate::paths::canonicalize(root.join(".venv").join("bin"))
                 .unwrap()
                 .join("python")
         );
-        assert_ne!(resolved, fs::canonicalize(&target).unwrap());
+        assert_ne!(resolved, crate::paths::canonicalize(&target).unwrap());
     }
 
     #[cfg(target_os = "linux")]

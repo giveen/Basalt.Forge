@@ -94,7 +94,7 @@ pub fn discover(root: &Path, extra_dirs: &[String]) -> Vec<ModelPack> {
     for dir in dirs {
         // Entries below the root exclude symlinks. Resolve the root once,
         // including aliases from the previously selected pack's folder.
-        let dir = fs::canonicalize(&dir).unwrap_or(dir);
+        let dir = crate::paths::canonicalize(&dir).unwrap_or(dir);
         if !roots.insert(dir.clone()) {
             continue;
         }
@@ -204,7 +204,7 @@ mod tests {
                 std::process::id()
             ));
             fs::create_dir_all(&base).unwrap();
-            Self(fs::canonicalize(&base).unwrap_or(base))
+            Self(crate::paths::canonicalize(&base).unwrap_or(base))
         }
         fn path(&self) -> &Path {
             &self.0
@@ -282,7 +282,7 @@ mod tests {
         let root_model = found.iter().find(|m| m.name == "root.basalt").unwrap();
         assert_eq!(
             Path::new(&root_model.dir),
-            fs::canonicalize(&models).unwrap()
+            crate::paths::canonicalize(&models).unwrap()
         );
 
         let without_extra = discover(&root, &[]);

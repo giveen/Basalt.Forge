@@ -78,7 +78,7 @@ pub fn ensure_extracted_in(base: &Path) -> Result<PathBuf, String> {
         crate::settings::write_atomic(&path, content.as_bytes())
             .map_err(|e| format!("Could not unpack the built-in optimizer: {e}"))?;
     }
-    Ok(fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf()))
+    Ok(crate::paths::canonicalize(base).unwrap_or_else(|_| base.to_path_buf()))
 }
 
 pub fn script_path(extracted: &Path) -> PathBuf {
@@ -117,7 +117,7 @@ mod tests {
                 std::process::id()
             ));
             fs::create_dir_all(&base).unwrap();
-            Self(fs::canonicalize(&base).unwrap_or(base))
+            Self(crate::paths::canonicalize(&base).unwrap_or(base))
         }
         pub(super) fn path(&self) -> &Path {
             &self.0
@@ -135,7 +135,7 @@ mod tests {
         let temp = Temp::new("extract");
         let base = temp.path().join("optimizer");
         let extracted = ensure_extracted_in(&base).unwrap();
-        assert_eq!(extracted, fs::canonicalize(&base).unwrap());
+        assert_eq!(extracted, crate::paths::canonicalize(&base).unwrap());
         for (relative, content) in FILES {
             let path = extracted.join(relative);
             assert!(path.is_file(), "missing {}", path.display());

@@ -785,7 +785,7 @@ impl Forge {
             return Some(found.clone());
         }
         let meta = fs::metadata(&path).ok();
-        let canonical = fs::canonicalize(&path).unwrap_or(path);
+        let canonical = crate::paths::canonicalize(&path).unwrap_or(path);
         Some(ModelPack {
             description: String::new(),
             path: canonical.to_string_lossy().into_owned(),
@@ -808,7 +808,7 @@ impl Forge {
             self.notice(format!("The model pack does not exist: {path}"), true);
             return;
         }
-        let canonical = fs::canonicalize(&path_buf).unwrap_or(path_buf.clone());
+        let canonical = crate::paths::canonicalize(&path_buf).unwrap_or(path_buf.clone());
         let text = canonical.to_string_lossy().into_owned();
         self.s.settings.model_path = text;
         self.s.settings.last_model_dir = canonical

@@ -171,7 +171,7 @@ mod tests {
                 std::process::id()
             ));
             fs::create_dir_all(&base).unwrap();
-            Self(fs::canonicalize(&base).unwrap_or(base))
+            Self(crate::paths::canonicalize(&base).unwrap_or(base))
         }
         fn path(&self) -> &Path {
             &self.0

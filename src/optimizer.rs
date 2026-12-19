@@ -536,8 +536,8 @@ pub fn make_args(
             model.display()
         ));
     }
-    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let model = fs::canonicalize(model).unwrap_or_else(|_| model.to_path_buf());
+    let root = crate::paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let model = crate::paths::canonicalize(model).unwrap_or_else(|_| model.to_path_buf());
     let mut args = Vec::new();
     push_value(&mut args, "--basalt-root", root.display());
     push_value(&mut args, "--model", model.display());
@@ -601,7 +601,7 @@ pub fn create_run_dir(base: &Path, model: &Path) -> Result<PathBuf, String> {
             .join(base)
     };
     fs::create_dir_all(&base).map_err(|e| format!("Could not create {}: {e}", base.display()))?;
-    let base = fs::canonicalize(&base).unwrap_or(base);
+    let base = crate::paths::canonicalize(&base).unwrap_or(base);
     let stem = model
         .file_stem()
         .and_then(|s| s.to_str())
@@ -670,8 +670,8 @@ pub fn prepare_request(
         run_dir: run_dir.clone(),
     };
     let args = make_args(root, opts, model, opts.mode, &paths, false)?;
-    let model_abs = fs::canonicalize(model).unwrap_or_else(|_| model.to_path_buf());
-    let root_abs = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let model_abs = crate::paths::canonicalize(model).unwrap_or_else(|_| model.to_path_buf());
+    let root_abs = crate::paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let created = chrono::Local::now().to_rfc3339();
     let id = run_dir
         .file_name()
@@ -1128,7 +1128,7 @@ mod tests {
                 std::process::id()
             ));
             fs::create_dir_all(&base).unwrap();
-            let canonical = fs::canonicalize(&base).unwrap_or(base);
+            let canonical = crate::paths::canonicalize(&base).unwrap_or(base);
             Self(canonical)
         }
 
@@ -1177,7 +1177,7 @@ mod tests {
     }
 
     fn path_string(path: &Path) -> String {
-        fs::canonicalize(path)
+        crate::paths::canonicalize(path)
             .unwrap_or_else(|_| path.to_path_buf())
             .to_string_lossy()
             .into_owned()

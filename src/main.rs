@@ -10,6 +10,7 @@ mod models;
 mod open;
 mod optimizer;
 mod pages;
+mod paths;
 mod picker;
 mod process;
 mod settings;

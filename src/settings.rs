@@ -336,7 +336,7 @@ pub fn checked_run_folder(record: &RunRecord) -> Result<&Path> {
         dir.is_absolute()
             && dir.file_name().and_then(|n| n.to_str()) == Some(&record.id)
             && dir.symlink_metadata().is_ok_and(|m| m.is_dir())
-            && dir.canonicalize().is_ok_and(|p| p == dir),
+            && crate::paths::canonicalize(dir).is_ok_and(|p| p == dir),
         "The original run folder is missing or its location has changed."
     );
     for entry in fs::read_dir(dir)? {
@@ -479,7 +479,7 @@ mod tests {
                 std::process::id()
             ));
             fs::create_dir_all(&base).unwrap();
-            Self(fs::canonicalize(&base).unwrap_or(base))
+            Self(crate::paths::canonicalize(&base).unwrap_or(base))
         }
         fn path(&self) -> &Path {
             &self.0

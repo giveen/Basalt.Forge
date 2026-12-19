@@ -32,7 +32,7 @@ fn install_selectable(name: &str) -> bool {
 }
 
 pub fn list_dir(path: &Path, mode: PickerMode) -> Listing {
-    let canonical = match fs::canonicalize(path) {
+    let canonical = match crate::paths::canonicalize(path) {
         Ok(path) => path,
         Err(e) => {
             return Listing {
@@ -135,7 +135,7 @@ mod tests {
                 std::process::id()
             ));
             fs::create_dir_all(&base).unwrap();
-            Self(fs::canonicalize(&base).unwrap_or(base))
+            Self(crate::paths::canonicalize(&base).unwrap_or(base))
         }
         fn path(&self) -> &Path {
             &self.0
