@@ -5,8 +5,8 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 app="$stage/AppDir"
 install -Dm755 target/release/basalt-forge "$app/AppRun"
-cp packaging/basalt-forge.{desktop,svg} "$app/"
-ln -s basalt-forge.svg "$app/.DirIcon"
+cp packaging/basalt-forge.{desktop,png,svg} "$app/"
+ln -s basalt-forge.png "$app/.DirIcon"
 
 # Pin the static Type 2 runtime by asset ID and verify before use.
 curl -fsSL --retry 3 -H 'Accept: application/octet-stream' \
