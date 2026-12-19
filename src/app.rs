@@ -84,6 +84,10 @@ pub struct Forge {
     _subs: Vec<Subscription>,
 }
 
+fn verify_is_current(control_id: Option<&str>, open_id: Option<&str>) -> bool {
+    control_id.is_some() && control_id == open_id
+}
+
 fn bounds_tuple(bounds: Bounds<Pixels>) -> (f32, f32, f32, f32) {
     (
         f32::from(bounds.origin.x),
@@ -520,12 +524,21 @@ impl Forge {
     }
 
     fn reset_verify(&mut self) {
+        if let Some((_, control)) = self.verify_control.take() {
+            control.stop();
+        }
         self.s.verify = None;
         self.s.verify_serial = self.s.verify_serial.wrapping_add(1);
     }
 
     pub fn verify_running(&self) -> bool {
-        self.verify_control.is_some()
+        let control_id = self.verify_control.as_ref().map(|(id, _)| id.as_str());
+        let open_id = self
+            .s
+            .result
+            .as_ref()
+            .and_then(|res| res.request.as_ref().map(|r| r.id.as_str()));
+        verify_is_current(control_id, open_id)
     }
 
     fn history_saved(&mut self, saved: bool) {
@@ -930,12 +943,12 @@ impl Forge {
                 }
             }
             AppEvent::Verified { serial, result } => {
-                // The user may have opened another result during this check.
-                self.verify_control = None;
+                // Ignore a check that was stopped or replaced by another result.
                 if self.s.verify.as_ref().map(|verify| verify.serial) != Some(serial) {
                     cx.notify();
                     return;
                 }
+                self.verify_control = None;
                 if let Some(verify) = self.s.verify.as_mut() {
                     verify.running = false;
                     match result {
@@ -2145,6 +2158,15 @@ mod tests {
         assert!(should_use_x11(Some("localhost:10.0")));
         assert!(!should_use_x11(Some("")));
         assert!(!should_use_x11(None));
+    }
+
+    #[test]
+    fn verify_running_ignores_a_check_from_another_result() {
+        assert!(super::verify_is_current(Some("run-a"), Some("run-a")));
+        assert!(!super::verify_is_current(Some("run-a"), Some("run-b")));
+        assert!(!super::verify_is_current(Some("run-a"), None));
+        assert!(!super::verify_is_current(None, Some("run-a")));
+        assert!(!super::verify_is_current(None, None));
     }
 
     #[test]

@@ -634,7 +634,7 @@ fn result_actions(
     let stopped = matches!(status, "cancelled" | "interrupted");
     ResultActions {
         resume: mode == Mode::Run && stopped && has_record && !active_run && !verifying,
-        verify: can_verify && !verifying,
+        verify: can_verify && !active_run && !verifying,
         verifying: can_verify && verifying,
         rerun_trial: mode == Mode::Run && has_record && !active_run && !verifying && flagged,
     }
@@ -2793,6 +2793,54 @@ mod tests {
         assert!(super::result_has_anomalies(&res));
         res.outcome = json!({"trials": [{"status":"OK"}]});
         assert!(!super::result_has_anomalies(&res));
+    }
+
+    #[test]
+    fn verify_is_enabled_when_the_saved_profile_exists_and_nothing_is_running() {
+        for mode in [
+            crate::optimizer::Mode::Run,
+            crate::optimizer::Mode::Plan,
+            crate::optimizer::Mode::Instant,
+        ] {
+            for status in ["done", "failed", "cancelled", "interrupted"] {
+                let actions = super::result_actions(mode, status, true, false, false, true, false);
+                assert!(actions.verify, "{mode:?} {status}");
+                assert!(!actions.verifying, "{mode:?} {status}");
+            }
+        }
+        let during_run = super::result_actions(
+            crate::optimizer::Mode::Run,
+            "done",
+            true,
+            true,
+            false,
+            true,
+            false,
+        );
+        assert!(!during_run.verify);
+        assert!(!during_run.verifying);
+        let during_check = super::result_actions(
+            crate::optimizer::Mode::Run,
+            "done",
+            true,
+            false,
+            true,
+            true,
+            false,
+        );
+        assert!(!during_check.verify);
+        assert!(during_check.verifying);
+        let no_profile = super::result_actions(
+            crate::optimizer::Mode::Run,
+            "done",
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(!no_profile.verify);
+        assert!(!no_profile.verifying);
     }
 
     #[test]
