@@ -16,6 +16,19 @@ use crate::theme::*;
 use gpui::prelude::*;
 use gpui::*;
 
+fn powershell_literal(value: &str) -> String {
+    let mut quoted = String::from("'");
+    for ch in value.chars() {
+        // PowerShell also accepts typographic apostrophes as delimiters.
+        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+            quoted.push(ch);
+        }
+        quoted.push(ch);
+    }
+    quoted.push('\'');
+    quoted
+}
+
 fn short_model(name: &str) -> String {
     let name = crate::models::display_name(name);
     let n = name.chars().count();

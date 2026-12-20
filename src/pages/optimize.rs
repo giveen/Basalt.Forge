@@ -18,13 +18,13 @@ fn download_command(root: &str, models_dir: &str) -> String {
         std::path::PathBuf::from(models_dir)
     };
     let path = folder.to_string_lossy();
-    let escaped = if cfg!(windows) {
-        path.replace('\'', "''")
+    let quoted = if cfg!(windows) {
+        super::powershell_literal(&path)
     } else {
-        path.replace('\'', "'\\''")
+        format!("'{}'", path.replace('\'', "'\\''"))
     };
     format!(
-        "uv tool run --from huggingface-hub hf download jesdga/Gemma-4-Basalt Gemma-4-12B-it-F8.basalt --local-dir '{escaped}'"
+        "uv tool run --from huggingface-hub hf download jesdga/Gemma-4-Basalt Gemma-4-12B-it-F8.basalt --local-dir {quoted}"
     )
 }
 
@@ -1304,6 +1304,10 @@ fn with_gpu_mode(pins: &str, mode: &str) -> String {
 mod tests {
     #[test]
     fn download_targets_the_selected_folder_and_quotes_it() {
+        assert_eq!(
+            super::super::powershell_literal("A’s ‘folder’ $x"),
+            "'A’’s ‘‘folder’’ $x'"
+        );
         let command = super::download_command("/basalt", "/my pack's $dir");
         assert!(command.ends_with(if cfg!(windows) {
             "'/my pack''s $dir'"

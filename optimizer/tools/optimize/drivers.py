@@ -41,6 +41,7 @@ def validate_measurements(
     samples: list[dict[str, float]],
     *,
     max_ceiling: float = MAX_PLAUSIBLE_TG_TPS,
+    accepted: list[float] | None = None,
 ) -> tuple[float, float, int, str]:
     """Filter implausible reps and return (median, spread_pct, rejected_count, reason)."""
     valid: list[float] = []
@@ -67,6 +68,8 @@ def validate_measurements(
     if not valid:
         return 0.0, 0.0, rejected, last_reason or "no valid measurements"
 
+    if accepted is not None:
+        accepted.extend(valid)
     med = statistics.median(valid)
     return round(med, 2), _spread_pct(valid, med), rejected, ""
 
@@ -318,13 +321,14 @@ def run_bench_trial(
         anomalies.append("GPU clock varied by more than 20% across tests.")
     for depth in clamped_depths:
         samples = pp_by_depth.get(depth, [])
-        med_depth, spread, rejected, _ = validate_measurements(samples, max_ceiling=MAX_PLAUSIBLE_PP_TPS)
+        accepted = []
+        med_depth, spread, rejected, _ = validate_measurements(samples, max_ceiling=MAX_PLAUSIBLE_PP_TPS, accepted=accepted)
         if len(samples) < reps:
             anomalies.append(f"Missing {reps - len(samples)} of {reps} prefill measurements at {depth:,} tokens.")
         if rejected:
             anomalies.append(f"Rejected {rejected} prefill measurements at {depth:,} tokens.")
         if spread > 15:
-            rates = ", ".join(f"{s['tps']:,.1f}" for s in samples)
+            rates = ", ".join(f"{rate:,.1f}" for rate in accepted)
             anomalies.append(f"Prefill at {depth:,} tokens varied by {spread:.1f}% across passes ({rates} t/s).")
         if med_depth > 0:
             pp_by_depth_med[str(depth)] = med_depth

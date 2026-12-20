@@ -824,12 +824,17 @@ class QuickComparisonTests(unittest.TestCase):
 
     def test_fit_probe_does_not_replace_benchmarked_context(self):
         with patch.object(cli, "probe_context_ceiling", return_value={
-            "ceiling_ctx": 501760, "recommended_ctx": 450560, "tg_tps": 50,
+            "ceiling_ctx": 501760, "recommended_ctx": 450560, "tg_tps": 50, "measured": True,
         }):
             _, result = self.run_cli("--probe-ceiling", "--pin", "max_context=16384")
         reason = result["recommendation"]["reason"]
         self.assertIn("fit probe reached 501,760", reason)
         self.assertIn("saved limit of 16,384", reason)
+        with patch.object(cli, "probe_context_ceiling", return_value={
+            "ceiling_ctx": 501760, "recommended_ctx": 501760, "measured": False,
+        }):
+            _, result = self.run_cli("--probe-ceiling", "--pin", "max_context=16384")
+        self.assertNotIn("fit probe reached", result["recommendation"]["reason"])
 
     def test_explicit_int8_survives_preview_retry_and_publication(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -991,7 +996,7 @@ class QuickComparisonTests(unittest.TestCase):
 class PrefillClampTests(unittest.TestCase):
     def test_prefill_warning_includes_both_passes(self):
         results = []
-        for rep, rate in enumerate((5036, 9646), 1):
+        for rep, rate in enumerate((5036, 9646, 70000), 1):
             results.extend([
                 {"repetition": rep, "test": "pp14336", "engine_tok_s": rate, "prompt_tokens": 14336},
                 {"repetition": rep, "test": "tg conv", "tokens": 100, "decode_ms": 1000},
@@ -1001,6 +1006,8 @@ class PrefillClampTests(unittest.TestCase):
             trial = run_bench_trial("bench", "test.basalt", {"max_context": 16384},
                                     make_probe(), USE_CASES["single"], reps=2)
         self.assertEqual(trial["pp_tps"], 7341)
+        self.assertTrue(any("Rejected 1 prefill" in s for s in trial["anomalies"]))
+        self.assertFalse(any("70,000" in s for s in trial["anomalies"]))
         self.assertTrue(any("14,336 tokens varied" in s and "5,036.0, 9,646.0 t/s" in s
                             for s in trial["anomalies"]))
 

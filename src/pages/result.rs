@@ -1216,9 +1216,9 @@ fn saved_limits(config: &Value) -> String {
 fn start_command(bin: &str, path: &str) -> String {
     if cfg!(windows) {
         format!(
-            "& '{}' serve --config '{}'",
-            bin.replace('\'', "''"),
-            path.replace('\'', "''")
+            "& {} serve --config {}",
+            super::powershell_literal(bin),
+            super::powershell_literal(path)
         )
     } else {
         format!(

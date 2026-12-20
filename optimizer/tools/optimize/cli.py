@@ -387,7 +387,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--factor", action="append", default=[])
     ap.add_argument("--pin", action="append", default=[])
     ap.add_argument("--no-fit-prune", action="store_true")
-    ap.add_argument("--no-vision", action="store_true", help="Disable --vision dynamic and --media-cache for vision models")
+    ap.add_argument("--no-vision", action="store_true", help="Disable vision and media caching for new profiles. A saved comparison profile keeps its own settings.")
     ap.add_argument("--out", default="")
     ap.add_argument("--resume", default="")
     ap.add_argument("--retry-flagged", action="store_true",
@@ -1085,7 +1085,7 @@ def main(argv: list[str] | None = None) -> int:
             if cfg_path:
                 recommendation = describe_selection(best, probe, baseline, reason)
                 ceiling = (ceiling_info or {}).get("ceiling_ctx") or 0
-                if ceiling > best["context"]:
+                if ceiling > best["context"] and ceiling_info.get("measured"):
                     recommendation["reason"] += (
                         f" The separate fit probe reached {ceiling:,} tokens. Only benchmark trials "
                         f"can set the saved limit of {best['context']:,} tokens.")
