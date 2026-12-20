@@ -6,7 +6,9 @@ Open **Advanced options** to choose a benchmark workload. Conversation, prose an
 
 For a controlled Quick run, choose **One GPU vs peer** or **Drafting on vs off**. Clear pins for the setting under test. Both profiles use the same context, workload and KV format. Forge runs three passes per profile by default, bypasses saved measurements and shows the measured change in throughput. A profile that fails to fit cannot establish a speedup.
 
-For server workloads, the first batch starts after the server is ready. Fresh follow-ups keep the shared system prefix and change the user input. The last batch replays the previous requests to measure cache reuse. Only fresh batches count toward the ranking. Select a trial to see aggregate throughput, median per-stream speed, time to first token and cache hits for each batch. The first batch can benefit from an existing OS file cache.
+For server workloads, the first batch starts after the server is ready. Fresh follow-ups keep the shared system prefix and change the user input. The last batch replays the previous requests to measure cache reuse. Only fresh batches count toward the ranking. The first batch can benefit from an existing OS file cache.
+
+Select a trial to compare batches. Aggregate throughput divides all generated tokens by the time until the last stream finishes. A long gap between the first and last finish can lower that rate. Compare time to first token and prompt cache hits as well. Later batches may reuse the shared prefix even though each user prompt is new.
 
 Forge adds up to two passes when the range exceeds 15% of the median across multiple passes. For single-stream benchmarks this check applies to contenders within 3% of the best observed speed, subject to the timeout. A community speed appears only for a compatible hardware, quantization, KV, topology and workload match.
 

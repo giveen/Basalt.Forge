@@ -647,7 +647,8 @@ def _probe_pack(model_path: Path) -> PackInfo:
         info.context_source = "pack"
     names = set(mf.names())
     info.has_ple = arch in ("qwen4exp", "deepseek41", "hy4flash") or any(k in n for n in names for k in ("ple", "ngram", "engram"))
-    info.has_vision = any(k in n for n in names for k in ("vision", "mmproj"))
+    info.has_vision = (f"{arch}.vision.block_count" in kv
+                       or any(k in n for n in names for k in ("vision", "mmproj")))
     info.has_mtp = bool({"mtp/dense", "mtp/experts"} & names)
     info.has_dflash2 = "dflash2" in names
     info.has_dmtp = "dmtp" in names

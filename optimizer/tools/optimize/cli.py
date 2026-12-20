@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from .baselines import comparable_reference, match_baseline
+from .baselines import community_source, comparable_reference, match_baseline
 from .doe import (
     ARRAYS,
     MainEffect,
@@ -94,8 +94,14 @@ def _parse_pins(items: list[str]) -> dict[str, Any]:
     return pins
 
 
-def _without_vision(cfg: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in cfg.items() if k not in ("vision", "media_cache")}
+def _apply_vision(cfg, probe, args):
+    if cfg.get("source") == "saved":
+        return cfg
+    if args.no_vision:
+        return {k: v for k, v in cfg.items() if k not in ("vision", "media_cache")}
+    if probe.pack.has_vision and "vision" not in cfg:
+        return {"media_cache": True, **cfg, "vision": "dynamic"}
+    return cfg
 
 
 def _apply_pins(cfg: dict[str, Any], pins: dict[str, Any], probe=None) -> dict[str, Any]:
@@ -599,7 +605,7 @@ def main(argv: list[str] | None = None) -> int:
     engine_bin = a.engine_bin or str(repo_root / "bin" / f"basalt{ext}")
     bench_bin = a.bench_bin or str(repo_root / "bin" / f"basalt-bench{ext}")
     device_bin = a.device_bin or str(repo_root / "bin" / f"basalt-device{ext}")
-    community_dir = a.community_dir or str(repo_root / "docs" / "community")
+    community_dir = community_source(repo_root, a.community_dir)
 
     model_path = a.model_flag or a.model_pos or ""
     if not model_path:
@@ -652,8 +658,7 @@ def main(argv: list[str] | None = None) -> int:
                 fit_cache=None if inst_uc.name == "multi-user" else inst_fit,
             )
             inst_cfg = _apply_pins(inst_cfg, pins, probe)
-            if a.no_vision:
-                inst_cfg = _without_vision(inst_cfg)
+            inst_cfg = _apply_vision(inst_cfg, probe, a)
             inst_cfg = _size_context(inst_cfg, probe, inst_uc, a, anchor=True)
             if inst_fit is not None:
                 fv = inst_fit.check(inst_cfg)
@@ -694,8 +699,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             inst_cfg = recommend_instant_config(probe, baseline, USE_CASES["single"], fit_cache=inst_fit)
             inst_cfg = _apply_pins(inst_cfg, pins, probe)
-            if a.no_vision:
-                inst_cfg = _without_vision(inst_cfg)
+            inst_cfg = _apply_vision(inst_cfg, probe, a)
             if inst_fit is not None:
                 fv = inst_fit.check(inst_cfg)
                 if not fv.ok:
@@ -802,15 +806,21 @@ def main(argv: list[str] | None = None) -> int:
             if reference:
                 oa_name = "Auto · native context first, second profile if below community target"
             preview_candidates = [anchor, *choices[:max(0, planned - 1)]]
-            if a.no_vision:
-                preview_candidates = [_without_vision(c) for c in preview_candidates]
-            elif probe.pack.has_vision:
-                preview_candidates = [
-                    dict(c) if str(c.get("vision", "")).strip().lower() == "off"
-                    else {"media_cache": True, **c, "vision": c.get("vision", "dynamic")}
-                    for c in preview_candidates
-                ]
+            preview_candidates = [_apply_vision(c, probe, a) for c in preview_candidates]
             anchor = preview_candidates[0]
+        else:
+            anchor = _apply_vision(anchor, probe, a)
+        # Show which levels the initial design actually uses. Extra columns
+        # beyond the array's capacity stay fixed until a later refinement.
+        design = preview_candidates or [_size_context(c, probe, uc, a) for c in cfgs]
+        factor_plan = []
+        for factor in factors:
+            sampled = []
+            for cfg in design:
+                if factor.name in cfg and cfg[factor.name] not in sampled:
+                    sampled.append(cfg[factor.name])
+            factor_plan.append(dict(name=factor.name, levels=factor.levels, sampled=sampled,
+                                    description=factor.description))
         plan_doc = {
             "mode": "plan-only",
             "model": probe.pack.model or probe.pack.arch,
@@ -825,7 +835,7 @@ def main(argv: list[str] | None = None) -> int:
             "fixtures": uc.fixtures,
             "anchor": anchor,
             "candidates": preview_candidates,
-            "factors": [{"name": f.name, "levels": f.levels, "description": f.description} for f in factors],
+            "factors": factor_plan,
         }
         if a.json:
             print(json.dumps(plan_doc, indent=2))
@@ -917,10 +927,7 @@ def main(argv: list[str] | None = None) -> int:
         nonlocal trial_counter
         if not (a.compare_config or a.isolate):
             cfg = _size_context(cfg, probe, uc, a)
-        if a.no_vision:
-            cfg = _without_vision(cfg)
-        elif probe.pack.has_vision and "vision" not in cfg:
-            cfg = {"media_cache": True, **cfg, "vision": "dynamic"}
+        cfg = _apply_vision(cfg, probe, a)
         ckey = retry_key or config_key({"config": cfg, "context": context})
         existing = ledger.get(ckey)
         if (not a.compare_config and not a.isolate and not confirm and existing is not None and existing.get("status") == "OK"
@@ -1013,12 +1020,14 @@ def main(argv: list[str] | None = None) -> int:
         if a.json and rec.get("agg_tps"):
             metrics += f" agg={rec['agg_tps']:.2f}"
         depths = " depths=" + json.dumps(rec["pp_by_depth"], separators=(",", ":")) if a.json and rec.get("pp_by_depth") else ""
-        warn_field = (" warnings=" + quote(json.dumps(rec.get("anomalies") or [], separators=(",", ":")), safe="")
-                      if rec.get("anomalies") else "")
+        warnings = rec.get("anomalies") or []
+        warn_field = f" warnings={len(warnings)}" if warnings else ""
         print(
             f"[{tid}] {rec['status']} tg={rec.get('tg_tps', 0.0):.1f} pp={rec.get('pp_tps', 0.0):.1f} ctx={rec.get('context', 0)} ({rec.get('elapsed_s', 0)}s){metrics}{depths}{retry_field}{warn_field}" + (f" · {rec['error']}" if rec.get("error") else ""),
             file=sys.stderr if a.json else sys.stdout,
         )
+        for warning in warnings:
+            print(f"[{tid}] Warning: {warning}", file=sys.stderr if a.json else sys.stdout)
         return rec
 
     def objective_for(name: str) -> str:
@@ -1039,14 +1048,20 @@ def main(argv: list[str] | None = None) -> int:
             reason = "Largest successful measured context, using throughput to break ties."
         elif best and mc_pick and float(mc_pick.get(uc_final.objective, 0) or 0) >= float(best.get(uc_final.objective, 0) or 0) * 0.97:
             if mc_pick is not best:
-                reason = "Largest measured context within 3% of the balanced profile's throughput."
+                reason = (f"At {mc_pick['context']:,} tokens the longest tested profile was within 3% "
+                          f"of the balanced profile at {best['context']:,} tokens.")
             best = mc_pick
+        elif best and mc_pick and mc_pick["context"] > best["context"]:
+            reason = (f"Forge kept {best['context']:,} tokens because the profile at "
+                      f"{mc_pick['context']:,} tokens was more than 3% slower.")
         if a.compare_config and best:
             other = next((t for t in final_trials if t is not best and t["status"] == "OK"), None)
             name = "Saved profile" if best["config"].get("source") == "saved" else "Forge"
             reason = (f"{name} selected at {best['tg_tps']:.2f} vs {other['tg_tps']:.2f} t/s "
                       f"at {best['context']} tokens. Requested repetitions per profile: {reps}."
                       if other else f"{name} was the only successful trial. No speed comparison is available.")
+            if other and min(best["tg_tps"], other["tg_tps"]) >= 0.97 * max(best["tg_tps"], other["tg_tps"]):
+                reason += " The two speeds are within 3%. Repeat the comparison before relying on this small difference."
         cfg_path: Path | None = None
         recommendation = None
         publish_errors = []
@@ -1069,6 +1084,11 @@ def main(argv: list[str] | None = None) -> int:
                                        best["config"], resolved_model, probe, a.serve_port, publish_errors)
             if cfg_path:
                 recommendation = describe_selection(best, probe, baseline, reason)
+                ceiling = (ceiling_info or {}).get("ceiling_ctx") or 0
+                if ceiling > best["context"]:
+                    recommendation["reason"] += (
+                        f" The separate fit probe reached {ceiling:,} tokens. Only benchmark trials "
+                        f"can set the saved limit of {best['context']:,} tokens.")
                 recommendation["pick"] = "max_context" if best is mc_pick else "balanced"
         views = {
             name: build_result_view(rows, objective_for(name), use_case=name)
@@ -1260,7 +1280,8 @@ def main(argv: list[str] | None = None) -> int:
                 if quick_pair and sum(t["status"] == "OK" for t in uc_trials) >= 2:
                     break
                 if quick_pair and (len(uc_trials) >= 4 or _host_memory_failed(uc_trials)):
-                    print("Stopping Quick after a host memory failure or four attempts.", file=sys.stderr)
+                    cause = "a host memory failure" if _host_memory_failed(uc_trials) else "four attempts"
+                    print(f"Stopping Quick after {cause}.", file=sys.stderr)
                     break
                 if a.max_runs > 0 and trial_counter >= a.max_runs:
                     break

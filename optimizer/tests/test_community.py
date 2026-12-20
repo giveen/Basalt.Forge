@@ -8,11 +8,22 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools.optimize.baselines import match_baseline
+from tools.optimize.baselines import SNAPSHOT, community_source, load_community_runs, match_baseline
 from tools.optimize.probe import GpuInfo, HardwareInfo, PackInfo, ProbeResult, classify_hardware
 
 
 class CommunityTests(unittest.TestCase):
+    def test_release_archive_uses_snapshot_unless_overridden(self):
+        source = community_source(self.root, None)
+        self.assertEqual(Path(source), SNAPSHOT)
+        rows = load_community_runs(source)
+        self.assertTrue(rows)
+        self.assertTrue(all(r["model"] and r["gpus"] for r in rows))
+        self.assertEqual(community_source(self.root, str(self.root)), str(self.root))
+        local = self.root / "docs/community"
+        (local / "runs").mkdir(parents=True)
+        self.assertEqual(community_source(self.root, None), str(local))
+
     def setUp(self):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)

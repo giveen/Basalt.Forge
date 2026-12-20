@@ -73,6 +73,7 @@ fn setting(key: &str, value: Option<&Value>) -> String {
         "gpu_share" => "GPU share".into(),
         "max_context" => "Context".into(),
         "kv" => "KV".into(),
+        "vision" => "Vision".into(),
         "spec" => "Draft window".into(),
         "max_running" => "Stream limit".into(),
         "resident_budget_gib" => "Expert budget".into(),
@@ -113,7 +114,7 @@ fn plan_values(doc: &Value, key: &str) -> String {
         if let Some(levels) = doc["factors"]
             .as_array()
             .and_then(|fs| fs.iter().find(|f| f["name"] == key))
-            .and_then(|f| f["levels"].as_array())
+            .and_then(|f| f.get("sampled").unwrap_or(&f["levels"]).as_array())
         {
             for level in levels {
                 add(level);
@@ -151,6 +152,17 @@ fn preview_scope(doc: &Value) -> String {
         "One profile is planned. This run can measure speed but cannot compare settings.".into()
     } else if candidates > 1 {
         "Compare the settings below. When several change together, the speed difference applies to the whole profile.".into()
+    } else if let Some(factors) = doc["factors"]
+        .as_array()
+        .filter(|fs| !fs.is_empty() && fs.iter().all(|f| f["sampled"].is_array()))
+    {
+        let varied = factors
+            .iter()
+            .filter(|f| f["sampled"].as_array().is_some_and(|v| v.len() > 1))
+            .count();
+        format!(
+            "The initial sample varies {varied} of {count} adjustable settings. Later tests can change the sample. When settings change together, their individual effects are estimates."
+        )
     } else if count > 1 {
         format!(
             "Forge samples combinations of {count} adjustable settings. A short run can identify a good profile, but may miss the effect of individual settings."
@@ -220,6 +232,7 @@ fn config_brief(trial: &Value) -> String {
         "max_context",
         "gpu_topology",
         "gpu_share",
+        "vision",
         "max_running",
         "resident_budget_gib",
         "kv_pool",
@@ -998,7 +1011,7 @@ fn profile_summary(
                 .child(label(if info.anomalies.iter().any(|s| s.contains("varied")) {
                     "Pause other GPU workloads and repeat the run with more repetitions before relying on this speed."
                 } else {
-                    "Try a shorter context and verify the profile with a representative workload."
+                    "Repeat the test with a representative workload before relying on this result."
                 }, 13., FG).w_full())
                 .children(
                     info.anomalies
@@ -1071,7 +1084,7 @@ fn profile_summary(
 fn verify_panel(verify: &crate::state::VerifyState) -> Div {
     let mut card = panel().child(section_title(
         "Profile check",
-        "Forge tests code, prose and chat with reasoning off. A drafter can predict some kinds of text more easily, so speeds can vary by prompt.",
+        "Forge tests code, prose and chat with reasoning off. Vision profiles also receive an image. These checks measure response speed and do not grade answers.",
     ));
     if verify.running {
         return card.child(
@@ -1192,6 +1205,10 @@ fn saved_limits(config: &Value) -> String {
     }
     if let Some(ctx) = config["models"][0]["max-context"].as_u64() {
         limits.push(format!("Saved context {} tokens", grouped_number(ctx)));
+    }
+    if let Some(model) = config["models"][0].as_object() {
+        let vision = model.get("vision").and_then(Value::as_str).unwrap_or("off");
+        limits.push(format!("Vision {vision}"));
     }
     limits.join(" · ")
 }
@@ -1544,10 +1561,8 @@ impl Forge {
             col()
                 .id(("trials-scroll", group_index))
                 .w_full()
-                .max_h(px(310.))
-                .overflow_y_scroll()
+                .flex_none()
                 .overflow_x_scroll()
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .rounded(px(8.))
                 .bg(rgb(WELL))
                 .border_1()
@@ -1736,7 +1751,7 @@ impl Forge {
             }
         };
         let detail_line = if verifying {
-            "Checking the saved profile with 3 short prompts…".to_string()
+            "Checking the saved profile…".to_string()
         } else {
             res.error
                 .clone()
@@ -1796,6 +1811,7 @@ impl Forge {
                             .gap(px(4.))
                         .when(verifying, |d| d.child(row().child(status_badge("Verifying", AMBER))))
                         .when(!verifying && res.status == "done", |d| d.child(row().child(status_badge("Completed", status_color))))
+                        .when(actions.verify || verifying, |d| d.child(label("Verify includes an image when vision is on. Check results disappear when you open another run.", 12., MUTED).w_full()))
                         .when(mode == Mode::Run && matches!(res.status.as_str(), "cancelled" | "interrupted"), |d| {
                             d.child(label("Resume can reuse matching results. Forge repeats trials flagged for unstable measurements.", 12., SOFT))
                         })
@@ -2173,7 +2189,11 @@ impl Forge {
                             "Context limits",
                         ))
                         .child(summary_line(
-                            "Profiles to test",
+                            if doc["candidates"].as_array().is_some_and(|v| !v.is_empty()) {
+                                "Profiles to test"
+                            } else {
+                                "Initial sample size"
+                            },
                             compact_value(&doc["planned_configs"]),
                         ))
                         .when_some(doc["repetitions"].as_u64(), |d, reps| {
@@ -2255,7 +2275,11 @@ impl Forge {
                         ));
                         plan = plan.child(
                             label(
-                                "Available settings · Forge samples combinations",
+                                if factors.iter().any(|f| f["sampled"].is_array()) {
+                                    "Settings in the initial sample"
+                                } else {
+                                    "Available settings · Forge samples combinations"
+                                },
                                 12.5,
                                 SOFT,
                             )
@@ -2263,15 +2287,18 @@ impl Forge {
                         );
                         for factor in factors {
                             let name = factor["name"].as_str().unwrap_or("factor");
-                            let levels = factor["levels"]
+                            let levels = factor
+                                .get("sampled")
+                                .unwrap_or(&factor["levels"])
                                 .as_array()
+                                .filter(|arr| !arr.is_empty())
                                 .map(|arr| {
                                     arr.iter()
                                         .map(|v| setting_value(name, v))
                                         .collect::<Vec<_>>()
                                         .join(", ")
                                 })
-                                .unwrap_or_default();
+                                .unwrap_or_else(|| "Engine default".into());
                             plan = plan.child(
                                 row()
                                     .w_full()
@@ -2537,6 +2564,12 @@ mod tests {
     fn preview_explains_sampling_and_units() {
         let doc = json!({"factors":[{"levels":[1,2]},{"levels":[1]},{"levels":[1,3]}]});
         assert!(super::preview_scope(&doc).contains("2 adjustable settings"));
+        let sample = json!({"factors":[
+            {"name":"kv","levels":["int8","fp16","fp8"],"sampled":["int8","fp16"]},
+            {"name":"spec","levels":[0,4],"sampled":[4]}
+        ]});
+        assert!(super::preview_scope(&sample).contains("1 of 2 adjustable settings"));
+        assert_eq!(super::plan_values(&sample, "kv"), "int8 · fp16");
         assert!(super::preview_scope(&json!({"candidates":[{}]})).contains("One profile"));
         assert_eq!(
             super::setting_value("ple_row_cache", &json!(1048576)),
@@ -2551,6 +2584,15 @@ mod tests {
             super::setting_value("resident_budget_gib", &json!("auto")),
             "auto"
         );
+    }
+
+    #[test]
+    fn saved_limits_show_the_written_vision_mode() {
+        assert_eq!(
+            super::saved_limits(&json!({"models":[{"vision":"dynamic"}]})),
+            "Vision dynamic"
+        );
+        assert_eq!(super::saved_limits(&json!({"models":[{}]})), "Vision off");
     }
 
     #[test]

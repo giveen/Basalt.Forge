@@ -133,8 +133,12 @@ def trial_notes(trial: dict[str, Any]) -> list[dict[str, Any]]:
     for wave in trial.get("waves", []):
         phase = {"cold": "First batch", "warm": "Warm, fresh input", "replay": "Replay (unscored)"}[wave["phase"]]
         hit = f"{wave['cache_hit_pct']}%" if wave["cache_hit_pct"] is not None else "unknown"
+        detail = ""
+        if "finish_gap_ms" in wave:
+            detail = (f" {wave['tokens']:,} tokens in {wave['wall_s']:.2f} s. "
+                      f"First and last streams finished {wave['finish_gap_ms']:,.1f} ms apart.")
         add(f"{phase} · {wave['agg_tps']:.1f} total t/s, {wave['tg_tps']:.1f} t/s per stream, "
-            f"{wave['ttft_ms']:.1f} ms to first token, cache hit {hit}.")
+            f"{wave['ttft_ms']:.1f} ms to first token, cache hit {hit}.{detail}")
     if trial.get("pp_by_depth"):
         add("Prefill " + ", ".join(f"at {int(depth):,} tokens {speed:,.2f} t/s"
                                     for depth, speed in trial["pp_by_depth"].items()))
@@ -248,7 +252,8 @@ def describe_selection(best, probe, baseline, reason):
     spec = f" · spec={cfg['spec']}" if "spec" in cfg else ""
     if best.get("waves"):
         reason += f" Forge compared median total throughput across {best['valid_reps']} batches, excluding replay."
-    return dict(reason=f"{best['trial_id']} · {topology} GPU · {cfg.get('kv', 'default')} KV{spec}. {reason}",
+    vision = f" · Vision {cfg.get('vision', 'off')}" if probe.pack.has_vision or cfg.get("vision") else ""
+    return dict(reason=f"{best['trial_id']} · {topology} GPU · {cfg.get('kv', 'default')} KV{spec}{vision}. {reason}",
                 reference=best.get("reference"), trial_id=best["trial_id"],
                 confidence=confidence, anomalies=issues, cached=bool(best.get("cached")),
                 resident_context=resident, startup_context=startup, selected_context=selected)

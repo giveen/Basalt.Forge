@@ -1,14 +1,17 @@
-"""Quick profile check: send 3 fixed prompts to a saved basalt_config.json."""
+"""Check text and, when enabled, image input on a saved Basalt profile."""
 from __future__ import annotations
 
 import argparse
+import base64
 import http.client
 import json
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -24,11 +27,25 @@ LOAD_TIMEOUT_S = 180.0
 REQUEST_TIMEOUT_S = 120.0
 
 
+def _image_prompt() -> list[dict[str, Any]]:
+    # A small RGB test pattern in the same PNG format as Basalt's serve_soak.
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = struct.pack(">IIBBBBB", 96, 96, 8, 2, 0, 0, 0)
+    rows = (b"\x00" + b"\xff\x00\x00" * 48 + b"\x00\x00\xff" * 48) * 96
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+           + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+    url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+    return [{"type": "image_url", "image_url": {"url": url}},
+            {"type": "text", "text": "Describe the two halves of this image in one sentence."}]
+
+
 def _stream_prompt(
     port: int,
     model_id: str,
     name: str,
-    prompt: str,
+    prompt: str | list[dict[str, Any]],
     max_tokens: int = MAX_TOKENS,
     timeout_s: float = REQUEST_TIMEOUT_S,
 ) -> dict[str, Any]:
@@ -69,6 +86,8 @@ def _stream_prompt(
                 event = json.loads(data)
             except ValueError:
                 continue
+            if event.get("error"):
+                raise RuntimeError(f"{name} request failed: {str(event['error'])[:300]}")
             if event.get("usage"):
                 usage = event["usage"]
                 comp_toks = int(usage.get("completion_tokens") or comp_toks)
@@ -178,6 +197,8 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError(f"missing Basalt engine: {engine}")
         if not config.is_file():
             raise RuntimeError(f"missing saved profile: {config}")
+        model = json.loads(config.read_text(encoding="utf-8-sig"))["models"][0]
+        vision = str(model.get("vision") or "off").lower() != "off"
         port = _free_port()
         cmd = [
             str(engine),
@@ -210,6 +231,11 @@ def main(argv: list[str] | None = None) -> int:
             _stream_prompt(port, model_id, name, prompt, max_tokens=args.max_tokens)
             for name, prompt in PROMPTS
         ]
+        if vision:
+            try:
+                prompts.append(_stream_prompt(port, model_id, "Image", _image_prompt(), max_tokens=args.max_tokens))
+            except (RuntimeError, OSError, http.client.HTTPException) as exc:
+                raise RuntimeError(f"Image check failed: {exc}") from exc
         print(json.dumps({"ok": True, "model": model_id, "prompts": prompts}))
         return 0
     except Exception as exc:
