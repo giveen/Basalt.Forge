@@ -2034,6 +2034,9 @@ mod tests {
         assert!(!clean.anomalies);
 
         assert!(parse_trial_line("probing machine").is_none());
+        let counted =
+            parse_trial_line("[t005] OK tg=50.0 pp=0.0 ctx=16384 (4s) warnings=2").unwrap();
+        assert!(counted.anomalies && counted.error.is_none());
         assert!(parse_trial_line("[t001] OK tg=bad pp=1 ctx=1 (1s)").is_none());
         assert!(parse_trial_line("[t001] OK tg=1 pp=1 ctx=-1 (1s)").is_none());
     }

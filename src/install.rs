@@ -199,12 +199,6 @@ pub fn resolve_root(input: &str) -> Result<PathBuf, String> {
     ))
 }
 
-pub fn community_baselines_missing(report: &InstallReport) -> bool {
-    report.checks.iter().any(|check| {
-        check.label == "Community baselines" && !matches!(&check.status, CheckStatus::Ok)
-    })
-}
-
 fn configure_command(_cmd: &mut Command) {
     _cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
     #[cfg(windows)]
@@ -497,21 +491,16 @@ pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
     }
 
     let community = root.join("docs").join("community").join("runs");
-    if community.is_dir() {
-        report.checks.push(CheckItem {
-            label: "Community baselines".into(),
-            detail: "docs/community/runs".into(),
-            status: CheckStatus::Ok,
-        });
-    } else {
-        let detail = "This install has no docs/community/runs. Forge cannot compare speeds with community results, and Auto cannot stop early on a community match.".to_string();
-        report.warnings.push(detail.clone());
-        report.checks.push(CheckItem {
-            label: "Community baselines".into(),
-            detail,
-            status: CheckStatus::Warn,
-        });
-    }
+    report.checks.push(CheckItem {
+        label: "Community baselines".into(),
+        detail: if community.is_dir() {
+            "docs/community/runs"
+        } else {
+            "Using the offline community results included with Forge."
+        }
+        .into(),
+        status: CheckStatus::Ok,
+    });
 
     let flags = root.join("data").join("flags.toml");
     if flags.is_file() {
@@ -911,6 +900,18 @@ exit 2
                 assert!(report.warnings.join(" ").contains("8080 busy"));
             }
         }
+    }
+
+    #[test]
+    fn release_install_uses_bundled_community_results() {
+        let temp = Temp::new("release");
+        let root = fake_install(&temp, "install");
+        fs::remove_dir(root.join("docs/community/runs")).unwrap();
+        let report = validate_install(&root, "");
+        let check = failed_check(&report, "Community baselines");
+        assert_eq!(check.status, CheckStatus::Ok);
+        assert!(check.detail.contains("offline"));
+        assert!(!root.join("docs/community/runs").exists());
     }
 
     #[test]

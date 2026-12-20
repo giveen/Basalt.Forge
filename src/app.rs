@@ -614,7 +614,7 @@ impl Forge {
             error: None,
         });
         self.clear_notice();
-        self.notice("Checking the saved profile with 3 short prompts…", false);
+        self.notice("Checking the saved profile…", false);
         let (tx, rx) = async_channel::unbounded();
         let args = verify::verify_args(&script, &root, &config_path);
         match process::spawn_streaming(&python, &args, &root, tx, None) {
@@ -758,8 +758,7 @@ impl Forge {
             let mut extra = Vec::new();
             if !models_dir.trim().is_empty() {
                 extra.push(models_dir);
-            }
-            if !last_model_dir.trim().is_empty() {
+            } else if !last_model_dir.trim().is_empty() {
                 extra.push(last_model_dir);
             }
             let models = models::discover(&root_path, &extra);
@@ -1568,7 +1567,21 @@ impl Forge {
         self.s.show_log = result.status != "done";
         self.s.show_settings_detail = false;
         self.s.selected_trial = None;
-        self.reset_verify();
+        if self
+            .s
+            .result
+            .as_ref()
+            .and_then(|r| r.record.as_ref())
+            .is_none_or(|r| r.id != id)
+        {
+            if self.verify_control.is_some() {
+                self.notice(
+                    "Profile check stopped when you opened another result.",
+                    false,
+                );
+            }
+            self.reset_verify();
+        }
         self.s.result = Some(result);
         self.s.page = Page::Result;
         window.focus(&self.focus);
@@ -1602,6 +1615,12 @@ impl Forge {
                     }
                 }
             }
+            PickerMode::Profile => Path::new(&self.s.form.compare_config)
+                .parent()
+                .filter(|p| p.is_dir())
+                .map(Path::to_owned)
+                .or_else(|| Some(PathBuf::from(&self.s.settings.runs_dir)).filter(|p| p.is_dir()))
+                .unwrap_or_else(picker::home_path),
             PickerMode::OutputFolder => {
                 let dir = PathBuf::from(&self.s.settings.runs_dir);
                 let _ = fs::create_dir_all(&dir);
@@ -1700,14 +1719,29 @@ impl Forge {
         let selected = self.s.picker.selected_file.clone();
         let path = match mode {
             PickerMode::Install => selected.or(current).unwrap_or_default(),
+            PickerMode::Profile => selected.unwrap_or_default(),
             PickerMode::ModelsFolder | PickerMode::OutputFolder => current.unwrap_or_default(),
         };
         if path.trim().is_empty() {
-            self.s.picker.error = Some("Choose a folder first.".into());
+            self.s.picker.error = Some(
+                if mode == PickerMode::Profile {
+                    "Choose a profile first."
+                } else {
+                    "Choose a folder first."
+                }
+                .into(),
+            );
             cx.notify();
             return;
         }
         match mode {
+            PickerMode::Profile => {
+                self.set_input("compare-config", &path, cx);
+                self.s.form.compare_config = path;
+                self.s.modal = None;
+                window.focus(&self.focus);
+                cx.notify();
+            }
             PickerMode::OutputFolder => {
                 self.s.settings.runs_dir = path;
                 self.s.modal = None;
@@ -1743,6 +1777,7 @@ impl Forge {
     pub fn picker_confirm_label(&self) -> &'static str {
         match self.s.picker.mode {
             PickerMode::Install if self.s.picker.selected_file.is_some() => "Use this file",
+            PickerMode::Profile => "Use this profile",
             PickerMode::Install => "Use this folder",
             PickerMode::ModelsFolder | PickerMode::OutputFolder => "Use this folder",
         }
@@ -1757,6 +1792,7 @@ impl Forge {
             .is_some_and(|l| l.error.is_none() && !l.path.is_empty());
         match self.s.picker.mode {
             PickerMode::Install => listing_ok || self.s.picker.selected_file.is_some(),
+            PickerMode::Profile => listing_ok && self.s.picker.selected_file.is_some(),
             PickerMode::ModelsFolder | PickerMode::OutputFolder => listing_ok,
         }
     }

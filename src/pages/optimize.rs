@@ -11,6 +11,23 @@ const MODEL_ROW_GAP: f32 = 2.0;
 const MODEL_LIST_PAD: f32 = 8.0;
 const MODEL_LIST_H: f32 = 236.0;
 
+fn download_command(root: &str, models_dir: &str) -> String {
+    let folder = if models_dir.trim().is_empty() {
+        std::path::Path::new(root).join("models")
+    } else {
+        std::path::PathBuf::from(models_dir)
+    };
+    let path = folder.to_string_lossy();
+    let escaped = if cfg!(windows) {
+        path.replace('\'', "''")
+    } else {
+        path.replace('\'', "'\\''")
+    };
+    format!(
+        "uv tool run --from huggingface-hub hf download jesdga/Gemma-4-Basalt Gemma-4-12B-it-F8.basalt --local-dir '{escaped}'"
+    )
+}
+
 fn model_content_height(count: usize) -> f32 {
     if count == 0 {
         0.0
@@ -482,6 +499,21 @@ impl Forge {
                 .flex_wrap()
                 .gap(px(8.))
                 .child(section_title("1   Model pack", "").flex_1())
+                .when(!s.models.is_empty(), |d| {
+                    d.child(action(
+                        cx,
+                        "pack-help",
+                        secondary_button(if s.show_pack_help {
+                            "Hide help"
+                        } else {
+                            "Get packs"
+                        }),
+                        |ui, _, cx| {
+                            ui.s.show_pack_help = !ui.s.show_pack_help;
+                            cx.notify();
+                        },
+                    ))
+                })
                 .child(action(
                     cx,
                     "model-folder",
@@ -503,7 +535,7 @@ impl Forge {
         if !s.settings.models_dir.is_empty() {
             model_panel = model_panel.child(
                 mono(
-                    format!("Models folder: {}", s.settings.models_dir),
+                    format!("Extra models folder: {}", s.settings.models_dir),
                     11.,
                     MUTED,
                 )
@@ -680,26 +712,21 @@ impl Forge {
         } else if s.scanning {
             model_panel = model_panel.child(label("Looking for .basalt files…", 12.5, MUTED));
         } else {
+            model_panel = model_panel.child(label(
+                "No models found. Choose the folder that contains your .basalt files.",
+                12.5,
+                MUTED,
+            ));
+        }
+        if !s.scanning && (s.models.is_empty() || s.show_pack_help) {
+            let command = download_command(&s.settings.root, &s.settings.models_dir);
             model_panel = model_panel
-                .child(label(
-                    "No models found. Choose the folder that contains your .basalt files.",
-                    12.5,
-                    MUTED,
-                ))
-                .child(label(
-                    "Forge does not download models. Get a pack from Hugging Face, then choose the folder that holds it. For example:",
-                    12.,
-                    SOFT,
-                ).w_full().min_w_0())
-                .child(
-                    mono(
-                        "uv tool run --from huggingface-hub hf download jesdga/Gemma-4-Basalt Gemma-4-12B-it-F8.basalt --local-dir models",
-                        11.,
-                        SOFT,
-                    )
-                    .w_full()
-                    .min_w_0(),
-                );
+                .child(label("Forge also searches the models folders inside and beside Basalt. Hover over a pack to see its path.", 12., MUTED).w_full())
+                .child(label("To download Gemma 4 12B from Hugging Face (14.4 GB), run this example with uv installed, then select Rescan.", 12., SOFT).w_full())
+                .child(mono(command.clone(), 11., SOFT).w_full().min_w_0())
+                .child(action(cx, "copy-download", secondary_button(if cfg!(windows) {
+                    "Copy PowerShell command"
+                } else { "Copy command" }), move |ui, _, cx| ui.copy_text(command.clone(), "Command copied.", cx)));
         }
 
         // Goal card
@@ -830,8 +857,11 @@ impl Forge {
                 ))
                 .child(self.field("serve-port"))
                 .child(label("Compare with a saved profile", 12.5, SOFT))
-                .child(self.field("compare-config"))
-                .child(label("Quick compares both profiles at the same context and RAM reserve. Choose Auto or Single stream. Set Repetitions to repeat the workload. Forge saves the winner separately.", 12., MUTED).w_full())
+                .child(row().w_full().gap(px(8.)).child(div().flex_1().min_w_0().child(self.field("compare-config")))
+                    .child(action(cx, "browse-profile", secondary_button("Browse"), |ui, window, cx| {
+                        ui.open_picker(crate::picker::PickerMode::Profile, window, cx)
+                    })))
+                .child(label("Use Quick with Auto or Single stream. Both profiles use the same context and RAM reserve. The saved profile keeps its vision settings. Forge saves the winner separately.", 12., MUTED).w_full())
                 .child(field_pair(
                     "Max context cap",
                     "max-ctx",
@@ -894,7 +924,7 @@ impl Forge {
                         .gap(px(6.))
                         .child(label("Vision", 12.5, SOFT))
                         .child(label(
-                            "Dynamic adds vision mode and the media cache when the model pack supports vision. Off disables vision.",
+                            "Dynamic lets a supported profile read images on demand. Off saves a text-only profile. Text-only packs ignore this setting. Single-stream trials measure text only.",
                             11.5,
                             MUTED,
                         ))
@@ -1092,10 +1122,6 @@ impl Forge {
                     .gap(px(6.))
                     .children(machine_badges.into_iter().map(spec_badge)),
             );
-        let baselines_missing = s
-            .report
-            .as_ref()
-            .is_some_and(crate::install::community_baselines_missing);
         let description = match form.mode {
             Mode::Instant => "Uses the hardware probe and fit check. No benchmarks run.",
             Mode::Plan => "Runs the system probe and builds the plan. No benchmarks run.",
@@ -1111,9 +1137,6 @@ impl Forge {
                     || matches!(form.goal, Goal::Agents | Goal::MultiUser) =>
             {
                 "Fresh requests determine the score. A separate replay measures cache reuse. Variable speeds can add two passes."
-            }
-            Mode::Run if baselines_missing => {
-                "Quick tries up to four settings to find two that work. This install has no community baselines, so Auto cannot stop early on a community match."
             }
             Mode::Run => {
                 "Quick tries up to four settings to find two that work. Auto can stop early when the first reaches the model’s full context and matches community speeds closely."
@@ -1165,6 +1188,15 @@ impl Forge {
                     .child(install_row)
                     .child(summary_row("Model", model_line, FG, true))
                     .child(summary_row("Goal", form.goal.label(), FG, false))
+                    .child(summary_row(
+                        "Vision",
+                        match form.vision {
+                            Vision::Dynamic => "Dynamic if supported",
+                            Vision::Off => "Off · text only",
+                        },
+                        FG,
+                        false,
+                    ))
                     .when(form.mode != Mode::Instant, |d| {
                         d.child(summary_row(
                             "Workload",
@@ -1270,6 +1302,22 @@ fn with_gpu_mode(pins: &str, mode: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn download_targets_the_selected_folder_and_quotes_it() {
+        let command = super::download_command("/basalt", "/my pack's $dir");
+        assert!(command.ends_with(if cfg!(windows) {
+            "'/my pack''s $dir'"
+        } else {
+            "'/my pack'\\''s $dir'"
+        }));
+        let default = super::download_command("/basalt", "");
+        assert!(
+            default
+                .replace('\\', "/")
+                .ends_with("--local-dir '/basalt/models'")
+        );
+    }
+
     #[test]
     fn switching_modes_preserves_other_pins() {
         let pins = super::with_gpu_mode("gpu_topology = peer\nkv=int8\nspec=0", "split");

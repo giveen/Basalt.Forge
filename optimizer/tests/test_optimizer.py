@@ -705,6 +705,9 @@ class QuickComparisonTests(unittest.TestCase):
             self.assertTrue(cfg["media_cache"])
 
     def test_vision_can_be_disabled(self):
+        _, full = self.run_cli("--full", "--no-vision", plan=True, vision=True)
+        self.assertNotIn("vision", full["anchor"])
+        self.assertNotIn("media_cache", full["anchor"])
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "profile.json"
             options = ["--no-vision", "--no-probe-ceiling", "--config-out", str(cfg)]
@@ -727,13 +730,28 @@ class QuickComparisonTests(unittest.TestCase):
             }))
             compare = ["--compare-config", str(saved_with_vision), "--no-vision", "--no-probe-ceiling",
                        "--config-out", str(Path(tmp) / "winner.json")]
-            calls, _ = self.run_cli(*compare, vision=True)
+            calls, result = self.run_cli(*compare, vision=True, rates=[100, 150])
             _, preview = self.run_cli(*compare, plan=True, vision=True)
             self.assertTrue(calls)
             self.assertEqual(preview["candidates"], calls)
-            for candidate in calls:
-                self.assertNotIn("vision", candidate)
-                self.assertNotIn("media_cache", candidate)
+            self.assertNotIn("vision", calls[0])
+            self.assertNotIn("media_cache", calls[0])
+            self.assertEqual(calls[1]["vision"], "dynamic")
+            self.assertTrue(calls[1]["media_cache"])
+            winner = json.loads(Path(result["config_path"]).read_text())["models"][0]
+            self.assertEqual(winner["vision"], "dynamic")
+            self.assertTrue(winner["media-cache"])
+            self.assertIn("Vision dynamic", result["recommendation"]["reason"])
+            _, close = self.run_cli(*compare, vision=True, rates=[100, 100.2])
+            self.assertIn("Repeat the comparison", close["recommendation"]["reason"])
+
+            compare.remove("--no-vision")
+            compare[1] = str(cfg)
+            calls, result = self.run_cli(*compare, vision=True, rates=[100, 150])
+            self.assertEqual(calls[0]["vision"], "dynamic")
+            self.assertNotIn("vision", calls[1])
+            self.assertNotIn("media_cache", calls[1])
+            self.assertIn("Vision off", result["recommendation"]["reason"])
             calls, instant = self.run_cli("--no-vision", "--instant-config", str(cfg), vision=True)
             self.assertEqual(calls, [])
             self.assertTrue(instant["valid"])
@@ -748,6 +766,9 @@ class QuickComparisonTests(unittest.TestCase):
         _, preview = self.run_cli(*options, plan=True)
         calls, outcome = self.run_cli(*options)
         self.assertEqual(preview["planned_configs"], len(calls))
+        for factor in preview["factors"]:
+            key = factor["name"]
+            self.assertEqual(factor["sampled"], list(dict.fromkeys(c[key] for c in calls if key in c)))
         self.assertEqual(preview["anchor"], calls[0])
         self.assertEqual(preview["fixtures"], outcome["trials"][0]["fixtures"])
 
@@ -795,6 +816,20 @@ class QuickComparisonTests(unittest.TestCase):
                 with self.subTest(goal=goal, rate=rate):
                     _, result = self.run_cli("--use-case", goal, "--no-probe-ceiling", rates=[100, rate])
                     self.assertEqual(result["recommendation"]["selected_context"], expected)
+                    if goal == "auto":
+                        reason = result["recommendation"]["reason"]
+                        self.assertIn("within 3%" if rate == 97 else "more than 3% slower", reason)
+                        self.assertIn("65,536", reason)
+                        self.assertIn("16,384", reason)
+
+    def test_fit_probe_does_not_replace_benchmarked_context(self):
+        with patch.object(cli, "probe_context_ceiling", return_value={
+            "ceiling_ctx": 501760, "recommended_ctx": 450560, "tg_tps": 50,
+        }):
+            _, result = self.run_cli("--probe-ceiling", "--pin", "max_context=16384")
+        reason = result["recommendation"]["reason"]
+        self.assertIn("fit probe reached 501,760", reason)
+        self.assertIn("saved limit of 16,384", reason)
 
     def test_explicit_int8_survives_preview_retry_and_publication(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -954,6 +989,21 @@ class QuickComparisonTests(unittest.TestCase):
 
 
 class PrefillClampTests(unittest.TestCase):
+    def test_prefill_warning_includes_both_passes(self):
+        results = []
+        for rep, rate in enumerate((5036, 9646), 1):
+            results.extend([
+                {"repetition": rep, "test": "pp14336", "engine_tok_s": rate, "prompt_tokens": 14336},
+                {"repetition": rep, "test": "tg conv", "tokens": 100, "decode_ms": 1000},
+            ])
+        with patch("tools.optimize.drivers.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, json.dumps({"results": results}), "")
+            trial = run_bench_trial("bench", "test.basalt", {"max_context": 16384},
+                                    make_probe(), USE_CASES["single"], reps=2)
+        self.assertEqual(trial["pp_tps"], 7341)
+        self.assertTrue(any("14,336 tokens varied" in s and "5,036.0, 9,646.0 t/s" in s
+                            for s in trial["anomalies"]))
+
     def test_ceiling_distinguishes_configured_limit_from_measured_fit(self) -> None:
         machine = make_probe()
         with patch("tools.optimize.drivers.run_bench_trial") as bench:
@@ -1055,7 +1105,7 @@ print('{"results": []}')
             self.assertEqual(result["status"], "OK")
             self.assertEqual(result["spill_bytes"], 52409671680)
             self.assertEqual(result["spill_experts"], 4720)
-            self.assertTrue(any("63488" in note for note in result["anomalies"]))
+            self.assertIn("Missing 1 of 1 prefill measurements at 63,488 tokens.", result["anomalies"])
             args = run.call_args.args[0]
             self.assertEqual(args[args.index("-p") + 1], "16384,32768,63488")
             self.assertIn("--max-context", args)
@@ -1096,6 +1146,8 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(result["status"], "OK", result)
         waves = result["waves"]
         self.assertEqual([w["phase"] for w in waves], ["cold", "warm", "replay"])
+        self.assertEqual([w["tokens"] for w in waves], [3, 3, 5])
+        self.assertTrue(all(w["wall_s"] > 0 and w["finish_gap_ms"] == 0 for w in waves))
         self.assertEqual(result["cache_hit_pct"], 12.5)
         self.assertEqual(result["valid_reps"], 2)
         prompts = [json.loads(c.args[2])["messages"] for c in conn.request.call_args_list if c.args[0] == "POST"]
@@ -1126,6 +1178,13 @@ class MeasurementTests(unittest.TestCase):
             self.assertEqual(len(warnings), 1)
             self.assertIn(f"spread of {later}", warnings[0])
         self.assertEqual(_batch_warnings([200.] * 3, 0., False), ["Prompt replay unavailable."])
+        waves = [dict(phase=phase, cache_hit_pct=hit) for phase, hit in
+                 (("cold", 0), ("warm", 70), ("warm", 81), ("replay", 100))]
+        note = _batch_warnings([14.6, 25.9, 26.4], 45.6, True, waves)[0]
+        self.assertIn("first batch reused 0.0%", note)
+        self.assertIn("median of 75.5%", note)
+        waves[0]["cache_hit_pct"] = None
+        self.assertNotIn("reused", _batch_warnings([14.6, 25.9, 26.4], 45.6, True, waves)[0])
 
     def test_retry_and_display_agree_at_noise_boundary(self):
         from tools.optimize.drivers import _noisy
@@ -1601,6 +1660,18 @@ class ReportAndSelectionTests(unittest.TestCase):
 
 
 class ProbeAndLedgerTests(unittest.TestCase):
+    def test_embedded_and_separate_vision(self):
+        with tempfile.NamedTemporaryFile() as f, patch.object(probe, "ModelFile") as model:
+            for arch, keys, sections, expected in (
+                ("mistral5", {"mistral5.vision.block_count": 30}, ["gguf"], True),
+                ("mistral5", {"mistral5.block_count": 30}, ["gguf"], False),
+                ("qwen4", {}, ["vision/mmproj"], True),
+            ):
+                kv = {"general.architecture": arch, **keys}
+                model.return_value.read.return_value = json.dumps({"gguf_kv": kv}).encode()
+                model.return_value.names.return_value = sections
+                self.assertEqual(probe._probe_pack(Path(f.name)).has_vision, expected)
+
     def test_drafter_sections(self):
         with tempfile.NamedTemporaryFile() as f, patch.object(probe, "ModelFile") as model, \
                 patch.object(probe, "_iter_expert_layout", return_value=[]), \

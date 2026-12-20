@@ -319,8 +319,13 @@ def run_bench_trial(
     for depth in clamped_depths:
         samples = pp_by_depth.get(depth, [])
         med_depth, spread, rejected, _ = validate_measurements(samples, max_ceiling=MAX_PLAUSIBLE_PP_TPS)
-        if rejected or len(samples) < reps or spread > 15:
-            anomalies.append(f"Missing, rejected or inconsistent prefill measurements at {depth} tokens.")
+        if len(samples) < reps:
+            anomalies.append(f"Missing {reps - len(samples)} of {reps} prefill measurements at {depth:,} tokens.")
+        if rejected:
+            anomalies.append(f"Rejected {rejected} prefill measurements at {depth:,} tokens.")
+        if spread > 15:
+            rates = ", ".join(f"{s['tps']:,.1f}" for s in samples)
+            anomalies.append(f"Prefill at {depth:,} tokens varied by {spread:.1f}% across passes ({rates} t/s).")
         if med_depth > 0:
             pp_by_depth_med[str(depth)] = med_depth
     pp_med = pp_by_depth_med.get("16384", next(iter(pp_by_depth_med.values()), 0.0))
@@ -438,7 +443,7 @@ def _noisy(rates):
     return _spread_pct(rates, statistics.median(rates)) > 15
 
 
-def _batch_warnings(rates, spread, replayed):
+def _batch_warnings(rates, spread, replayed, waves=()):
     warnings = []
     if spread > 15:
         note = f"Aggregate throughput varied by {spread:.1f}% across repetitions."
@@ -447,6 +452,12 @@ def _batch_warnings(rates, spread, replayed):
             median = statistics.median(warm)
             note += (f" First batch {rates[0]:.1f} t/s. Later batches had a median of "
                      f"{median:.1f} t/s and a spread of {_spread_pct(warm, median):.1f}%.")
+            hits = [w["cache_hit_pct"] for w in waves if w["phase"] != "replay"]
+            if hits and all(h is not None for h in hits) and len(hits) == len(rates):
+                later = statistics.median(hits[1:])
+                if later > hits[0]:
+                    note += (f" The first batch reused {hits[0]:.1f}% of prompt tokens. "
+                             f"Later batches reused a median of {later:.1f}%.")
         warnings.append(note)
     if not replayed:
         warnings.append("Prompt replay unavailable.")
@@ -624,6 +635,7 @@ def run_server_trial(
                     "prompt_tokens": prompt_toks,
                     "cached_tokens": cached_toks,
                     "wall_s": wall,
+                    "finished_at": st + wall,
                     "gen_s": gen_s,
                     "ttft_s": ttft,
                     "tps": tps,
@@ -698,7 +710,10 @@ def run_server_trial(
             tot_prompt = sum(int(r.get("prompt_tokens", 0) or 0) for r in ok_streams)
             tot_cached = sum(int(r.get("cached_tokens", 0) or 0) for r in ok_streams)
             hit = 100.0 * tot_cached / tot_prompt if tot_prompt else None
+            finishes = [r["finished_at"] for r in ok_streams]
             waves.append(dict(phase="replay" if replay else "cold" if wave == 0 else "warm",
+                              tokens=total_toks, wall_s=round(w_wall, 3),
+                              finish_gap_ms=round((max(finishes) - min(finishes)) * 1000, 1),
                               agg_tps=round(total_toks / w_wall, 2),
                               tg_tps=round(statistics.median(stream_tps), 2),
                               ttft_ms=round(statistics.median(ttfts_ms), 1),
@@ -748,7 +763,7 @@ def run_server_trial(
             "agg_tps": agg_tps,
             "valid_reps": len(wave_samples),
             "spread_pct": agg_spread,
-            "anomalies": _batch_warnings(wave_aggs, agg_spread, waves[-1]["phase"] == "replay"),
+            "anomalies": _batch_warnings(wave_aggs, agg_spread, waves[-1]["phase"] == "replay", waves),
             "min_stream_tps": min_s,
             "ttft_ms": ttft_ms,
             "ttft_min_ms": ttft_min_ms,

@@ -95,7 +95,7 @@ Forge needs a Basalt install with these tools. The optimizer itself is built int
 - `.venv/bin/python` or `.venv\Scripts\python.exe`, or a Python override (needs numpy)
 - `bin/basalt-bench` for live optimizer runs
 - `bin/basalt-device` (recommended; Forge warns if it is missing)
-- `docs/community/runs` (recommended for baseline matching)
+- `docs/community/runs` (optional). Forge uses its bundled snapshot when the folder is absent.
 - `data/flags.toml` (recommended for flag metadata)
 - `docs/models/models.json` (recommended for model context metadata)
 
@@ -186,7 +186,9 @@ Forge searches for `.basalt` files in:
 - `<root>/models`
 - a sibling `models` folder
 - the **Models folder** set on the Setup or Settings page
-- the last selected model folder
+- the last selected model folder when no extra folder is configured
+
+Select **Get packs** for a sample Hugging Face command. **Copy command** uses your configured models folder or Basalt's `models` folder. Run it in a terminal with uv installed, then select **Rescan**.
 
 It searches up to depth 3, keeps unnumbered packs and `-00.basalt` / `-01.basalt` files, and skips `-02.basalt` and higher parts. Select a pack from the list. Use **Choose folder** to add a different location or **Rescan** to refresh the list.
 
@@ -264,7 +266,7 @@ Open **Advanced options** to set:
 - **Minimum stream rate** and **Minimum decode rate**
 - **Iterate passes**, **Repetitions**, **Levels**, **Maximum runs**, and **Timeout (seconds)**
 - **Context ceiling probe**: **Default**, **On**, or **Off**. For **Run optimizer**, **On** adds `--probe-ceiling` and **Off** adds `--no-probe-ceiling`; **Default** adds neither.
-- **Vision**: **Dynamic** or **Off**. **Dynamic** is the default. It adds `--vision dynamic` and `--media-cache` when the model pack supports vision. **Off** adds `--no-vision` and leaves vision flags out of new trial configs and saved profiles. This applies to all modes.
+- **Vision** defaults to **Dynamic**. On supported packs this enables image input on demand and caches media. **Off** makes new Forge profiles text-only. Single-stream trials measure text only. When you browse for a saved profile to compare, it keeps its own vision and media cache settings even if it wins.
 - Checkboxes: **Morris screening**, **Confirm optimum**, **Exhaustive sweep**, **Include experimental**, **Allow lossy settings**, and **Skip fit pruning**
 - **Pins (one NAME=VALUE per line)** and **Factor overrides (one NAME=v1,v2 per line)**
 
@@ -286,7 +288,7 @@ On a result, trial rows with warnings or an unstable measurement show **Rerun tr
 - **Instant profile** shows the engine check, saved profile and launch command.
 - **Optimized profile** groups the saved pick, alternatives and context estimates under **Why this profile**. **Decode** shows how fast the model generated tokens on a short prompt. **Prefill** shows how fast it processed input tokens. These speeds can change at the saved context limit. For concurrent streams, Forge highlights total throughput and median decode speed per stream. **Open report** opens the standalone HTML report. Use **Show technical details** for the full saved configuration. Warning rows appear under each flagged trial in the table. Select any trial row to show its full settings, warnings, wave measurements, prefill depths and repeat speeds below the table.
 
-For results with a saved profile, select **Verify profile** to check the saved config with 3 short fixed prompts (code, prose, and chat). Forge starts `basalt serve --config <profile>`, sends the prompts with reasoning off, and shows decode t/s and TTFT for each prompt. Decode speed counts the tokens after the first token. The check does not change the run files.
+Select **Verify profile** to start `basalt serve --config <profile>` and send short code, prose and chat prompts with reasoning off. Profiles with vision enabled also receive a small PNG. Forge checks that responses stream and shows time to first token and decode speed for each prompt. Decode speed counts tokens after the first. Forge does not grade answers or change run files. Opening a different result clears the check.
 
 The built-in optimizer sets `reasoning_effort: "none"` for raw speed trials and counts decode tokens after the first token. Server trials report **ttft_ms** in the result files, the HTML report, and the trial tables.
 

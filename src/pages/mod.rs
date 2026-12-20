@@ -240,8 +240,7 @@ impl Forge {
                             label(short_model(&model), 11.5, FG)
                                 .font_family("BasaltMedium")
                                 .w_full()
-                                .min_w_0()
-                                .truncate(),
+                                .min_w_0(),
                         )
                         .child(
                             mono(
@@ -255,8 +254,7 @@ impl Forge {
                                 SOFT,
                             )
                             .w_full()
-                            .min_w_0()
-                            .truncate(),
+                            .min_w_0(),
                         ),
                     |ui, window, cx| ui.navigate(Page::Run, window, cx),
                 );
@@ -554,6 +552,7 @@ impl Forge {
         let picker = &self.s.picker;
         let (heading, location) = match picker.mode {
             PickerMode::Install => ("Choose a Basalt folder or binary", "On this PC"),
+            PickerMode::Profile => ("Choose a saved profile", "Basalt JSON files"),
             PickerMode::ModelsFolder => ("Choose a models folder", "On this PC"),
             PickerMode::OutputFolder => ("Choose a runs folder", "On this PC"),
         };

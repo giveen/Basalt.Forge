@@ -3,6 +3,10 @@ use std::path::{Path, PathBuf};
 
 const FILES: &[(&str, &str)] = &[
     (
+        "tools/optimize/community.jsonl",
+        include_str!("../optimizer/tools/optimize/community.jsonl"),
+    ),
+    (
         "run_optimizer.py",
         include_str!("../optimizer/run_optimizer.py"),
     ),

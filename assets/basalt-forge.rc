@@ -1,1 +1,2 @@
-IDI_ICON1 ICON "assets/basalt-forge.ico"
+// GPUI loads the window class icon by numeric resource ID 1.
+1 ICON "assets/basalt-forge.ico"

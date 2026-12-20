@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickerMode {
+    Profile,
     Install,
     ModelsFolder,
     OutputFolder,
@@ -69,6 +70,9 @@ pub fn list_dir(path: &Path, mode: PickerMode) -> Listing {
                 } else {
                     match mode {
                         PickerMode::Install => install_selectable(&name),
+                        PickerMode::Profile => {
+                            file_type.is_file() && name.to_ascii_lowercase().ends_with(".json")
+                        }
                         PickerMode::ModelsFolder | PickerMode::OutputFolder => false,
                     }
                 };
@@ -160,6 +164,16 @@ mod tests {
         fs::write(root.join("basalt-optimize"), b"bin").unwrap();
         fs::write(root.join("basalt-optimize.exe"), b"bin").unwrap();
         fs::write(root.join("other.txt"), b"bin").unwrap();
+        fs::write(root.join("My profile.JSON"), b"{}").unwrap();
+        let profiles = list_dir(root, PickerMode::Profile);
+        assert_eq!(
+            profiles
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha", "Beta", "My profile.JSON"]
+        );
         fs::write(root.join("Pack.basalt"), b"pack").unwrap();
         fs::write(root.join(".hidden.basalt"), b"pack").unwrap();
 

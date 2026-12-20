@@ -88,7 +88,18 @@ def _parse_engine_args(args_str: str) -> dict[str, str]:
     return out
 
 
+SNAPSHOT = Path(__file__).with_name("community.jsonl")
+
+
+def community_source(root: Path, override: str | None) -> str:
+    local = root / "docs" / "community"
+    return override or str(local if (local / "runs").is_dir() else SNAPSHOT)
+
+
 def load_community_runs(community_dir: str | Path) -> list[dict[str, Any]]:
+    if Path(community_dir) == SNAPSHOT:
+        with SNAPSHOT.open(encoding="utf-8") as source:
+            return [dict(json.loads(line), _file_path=str(SNAPSHOT)) for line in source]
     runs_dir = Path(community_dir) / "runs"
     if not runs_dir.is_dir():
         return []

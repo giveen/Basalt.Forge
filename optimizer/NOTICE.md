@@ -11,3 +11,9 @@ Local changes for the bundled copy:
 
 - `tools/optimize/cli.py` accepts `--basalt-root` so the optimizer uses the selected Basalt install for `bin/basalt`, `bin/basalt-bench`, `bin/basalt-device`, `data/flags.toml`, `docs/models/models.json`, `docs/community/runs`, and model discovery.
 - `run_optimizer.py` starts the bundled package from the extracted folder and loads `tools/model_file.py` from the selected Basalt install when it exists, with the bundled copy as a fallback.
+
+## Offline community results
+
+`tools/optimize/community.jsonl` contains the benchmark fields Forge uses from 551 [Basalt community runs](https://github.com/jesdga95/basalt/tree/b02c3b7afe43fde3712d1753af9549de682d5518/docs/community/runs). Each row retains the original submitter and date. Basalt's MIT license is included here.
+
+To refresh the snapshot from a reviewed Basalt checkout, run `python3 packaging/community_snapshot.py /path/to/basalt` from the Forge root and update the source revision above.
