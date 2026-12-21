@@ -199,6 +199,13 @@ impl Forge {
             .collect();
         let mut trials_panel =
             panel().child(section_title("Trials", "Latest results appear first."));
+        if let Some(line) = run
+            .log
+            .last()
+            .filter(|line| line.err && line.text.starts_with("GPU comparison "))
+        {
+            trials_panel = trials_panel.child(label(line.text.clone(), 13.5, SOFT).w_full());
+        }
         if run.live_trials.is_empty() {
             trials_panel = trials_panel.child(
                 row()

@@ -30,44 +30,89 @@ def _successful_trials(trials, metric_key):
     return [t for t, sig in ok if not t.get("anomalies") or sig is None or sig not in clean]
 
 
-def _gpu_preference(ok, probe, metric_key):
-    """Apply the GPU preference before either speed or context can select a profile."""
-    single, multi = [], []
-    for t in ok:
-        mode = (t.get("config") or {}).get("gpu_topology", "single")
-        (single if mode == "single" else multi).append(t)
+GPU_GAIN = 1.03
+
+
+def workload_pick(eligible, metric, workload, fallback):
+    """Rank eligible profiles after GPU placement and fit checks."""
+    rows = [r for r in eligible if not r.get("anomalies")] or eligible
+    if workload == "prefill" and rows:
+        common = set.intersection(*(set(row.get("pp_by_depth", {})) for row in rows))
+        if common:
+            depth = max(common, key=int)
+            best = max(rows, key=lambda r: (r["pp_by_depth"][depth], r[metric]))
+            return best, f"Fastest prefill at the largest shared depth of {int(depth):,} tokens."
+    choices = []
+    for row in rows:
+        service = row.get("service", {})
+        speed = row[metric]
+        if workload == "chat" and row.get("ttft_ms") is not None:
+            choices.append(((-row["ttft_ms"], row.get("min_stream_tps", speed)), row,
+                            f"Lowest median first-token latency at {row['ttft_ms']:.1f} ms."))
+        elif workload in ("followup", "service") and service and not (service["failed"] or service["unstarted"]):
+            if workload == "followup" and service["followup_ms"] is not None:
+                choices.append(((-service["followup_ms"], service["followup_cache_pct"] or 0), row,
+                                f"Fastest median follow-up at {service['followup_ms']:.1f} ms."))
+            elif workload == "service":
+                choices.append(((service["goodput_rps"], -service["median_latency_ms"]), row,
+                                f"Best service rate at {service['goodput_rps']:.3f} qualifying requests/s."))
+        elif workload == "quality" and row.get("answers"):
+            passed = sum(check["status"] == "passed" for check in row["answers"])
+            choices.append(((passed, speed), row, f"Passed {passed} of {len(row['answers'])} fixed checks. "
+                            "Throughput breaks ties."))
+        elif workload == "memory" and row.get("headroom_mib") is not None:
+            choices.append(((row["headroom_mib"], speed), row,
+                            f"Most estimated GPU headroom on the tightest card at {row['headroom_mib']:,} MiB."))
+        elif workload in ("throughput", "coding"):
+            choices.append(((speed, row.get("acceptance_pct", 0)), row, "Highest measured workload throughput."))
+    if not choices:
+        return fallback, "Workload measurements were unavailable. Used the default profile selection."
+    _, winner, reason = max(choices, key=lambda item: item[0])
+    return winner, reason
+
+
+def gpu_finalists(trials, probe, metric_key):
+    """Only challenge a fitting single GPU. Keep capacity and pinned runs independent."""
+    ok = _successful_trials(trials, metric_key)
+    single = [t for t in ok if (t.get("config") or {}).get("gpu_topology", "single") == "single"]
+    multi = [t for t in ok if (t.get("config") or {}).get("gpu_topology", "single") != "single"]
     if not single or not multi:
-        return ok, ""
-
-    def rate(t):
-        return float(t[metric_key])
-
-    base = max(single, key=rate)
-    # The trial plan includes its actual context, KV and reserve settings.
-    # Older ledgers and runs without fit pruning only have the initial probe.
+        return None
+    base = max(single, key=lambda t: float(t[metric_key]))
     verdict = base.get("fit_verdict")
     if not verdict or verdict == "unknown":
         memory = mode_plan(probe, "single").get("memory") or {}
         resident = context_limits(probe, base.get("config") or {}).get("fits") or 0
         verdict = "fits" if 0 < (base.get("context") or 0) <= resident else memory.get("verdict")
     if verdict != "fits":
-        return ok, ""
+        return None
+    other = max(multi, key=lambda t: (not t.get("anomalies"), float(t[metric_key])))
+    return base, other
 
-    # A noisy result is insufficient evidence to occupy an additional card.
-    winners = [t for t in multi if not t.get("anomalies") and not base.get("anomalies")
-               and rate(t) > rate(base) * 1.03]
-    other = max(winners or multi, key=rate)
-    delta = (rate(other) / rate(base) - 1) * 100
+
+def _gpu_preference(ok, probe, metric_key):
+    pair = gpu_finalists(ok, probe, metric_key)
+    if not pair:
+        return ok, ""
+    base, other = pair
+    single = [t for t in ok if (t.get("config") or {}).get("gpu_topology", "single") == "single"]
+    a, b = float(base[metric_key]), float(other[metric_key])
     unit = "total t/s" if metric_key == "agg_tps" else "decode t/s"
-    note = (f"One GPU measured {rate(base):,.2f} {unit}. "
-            f"{other['config']['gpu_topology'].capitalize()} measured {rate(other):,.2f} {unit} ({delta:+.2f}%). ")
-    if winners:
-        note += "The gain exceeds the 3% threshold for using additional GPUs."
-    elif base.get("anomalies") or other.get("anomalies"):
-        note += "Kept one GPU because the measurements were flagged. Repeat the comparison to confirm the difference."
+    note = (f"One GPU measured {a:,.2f} {unit}. "
+            f"{other['config']['gpu_topology'].capitalize()} measured {b:,.2f} {unit} ({(b/a-1)*100:+.2f}%). ")
+    evidence = other.get("gpu_confirmation") or {}
+    if base.get("anomalies") or other.get("anomalies"):
+        note += "Kept one GPU because the measurements were flagged."
+    elif (evidence.get("baseline") == base.get("trial_id") and evidence.get("candidate") == other.get("trial_id")
+          and evidence.get("metric") == metric_key and evidence.get("reason")):
+        note += evidence["reason"]
+        if evidence.get("confirmed") and b > a * GPU_GAIN:
+            return single + [other], note
+    elif b > a * GPU_GAIN:
+        note += "Kept one GPU pending a matched comparison in both orders."
     else:
         note += "Kept one GPU because the gain did not exceed 3%."
-    return single + winners, note
+    return single, note
 
 
 def profile_candidates(trials, probe, metric_key):
@@ -169,6 +214,25 @@ def trial_notes(trial: dict[str, Any]) -> list[dict[str, Any]]:
 
     for warning in _trial_warnings(trial):
         add(warning, True)
+    config = trial.get("config") or {}
+    if answers := trial.get("answers"):
+        add("Answer checks · " + " · ".join(f"{q['name']} {q['status']}" for q in answers),
+            any(q["status"] != "passed" for q in answers))
+    if service := trial.get("service"):
+        add(f"{service['within_targets']}/{service['attempted']} met both latency targets · "
+            f"{service['goodput_rps']:.3f} qualifying requests/s · "
+            f"{service['failed']} failed · {service['unstarted']} unstarted.")
+        if service.get("followup_ms") is not None:
+            reuse = service.get("followup_cache_pct")
+            add(f"Median follow-up {service['followup_ms']:,.1f} ms." +
+                (f" Reused {reuse:.1f}% of follow-up prompt tokens." if reuse is not None else ""))
+    if "headroom_mib" in trial:
+        add(f"Estimated headroom on the tightest GPU · {trial['headroom_mib']:,} MiB.")
+    if trial.get("waves") and "acceptance_pct" in trial:
+        add(f"Basalt accepted {trial['acceptance_pct']:.1f}% of proposed draft tokens across fresh batches.")
+    if config.get("route_tail_skip") or config.get("relaxed_drafting") or config.get("route_prior"):
+        add("Lossy settings enabled. Forge has no matched Basalt reference score for this configuration. "
+            "The extended answer checks cover only fixed examples.", True)
     if trial.get("retry_reason"):
         add(_retry_note(trial["retry_reason"]))
     if trial.get("refinement"):
@@ -180,6 +244,26 @@ def trial_notes(trial: dict[str, Any]) -> list[dict[str, Any]]:
             add(gap)
     if trial.get("extra_reps"):
         add(f"Added {trial['extra_reps']} passes due to variation.")
+    if comparison := trial.get("gpu_confirmation"):
+        unit = "total t/s" if comparison["metric"] == "agg_tps" else "decode t/s"
+        loads = " → ".join(
+            f"{run['mode']} {run['rate']:,.2f}" if run["status"] == "OK" and run.get("rate") is not None
+            else f"{run['mode']} {run['status']}"
+            for run in comparison["runs"])
+        if loads:
+            add(f"Placement check in load order ({unit}, first {comparison['passes']} passes) · {loads}.")
+        add(comparison["reason"])
+    if trial.get("prompt_target") and trial.get("waves"):
+        low = min(w["prompt_min"] for w in trial["waves"])
+        high = max(w["prompt_max"] for w in trial["waves"])
+        observed = f"{low:,}" if low == high else f"{low:,}–{high:,}"
+        source = "calibrated" if trial.get("prompt_calibrated") else "estimated"
+        add(f"Prompt per stream ({source}): target {trial['prompt_target']:,}, measured {observed} tokens.")
+        if "completion_min" in trial["waves"][0]:
+            low = min(w["completion_min"] for w in trial["waves"])
+            high = max(w["completion_max"] for w in trial["waves"])
+            observed = f"{low:,}" if low == high else f"{low:,}–{high:,}"
+            add(f"Output per stream: limit {trial['gen_tokens']:,}, measured {observed} tokens.")
     for wave in trial.get("waves", []):
         phase = {"cold": "First batch", "warm": "Warm, fresh input", "replay": "Replay (unscored)"}[wave["phase"]]
         hit = f"{wave['cache_hit_pct']}%" if wave["cache_hit_pct"] is not None else "unknown"
@@ -193,6 +277,14 @@ def trial_notes(trial: dict[str, Any]) -> list[dict[str, Any]]:
                 detail += f" All streams overlapped for {wave['decode_overlap_ms']:,.1f} ms after first tokens."
             else:
                 detail += " One stream finished before all streams received their first token."
+        if "queue_mean_ms" in wave:
+            detail += (f" Basalt queue wait averaged {wave['queue_mean_ms']:,.1f} ms "
+                       f"across {wave['queue_samples']} requests.")
+        if wave.get("preemptions"):
+            count = wave["preemptions"]
+            detail += f" Basalt recorded {count} preemption{'s' if count != 1 else ''}."
+        if wave.get("preempted_s"):
+            detail += f" Requests spent {wave['preempted_s']:,.3f} s preempted in total."
         add(f"{phase} · {wave['agg_tps']:.1f} total t/s, {wave['tg_tps']:.1f} t/s per stream, "
             f"{wave['ttft_ms']:.1f} ms to first token, cache hit {hit}.{detail}")
     if trial.get("warmup_note"):
@@ -237,6 +329,9 @@ def build_result_view(
             notes.insert(0, {"text": f"Replaced by {replaced[tid]}.", "warning": False})
         notes_view[tid] = notes
     pick_view: dict[str, dict[str, Any] | None] = {}
+    if recommendation and recommendation.get("priority"):
+        picks["balanced"] = next((t for t in trials if t.get("trial_id") == recommendation["trial_id"]),
+                                 picks["balanced"])
     for key in ("fastest", "balanced", "max_context"):
         picked = picks.get(key)
         if not picked:
@@ -244,7 +339,8 @@ def build_result_view(
             continue
         pick_view[key] = {
             "trial_id": picked.get("trial_id"),
-            "title": PICK_LABELS[key],
+            "title": ("Workload pick" if key == "balanced" and (recommendation or {}).get("priority")
+                      else PICK_LABELS[key]),
             "warnings": _trial_warnings(picked),
         }
     return {

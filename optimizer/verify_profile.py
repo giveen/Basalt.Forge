@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import base64
 import http.client
+import math
 import json
 import signal
 import struct
@@ -16,7 +17,11 @@ from pathlib import Path
 from typing import Any
 
 from tools.optimize import diagnostics
-from tools.optimize.drivers import failure_detail, _classify_failure, _free_port, _kill_pg, _spawn_server, decode_rate, watch_forge
+from tools.optimize.checks import quality_checks, sustained
+from tools.optimize.engine_metrics import EngineMetrics
+from tools.optimize.drivers import (
+    _classify_failure, _free_port, _kill_pg, _response, _spawn_server, failure_detail, stream_chat, watch_forge,
+)
 
 PROMPTS: tuple[tuple[str, str], ...] = (
     ("Code", "Write a Python function that checks if a word is a palindrome."),
@@ -50,90 +55,36 @@ def _stream_prompt(
     max_tokens: int = MAX_TOKENS,
     timeout_s: float = REQUEST_TIMEOUT_S,
 ) -> dict[str, Any]:
-    body = json.dumps({
-        "model": model_id,
-        "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": max_tokens,
-        "temperature": 0.0,
-        "reasoning_effort": "none",
-        "stream": True,
-        "stream_options": {"include_usage": True},
-    })
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout_s)
-    started = time.monotonic()
-    ttft = 0.0
-    chunks = 0
-    comp_toks = 0
-    reasoning_toks = 0
     try:
-        conn.request(
-            "POST",
-            "/v1/chat/completions",
-            body,
-            {"Content-Type": "application/json", "X-Session-Id": f"basalt-forge-verify-{name.lower()}"},
-        )
-        resp = conn.getresponse()
-        if resp.status != 200:
-            detail = resp.read().decode("utf-8", errors="replace").strip()[:300]
-            raise RuntimeError(f"HTTP {resp.status} from /v1/chat/completions: {detail}")
-        for raw in resp:
-            line = raw.decode("utf-8", errors="replace").strip()
-            if not line.startswith("data:"):
-                continue
-            data = line[5:].strip()
-            if data == "[DONE]":
-                break
-            try:
-                event = json.loads(data)
-            except ValueError:
-                continue
-            if event.get("error"):
-                raise RuntimeError(f"{name} request failed: {str(event['error'])[:300]}")
-            if event.get("usage"):
-                usage = event["usage"]
-                comp_toks = int(usage.get("completion_tokens") or comp_toks)
-                ctd = usage.get("completion_tokens_details") or {}
-                reasoning_toks = int(ctd.get("reasoning_tokens") or reasoning_toks)
-            for choice in event.get("choices") or []:
-                delta = choice.get("delta") or {}
-                if delta.get("content") or delta.get("reasoning_content"):
-                    if ttft == 0.0:
-                        ttft = time.monotonic() - started
-                    chunks += 1
-        wall = time.monotonic() - started
-    finally:
-        conn.close()
-    tokens = comp_toks if comp_toks > 0 else chunks
-    if ttft <= 0.0 or chunks == 0:
-        raise RuntimeError("the server returned no streamed tokens")
-    if tokens <= 1:
-        raise RuntimeError(f"the server returned {tokens} token(s)")
-    tps, decode_s = decode_rate(tokens, ttft, wall)
+        sample = stream_chat(port, model_id, [{"role": "user", "content": prompt}], max_tokens,
+                             f"basalt-forge-verify-{name.lower()}", time.monotonic() + timeout_s)
+    except (ValueError, RuntimeError, OSError, http.client.HTTPException) as exc:
+        raise RuntimeError(f"{name} request failed: {exc}") from exc
+    if sample.get("engine_timings"):
+        diagnostics.event("verify_timings", name=name, **sample["engine_timings"])
     return {
         "name": name,
-        "tokens": tokens,
-        "ttft_ms": round(ttft * 1000.0, 1),
-        "decode_tps": round(tps, 2),
-        "decode_s": round(decode_s, 3),
-        "wall_s": round(wall, 2),
-        "reasoning_tokens": reasoning_toks,
+        "tokens": sample["tokens"],
+        "ttft_ms": round(sample["ttft_s"] * 1000, 1),
+        "decode_tps": round(sample["tps"], 2),
+        "decode_s": round(sample["gen_s"], 3),
+        "wall_s": round(sample["wall_s"], 2),
+        "reasoning_tokens": sample["reasoning_tokens"],
     }
 
 
 def _warmup(port: int, model_id: str, timeout_s: float = 60.0) -> None:
-    body = json.dumps({
+    body = {
         "model": model_id,
         "messages": [{"role": "user", "content": "Reply with one short word."}],
         "max_tokens": 8,
         "temperature": 0.0,
         "reasoning_effort": "none",
-    })
+    }
     try:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=min(60.0, timeout_s))
-        conn.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
-        conn.getresponse().read()
-        conn.close()
-    except (OSError, http.client.HTTPException, ValueError):
+        with _response(port, "/v1/chat/completions", time.monotonic() + timeout_s, body) as resp:
+            resp.read()
+    except (OSError, http.client.HTTPException, RuntimeError, ValueError):
         pass
 
 
@@ -143,31 +94,19 @@ def _wait_ready(proc: subprocess.Popen[str], port: int, timeout_s: float) -> Non
         if proc.poll() is not None:
             raise RuntimeError(f"the server exited with code {proc.returncode}")
         try:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
-            conn.request("GET", "/health")
-            resp = conn.getresponse()
-            body = resp.read().decode("utf-8", errors="replace")
-            conn.close()
-            if resp.status == 200 and json.loads(body).get("loaded") is True:
-                return
-        except (OSError, http.client.HTTPException, json.JSONDecodeError, ValueError):
+            with _response(port, "/health", min(deadline, time.monotonic() + 2)) as resp:
+                if json.loads(resp.read()).get("loaded") is True:
+                    return
+        except (OSError, http.client.HTTPException, RuntimeError, ValueError):
             pass
-        time.sleep(0.5)
+        time.sleep(max(0, min(0.5, deadline - time.monotonic())))
     raise RuntimeError("the server did not finish loading in time")
 
 
 def _model_id(port: int) -> str:
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-    try:
-        conn.request("GET", "/v1/models")
-        resp = conn.getresponse()
-        body = resp.read().decode("utf-8", errors="replace")
-        if resp.status != 200:
-            raise RuntimeError(f"HTTP {resp.status} from /v1/models")
-        models = json.loads(body)
+    with _response(port, "/v1/models", time.monotonic() + 10) as resp:
+        models = json.loads(resp.read())
         return str(models["data"][0]["id"])
-    finally:
-        conn.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -177,7 +116,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--log-dir")
     ap.add_argument("--max-tokens", type=int, default=MAX_TOKENS)
     ap.add_argument("--load-timeout", type=float, default=LOAD_TIMEOUT_S)
+    ap.add_argument("--quality", action="store_true", help="Check fixed answers and tool arguments")
+    ap.add_argument("--sustained", action="store_true", help="Run staggered two-turn conversations")
+    ap.add_argument("--conversations", type=int, default=4, help="Minimum conversations per concurrency level")
+    ap.add_argument("--duration", type=float, default=10, help="Seconds to sustain each load, 0 for a fixed count")
+    ap.add_argument("--ttft-target", type=float, default=2, help="First token target in seconds")
+    ap.add_argument("--latency-target", type=float, default=10, help="End-to-end target in seconds")
+    ap.add_argument("--stage-timeout", type=float, default=120, help="Seconds per concurrency level")
     args = ap.parse_args(argv)
+    if not 0 <= args.duration < args.stage_timeout:
+        ap.error("Duration must be nonnegative and shorter than the stage timeout.")
+    if not 1 <= args.conversations <= 1000 or any(not math.isfinite(v) or v <= 0 for v in
+            (args.ttft_target, args.latency_target, args.stage_timeout, args.load_timeout)):
+        ap.error("Use 1–1000 conversations and positive finite time limits.")
     with diagnostics.session(args.log_dir, mode="verify", cap=args.max_tokens):
         code = _verify(args)
         diagnostics.event("exit", code=code)
@@ -195,8 +146,69 @@ def _verify(args):
         except (ValueError, OSError):
             pass
 
-    root = Path(args.basalt_root)
     config = Path(args.config)
+    try:
+        document = json.loads(config.read_text(encoding="utf-8-sig"))
+        report = _run_profile(args, config, document=document)
+        if args.quality:
+            _compare_quality(args, config, document, report)
+        if args.quality or args.sustained:
+            report["needs_review"] = (
+                any(row["status"] != "passed" or row.get("baseline", "passed") != "passed"
+                    for row in report.get("quality", []))
+                or any(row["unstarted"] or row["within_targets"] < row["attempted"]
+                       for row in report.get("service", []))
+            )
+        print(json.dumps(report))
+        return 0
+    except Exception as exc:
+        diagnostics.event("verify_failure", error_type=type(exc).__name__)
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+
+
+def _compare_quality(args, config, document, report):
+    """Compare the same fixed checks after releasing the candidate's GPUs."""
+    removed = set()
+    for section in (document.get("engine", {}), document["models"][0]):
+        for key in ("route-prior", "route-tail-skip", "relaxed-drafting"):
+            if key in section and section[key] not in (False, None, "off", "false"):
+                removed.add(key)
+                del section[key]
+    if not removed:
+        return
+    report["lossy_settings"] = sorted(removed)
+    diagnostics.event("quality_baseline", removed=sorted(removed))
+    baseline = {}
+    path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=config.parent,
+                                         suffix=".json", delete=False) as fp:
+            path = Path(fp.name)
+            json.dump(document, fp)
+        result = _run_profile(args, path, baseline=True)
+        if result["model"] == report["model"]:
+            baseline = {r["name"]: r for r in result["quality"]}
+    except (OSError, RuntimeError, ValueError, http.client.HTTPException) as exc:
+        diagnostics.event("baseline_failure", error_type=type(exc).__name__)
+    finally:
+        if path is not None:
+            path.unlink(missing_ok=True)
+    for check in report["quality"]:
+        ref = baseline.get(check["name"], {})
+        matched = ref.get("prompt_tokens") == check.get("prompt_tokens")
+        check["baseline"] = ref.get("status", "unavailable") if matched else "unavailable"
+        if "unavailable" in (check["status"], check["baseline"]):
+            check["comparison"] = "inconclusive"
+        elif check["status"] == check["baseline"]:
+            check["comparison"] = "unchanged"
+        else:
+            check["comparison"] = "regression" if check["baseline"] == "passed" else "improvement"
+        diagnostics.event("quality_comparison", **check)
+
+
+def _run_profile(args, config, baseline=False, document=None):
+    root = Path(args.basalt_root)
     ext = ".exe" if sys.platform == "win32" else ""
     engine = root / "bin" / f"basalt{ext}"
     stderr_f = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
@@ -206,7 +218,9 @@ def _verify(args):
             raise RuntimeError(f"missing Basalt engine: {engine}")
         if not config.is_file():
             raise RuntimeError(f"missing saved profile: {config}")
-        model = json.loads(config.read_text(encoding="utf-8-sig"))["models"][0]
+        if document is None:
+            document = json.loads(config.read_text(encoding="utf-8-sig"))
+        model = document["models"][0]
         vision = str(model.get("vision") or "off").lower() != "off"
         port = _free_port()
         cmd = [
@@ -237,22 +251,31 @@ def _verify(args):
         model_id = _model_id(port)
         diagnostics.event("verify_ready", vision=vision)
         _warmup(port, model_id)
+        metrics = EngineMetrics(port, float("inf"), _response)
+        metrics.sample("baseline", 0)
         prompts = []
-        for name, prompt in PROMPTS:
-            prompts.append(_stream_prompt(port, model_id, name, prompt, max_tokens=args.max_tokens))
-            diagnostics.event("verify_prompt", **prompts[-1])
-        if vision:
+        checks = [] if baseline else list(PROMPTS)
+        if vision and not baseline:
+            checks.append(("Image", _image_prompt()))
+        for i, (name, prompt) in enumerate(checks, 1):
             try:
-                prompts.append(_stream_prompt(port, model_id, "Image", _image_prompt(), max_tokens=args.max_tokens))
-                diagnostics.event("verify_prompt", **prompts[-1])
+                prompts.append(_stream_prompt(port, model_id, name, prompt, max_tokens=args.max_tokens))
             except (RuntimeError, OSError, http.client.HTTPException) as exc:
-                raise RuntimeError(f"Image check failed: {exc}") from exc
-        print(json.dumps({"ok": True, "model": model_id, "prompts": prompts}))
-        return 0
-    except Exception as exc:
-        diagnostics.event("verify_failure", error_type=type(exc).__name__)
-        print(json.dumps({"ok": False, "error": str(exc)}))
-        return 1
+                if name == "Image":
+                    raise RuntimeError(f"Image check failed: {exc}") from exc
+                raise
+            finally:
+                metrics.sample(name, i)
+            diagnostics.event("verify_prompt", **prompts[-1])
+        report = dict(ok=True, model=model_id, prompts=prompts)
+        if args.sustained and not baseline:
+            slots = max(1, int(model.get("max-running") or 1))
+            report["service"] = sustained(port, model_id, slots, args, metrics)
+        if args.quality:
+            context = int(model.get("max-context") or 4096)
+            report["quality"] = quality_checks(port, model_id, context, _image_prompt() if vision else None)
+            metrics.sample("quality", 0)
+        return report
     finally:
         if proc is not None:
             _kill_pg(proc)

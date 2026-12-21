@@ -544,8 +544,16 @@ class QuickComparisonTests(unittest.TestCase):
             first = next(r for r in rows if r.get("event") == "RESULT" and r.get("trial_id") == "t001")
             pending = {"event": "PENDING", "trial_id": "t001", "config_key": first["config_key"],
                        "config": first["config"], "ts": first.get("ts", 0.0)}
-            ledger_path.write_text(json.dumps(pending) + "\n")
             allow["fit"] = False
+            for prior, flags in [(first, []), (dict(first, anomalies=["noisy"]), ["--retry-flagged"])]:
+                ledger_path.write_text(json.dumps(prior) + "\n")
+                with (self.subTest(flags=flags), contextlib.redirect_stdout(io.StringIO()) as output,
+                      contextlib.redirect_stderr(io.StringIO()), patch.object(cli, "run_bench_trial") as run):
+                    self.assertNotEqual(cli.main([*base, "--community-dir", tmp, "--resume", tmp,
+                                                  "--max-runs", "1", *flags]), 0)
+                    run.assert_not_called()
+                    self.assertEqual(json.loads(output.getvalue())["trials"][0]["status"], "SKIP_PRED")
+            ledger_path.write_text(json.dumps(pending) + "\n")
             with (
                 contextlib.redirect_stdout(io.StringIO()) as out,
                 contextlib.redirect_stderr(io.StringIO()),
@@ -823,9 +831,10 @@ class QuickComparisonTests(unittest.TestCase):
                 return {"status": "OOM", "tg_tps": 0.0}
             if uc.driver == "server":
                 return {"status": "OK", "tg_tps": 100, "agg_tps": 210 + len(calls),
-                        "gen_tokens": uc.gen_tokens,
+                        "gen_tokens": uc.gen_tokens, "valid_reps": kwargs["reps"],
                         "min_stream_tps": 95, "pp_tps": 0, "fixtures": uc.fixtures, "context": config["max_context"]}
             return {"status": "OK", "tg_tps": rates[len(calls) - 1] if rates else 100 + len(calls),
+                    "valid_reps": kwargs["reps"],
                     "fixtures": uc.fixtures, "pp_by_depth": {"16384": 1500},
                     "pp_tps": 1500, "context": config.get("max_context", 8192)}
 
@@ -962,10 +971,12 @@ class QuickComparisonTests(unittest.TestCase):
             path.write_text(source)
             options = ["--compare-config", str(path), "--max-ctx", "4096", "--reps", "3"]
             _, preview = self.run_cli(*options, plan=True)
-            calls, doc = self.run_cli(*options, "--config-out", str(Path(tmp) / "winner.json"), rates=[100, 105])
-            self.assertEqual(preview["candidates"], calls)
-            self.assertEqual([c["max_context"] for c in calls], [4096, 4096])
-            self.assertEqual([c["ram_reserve_mib"] for c in calls], [12288, 12288])
+            calls, doc = self.run_cli(*options, "--config-out", str(Path(tmp) / "winner.json"),
+                                      rates=[100, 105, 101, 105, 106, 100])
+            self.assertEqual(preview["candidates"], calls[:2])
+            self.assertEqual([c["gpu_topology"] for c in calls[2:]], ["single", "peer", "peer", "single"])
+            self.assertEqual({c["max_context"] for c in calls}, {4096})
+            self.assertEqual({c["ram_reserve_mib"] for c in calls}, {12288})
             self.assertIn("Saved profile selected", doc["recommendation"]["reason"])
             self.assertIn("repetitions per profile: 3", doc["recommendation"]["reason"])
             self.assertEqual(json.loads(Path(doc["config_path"]).read_text())["engine"]["vram-reserve-mib"], 500)
@@ -1001,11 +1012,13 @@ class QuickComparisonTests(unittest.TestCase):
         options = ["--workload", "prose", "--isolate", "gpu"]
         _, plan = self.run_cli(*options, plan=True)
         calls, doc = self.run_cli(*options)
-        self.assertEqual(plan["candidates"], calls)
+        self.assertEqual(plan["candidates"], calls[:2])
         self.assertEqual(plan["repetitions"], 3)
+        self.assertIn("4 loads", plan["placement_check"])
         self.assertEqual(plan["fixtures"], "prose")
-        self.assertEqual([c["gpu_topology"] for c in calls], ["single", "peer"])
-        self.assertEqual(*[{k:v for k,v in c.items() if k not in ("gpu_topology", "gpu_share")} for c in calls])
+        self.assertEqual([c["gpu_topology"] for c in calls], ["single", "peer", "peer", "single"])
+        self.assertEqual(calls[:2], calls[2:][::-1])
+        self.assertEqual(*[{k:v for k,v in c.items() if k not in ("gpu_topology", "gpu_share")} for c in calls[:2]])
         self.assertIn("+0.99%", doc["recommendation"]["reason"])
         self.assertEqual(doc["recommendation"]["trial_id"], "t001")
         self.assertIn("did not exceed 3%", doc["recommendation"]["reason"])
@@ -1017,7 +1030,7 @@ class QuickComparisonTests(unittest.TestCase):
             for speed, winner in ((99, "single"), (103, "single"), (103.01, "peer")):
                 with self.subTest(speed=speed):
                     path = Path(tmp) / "winner.json"
-                    _, doc = self.run_cli("--isolate", "gpu", "--config-out", str(path), rates=[100, speed])
+                    _, doc = self.run_cli("--isolate", "gpu", "--config-out", str(path), rates=[100, speed, speed, 100])
                     saved = json.loads(path.read_text())["models"][0]
                     self.assertEqual(saved.get("gpu-mode", "single"), winner)
                     self.assertEqual(doc["recommendation"]["trial_id"], "t001" if winner == "single" else "t002")
@@ -1028,6 +1041,80 @@ class QuickComparisonTests(unittest.TestCase):
         with patch.object(cli, "_quick_plan", side_effect=pair):
             _, doc = self.run_cli("--no-probe-ceiling", rates=[100, 102])
             self.assertEqual(doc["recommendation"]["selected_context"], 16384)
+
+    def test_workload_selection_uses_eligible_measurements(self):
+        fast = dict(agg_tps=210, ttft_ms=210, headroom_mib=15, pp_by_depth={"8192": 500, "16384": 900},
+                    answers=[dict(status="failed")], service=dict(failed=0, unstarted=0, goodput_rps=1,
+                    followup_ms=205, followup_cache_pct=25, median_latency_ms=233))
+        slow = dict(agg_tps=190, ttft_ms=130, headroom_mib=50, pp_by_depth={"8192": 600},
+                    answers=[dict(status="passed")], service=dict(failed=0, unstarted=0, goodput_rps=2,
+                    followup_ms=180, followup_cache_pct=15, median_latency_ms=270))
+        for name in ("quality", "chat", "service", "followup", "memory", "prefill", "coding", "throughput"):
+            winner, _ = cli.workload_pick([fast, slow], "agg_tps", name, fast)
+            self.assertIs(winner, fast if name in ("coding", "throughput") else slow, name)
+        slow["service"]["failed"] = 1
+        self.assertIs(cli.workload_pick([fast, slow], "agg_tps", "service", fast)[0], fast)
+
+    def test_gpu_repeat_must_win_in_both_orders(self):
+        calls, doc = self.run_cli("--isolate", "gpu", rates=[100, 111, 104, 102])
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(doc["recommendation"]["trial_id"], "t001")
+        self.assertIn("+1.96%", doc["recommendation"]["reason"])
+        view = cli.build_result_view(doc["trials"], "tg_tps", probe=make_probe())
+        notes = view["trial_notes"]["t002"]
+        self.assertTrue(any("Placement check in load order" in n["text"] for n in notes))
+        self.assertFalse(doc["trials"][1]["gpu_confirmation"]["confirmed"])
+        calls, doc = self.run_cli("--isolate", "gpu", "--max-runs", "3", rates=[100, 110])
+        self.assertEqual(len(calls), 2)
+        self.assertIn("run limit", doc["recommendation"]["reason"])
+        self.assertEqual(doc["recommendation"]["trial_id"], "t001")
+
+    def test_server_confirmation_rejects_invalid_or_mismatched_loads(self):
+        uc = USE_CASES["agents"]
+        wave = dict(phase="cold", tokens=256, prompt_min=4091, prompt_max=4091, cache_hit_pct=37.8,
+                    agg_tps=110)
+        first = dict(trial_id="t001", config=dict(gpu_topology="single", max_context=8192),
+                     context=8192, agg_tps=100, tg_tps=220, valid_reps=3, status="OK",
+                     streams_total=2, gen_tokens=128, waves=[wave] * 3)
+        second = dict(first, trial_id="t002", agg_tps=110, tg_tps=140,
+                      config=dict(first["config"], gpu_topology="peer"))
+        def repeat(**updates):
+            results = iter([dict(second, **updates), first])
+            with contextlib.redirect_stderr(io.StringIO()):
+                return cli._confirm_placement(first, second, uc, make_probe(), lambda *_: next(results),
+                                              None, 3, 2, True)
+        self.assertTrue(repeat()["confirmed"])  # Aggregate throughput drives the agents decision.
+        extended = [dict(wave, agg_tps=speed) for speed in (98, 102, 110, 110, 110)]
+        check = repeat(valid_reps=5, waves=extended)
+        self.assertEqual(check["runs"][2]["rate"], 102)
+        self.assertFalse(check["confirmed"])
+        self.assertTrue(repeat(valid_reps=5, waves=[wave] * 5)["confirmed"])
+        for changes in (dict(anomalies=["noisy"]), dict(status="TIMEOUT"), dict(valid_reps=1),
+                        dict(cached=True), dict(context=16384), dict(streams_total=1),
+                        dict(waves=[dict(wave, cache_hit_pct=98)] * 3),
+                        dict(waves=[dict(wave, prompt_min=3000)] * 3)):
+            with self.subTest(changes=changes):
+                evidence = repeat(**changes)
+                self.assertFalse(evidence["confirmed"])
+                self.assertIn("inconclusive", evidence["reason"])
+        fit = SimpleNamespace(check=lambda cfg: FitVerdict(ok=False, verdict="no"))
+        evidence = cli._confirm_placement(first, second, uc, make_probe(), self.fail, fit, 3, 2, True)
+        self.assertFalse(evidence["confirmed"])
+        self.assertIn("fit check", evidence["reason"])
+
+    def test_single_pass_and_unmatched_context_need_fresh_pair(self):
+        def pair(anchor, *_):
+            return (dict(anchor, gpu_topology="single", max_context=16384, spec=0),
+                    [dict(anchor, gpu_topology="peer", max_context=8192, spec=4)], None)
+        with patch.object(cli, "_quick_plan", side_effect=pair):
+            calls, doc = self.run_cli("--no-probe-ceiling", rates=[100, 110, 102, 111, 112, 104])
+        self.assertEqual(len(calls), 6)
+        self.assertEqual({c["max_context"] for c in calls[2:]}, {8192})
+        self.assertEqual({c["spec"] for c in calls[2:]}, {4})
+        evidence = doc["trials"][1]["gpu_confirmation"]
+        self.assertTrue(evidence["confirmed"])
+        self.assertEqual([r["valid_reps"] for r in evidence["runs"]], [3] * 4)
+        self.assertEqual(doc["recommendation"]["trial_id"], "t002")
 
     def test_gpu_preference_replays_dual_card_agents_trials(self):
         machine = make_probe()
@@ -1041,7 +1128,7 @@ class QuickComparisonTests(unittest.TestCase):
             for noisy in (False, True):
                 other["anomalies"] = ["Unstable"] if noisy else []
                 eligible, note = cli.profile_candidates([rows[0], other], machine, "agg_tps")
-                self.assertEqual(other in eligible, not noisy)
+                self.assertNotIn(other, eligible)
                 self.assertIn("total t/s", note)
         machine.gpu_plan["memory"]["verdict"] = "ram"
         self.assertEqual(cli.profile_candidates(rows, machine, "agg_tps")[0], rows)
@@ -1266,6 +1353,153 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(_stream_timing([a]), {})
         self.assertEqual(_stream_timing([a, dict(b, ttft_s=0)]), {})
 
+    def test_engine_metrics_keep_only_known_series_and_dimensions(self):
+        from tools.optimize.engine_metrics import parse_metrics, interval, stream_timings
+        baseline = parse_metrics("""
+basalt_request_slots{model_name="private"} 2
+basalt_requests_waiting_peak{model_name="private"} 7
+basalt_request_queue_time_seconds_bucket{model_name="private",le="0.1"} 1
+basalt_request_queue_time_seconds_count{model_name="private"} 4
+basalt_request_queue_time_seconds_sum{model_name="private"} 1
+basalt_kv_refused_total{model_name="private",reason="grow"} 1
+basalt_queue_refused_total{reason="full"} 2
+basalt_decode_gaps_over_bar_total{model_name="private",cause="cpu_offload"} 3
+basalt_gpu_memory_part_bytes{gpu="1",name="private",part="kv"} 4096
+basalt_gpu_expert_slots{model_name="private",gpu="1"} 120
+basalt_unknown{secret="private"} 1234
+basalt_queue_refused_total{reason="private"} 900
+basalt_ram_experts_bytes NaN
+""")
+        self.assertNotIn("private", json.dumps(baseline))
+        self.assertEqual(baseline["gpu"]["1"], {"gpu_kv_bytes": 4096, "gpu_expert_slots": 120})
+        self.assertEqual(baseline["server_peaks"], {"requests_waiting_peak": 7})
+        self.assertEqual(baseline["gauges"], {"request_slots": 2})
+        after = parse_metrics("""
+basalt_request_queue_time_seconds_count 6
+basalt_request_queue_time_seconds_sum 1.25
+basalt_request_queue_time_seconds_bucket{le="0.1"} 2
+basalt_kv_refused_total{reason="grow"} 2
+basalt_queue_refused_total{reason="full"} 2
+basalt_decode_gaps_over_bar_total{cause="cpu_offload"} 5
+basalt_preemptions_total 12
+""")
+        change = interval(baseline, after)
+        self.assertEqual(change["queue_mean_ms"], 125)
+        self.assertEqual(change["queue_seconds_le"], {"0.1": 1})
+        self.assertEqual(change["counters"]["kv_refused_total_grow"], 1)
+        self.assertEqual(change["counters"]["queue_refused_total_full"], 0)
+        self.assertEqual(change["counters"]["decode_gaps_over_bar_total_cpu_offload"], 2)
+        self.assertNotIn("preemptions_total", change["counters"])
+        self.assertEqual(interval(after, baseline), {"counter_reset": True})
+        self.assertEqual(stream_timings({"read_ms": 2.5, "draft_n": "private", "secret": 3,
+                                         "predicted_ms": float("inf")}), {"read_ms": 2.5})
+        with self.assertRaises(ValueError):
+            parse_metrics('basalt_request_slots{model_name="a"} 2\nbasalt_request_slots{model_name="b"} 2')
+
+    def test_metrics_are_opt_in_and_stop_after_failure(self):
+        from tools.optimize import diagnostics
+        from tools.optimize.engine_metrics import EngineMetrics
+        from unittest.mock import Mock
+        request = Mock(side_effect=TimeoutError("private"))
+        EngineMetrics(1, float("inf"), request).sample("baseline", 0)
+        request.assert_not_called()
+        with tempfile.TemporaryDirectory() as folder:
+            with diagnostics.session(folder):
+                metrics = EngineMetrics(1, float("inf"), request)
+                metrics.sample("baseline", 0)
+                metrics.sample("cold", 1)
+                EngineMetrics(1, 0, request).sample("baseline", 0)
+            request.assert_called_once()
+            log = (Path(folder) / "forge.log").read_text()
+            self.assertNotIn("private", log)
+            self.assertIn("metrics_unavailable", log)
+            self.assertIn("deadline", log)
+
+    def test_peer_expert_coverage_uses_host_complement(self):
+        from tools.optimize.factors import FitCache
+        cache = FitCache("engine", "model", make_probe())
+        cards = [dict(role="main", experts=dict(count=100, share=1)),
+                 dict(role="peer", experts=dict(count=30, share=.3))]
+        memory = dict(cards=cards, experts=dict(total=100), host=dict(experts=0))
+        def check():
+            response = SimpleNamespace(returncode=0, stdout=json.dumps(dict(memory=memory)))
+            with patch("tools.optimize.factors.subprocess.run", return_value=response):
+                return cache._run_plan([])
+        result = check()
+        self.assertEqual(result.experts_on_gpu_share, 1.0)
+        self.assertEqual(result.placements[0]["cards"][1]["expert_slots"], 30)
+        memory["host"]["experts"] = 20
+        self.assertEqual(check().experts_on_gpu_share, .8)
+        del memory["host"]
+        self.assertIsNone(check().experts_on_gpu_share)
+
+    def test_stream_requires_text_normal_finish_usage_and_done(self):
+        from tools.optimize import drivers
+        import time
+        def read(events):
+            start = time.monotonic()
+            return drivers._read_stream(events, start, start + 1, 8)
+
+        content = b'data: {"choices":[{"delta":{"content":"ok"}}]}'
+        finish = b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}'
+        usage = b'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":8}}'
+        done = b'data: [DONE]'
+        valid = [content, finish, usage, done]
+        self.assertEqual(read([b": ping", b"", *valid])["tokens"], 8)
+        for events in [
+            *(valid[:i] + valid[i+1:] for i in range(len(valid))),
+            [content, b'data: {"error":{"message":"failed"}}', finish, usage, done],
+            [content, finish, usage, usage, done],
+            [content, finish, content, usage, done],
+            [content, finish.replace(b"length", b"error"), usage, done],
+            [content, finish, usage.replace(b":8", b":9"), done],
+            [content, finish, usage.replace(b":8", b":true"), done],
+            [b"data: {", *valid], [b'data: {"choices":[null]}', *valid],
+        ]:
+            with self.subTest(events=events), self.assertRaises((ValueError, RuntimeError)):
+                read(events)
+
+    def test_keepalives_cannot_extend_stream_deadline(self):
+        import threading
+        import time
+        from tools.optimize import drivers
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(2)
+            def trickle():
+                with listener.accept()[0] as client, contextlib.suppress(OSError):
+                    client.recv(4096)
+                    client.sendall(b"HTTP/1.0 200 OK\r\n\r\n")
+                    for _ in range(150):
+                        client.sendall(b":")  # No newline to release the SSE reader.
+                        time.sleep(.02)
+            thread = threading.Thread(target=trickle, daemon=True)
+            thread.start()
+            start = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                drivers.stream_chat(listener.getsockname()[1], "test", [], 8, "test", start + .25)
+            self.assertLess(time.monotonic() - start, 2)
+            thread.join(1)
+            self.assertFalse(thread.is_alive())
+
+    def test_calibration_counts_template_and_preserves_shared_prefix(self):
+        from tools.optimize import drivers
+        @contextlib.contextmanager
+        def endpoint(port, path, deadline, payload):
+            if path == "/apply-template":
+                reply = {"prompt": "template" * 10 + "".join(m["content"] for m in payload["messages"])}
+            else:
+                self.assertEqual(path, "/tokenize")
+                reply = {"tokens": [1] * (len(payload["content"]) // 6)}
+            yield io.BytesIO(json.dumps(reply).encode())
+        with patch.object(drivers, "_response", endpoint):
+            lengths = drivers._calibrate(1, "test", 4096, .75, True, True, 1)
+        a, b = [drivers._build_messages(4096, .75, i, i, True, True, lengths) for i in range(2)]
+        self.assertEqual(a[0], b[0])
+        self.assertNotEqual(a[1], b[1])
+        self.assertAlmostEqual((80 + sum(len(m["content"]) for m in a)) / 6, 4096, delta=41)
+
     def test_replayed_prompts_do_not_enter_server_score(self):
         from tools.optimize import drivers
         from unittest.mock import MagicMock
@@ -1276,7 +1510,9 @@ class MeasurementTests(unittest.TestCase):
             row = MagicMock(status=200)
             usage = {"completion_tokens": 5 if cached == 100 else 3, "prompt_tokens": 100,
                      "prompt_tokens_details": {"cached_tokens": cached}}
-            row.__iter__.return_value = [b"data: " + json.dumps({"usage": usage}).encode()]
+            row.__iter__.return_value = [
+                b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}',
+                b"data: " + json.dumps({"usage": usage, "choices": []}).encode(), b"data: [DONE]"]
             return row
         with (patch.object(drivers, "_spawn_server") as spawn,
               patch.object(drivers, "_noisy", return_value=False),
@@ -1286,7 +1522,7 @@ class MeasurementTests(unittest.TestCase):
             conn = http.return_value
             conn.getresponse.side_effect = [health, models, response(0), response(25), response(100)]
             result = drivers.run_server_trial("engine", "model", {}, make_probe(),
-                                              USE_CASES["agents"], parallel=1, reps=2)
+                                              USE_CASES["agents"], parallel=1, reps=2, calibrate=False)
         self.assertEqual(result["status"], "OK", result)
         waves = result["waves"]
         self.assertEqual([w["phase"] for w in waves], ["cold", "warm", "replay"])
@@ -1297,6 +1533,30 @@ class MeasurementTests(unittest.TestCase):
         prompts = [json.loads(c.args[2])["messages"] for c in conn.request.call_args_list if c.args[0] == "POST"]
         self.assertNotEqual(prompts[0], prompts[1])
         self.assertEqual(prompts[1], prompts[2])
+        self.assertEqual(waves[0]["completion_max"], 3)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        folder = directory.name
+        with (drivers.diagnostics.session(folder),
+              patch.object(drivers, "_spawn_server") as spawn,
+              patch.object(drivers, "_kill_pg"),
+              patch.object(drivers, "_calibrate", side_effect=RuntimeError("unavailable")),
+              patch.object(drivers.http.client, "HTTPConnection") as http):
+            spawn.return_value.poll.return_value = None
+            truncated = MagicMock(status=200)
+            truncated.__iter__.return_value = [b'data: {"choices":[{"delta":{"content":"private text"}}]}']
+            http.return_value.getresponse.side_effect = [health, models, MagicMock(status=404), response(0), truncated]
+            result = drivers.run_server_trial("engine", "model", {}, make_probe(),
+                                              USE_CASES["agents"], parallel=1, reps=1)
+        self.assertEqual(result["status"], "OK")
+        self.assertFalse(result["prompt_calibrated"])
+        self.assertEqual(result["valid_reps"], 1)
+        self.assertIn("Prompt replay unavailable.", result["anomalies"])
+        log = (Path(folder) / "forge.log").read_text()
+        self.assertNotIn("private text", log)
+        failure = next(e for e in map(json.loads, log.splitlines()) if e["event"] == "stream_failure")
+        self.assertIn("ttft_s", failure)
+        self.assertTrue(any("5%" in warning for warning in result["anomalies"]))
 
     def test_noisy_benchmark_keeps_initial_samples_and_rechecks_once(self):
         def batch(rates):
@@ -1452,7 +1712,13 @@ class MeasurementTests(unittest.TestCase):
     def test_server_report_labels_total_and_per_stream_measurements(self):
         row = trial("t1", tg=42, pp=0)
         row.update(agg_tps=168, ttft_ms=123.4)
+        row["waves"] = [dict(phase="warm", agg_tps=168, tg_tps=42, ttft_ms=123.4,
+                             cache_hit_pct=None, queue_mean_ms=62.5, queue_samples=4,
+                             preemptions=1, preempted_s=0.125)]
         doc = self.render_report([row], metric_key="agg_tps")
+        self.assertIn("queue wait averaged 62.5 ms across 4 requests", doc)
+        self.assertIn("Basalt recorded 1 preemption.", doc)
+        self.assertIn("0.125 s preempted", doc)
         self.assertIn("<th>Decode / stream t/s</th><th>Total t/s</th>", doc)
         self.assertIn("<td>42.0</td><td>168.0</td><td>123.4</td>", doc)
         self.assertNotIn("<th>Prefill t/s</th>", doc)

@@ -73,7 +73,7 @@ class MeasurementCache:
                 "environment": {k: v for k, v in os.environ.items()
                                 if k.startswith(("BASALT_", "CUDA_", "NVIDIA_", "OMP_"))},
                 "source": [hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
-                           for name in ("drivers.py", "factors.py", "state.py")],
+                           for name in ("drivers.py", "factors.py", "state.py", "checks.py")],
             })
         except (AttributeError, OSError, TypeError, ValueError):
             # An incomplete identity must never match another incomplete one.

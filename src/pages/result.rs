@@ -1086,7 +1086,7 @@ fn profile_summary(
 fn verify_panel(verify: &crate::state::VerifyState) -> Div {
     let mut card = panel().child(section_title(
         "Profile check",
-        "Forge tests code, prose and chat with reasoning off. Vision profiles also receive an image. A model may accept more draft tokens for predictable code than for prose, making code faster. These checks measure speed, not answer quality.",
+        "Forge times code, prose and chat with reasoning off. Vision profiles also receive an image. Extended checks measure service under load and test specific answers separately.",
     ));
     if verify.running {
         return card.child(
@@ -1175,6 +1175,78 @@ fn verify_panel(verify: &crate::state::VerifyState) -> Div {
                 .w_full()
                 .min_w_0(),
         );
+    }
+    if let Some(first) = report.service.first() {
+        card = card.child(label("Sustained service", 14., SOFT)).child(label(
+            format!("Targets per request · first token within {} s · complete within {} s. Each conversation has two turns.", first.ttft_target_s, first.latency_target_s),
+            12., MUTED).w_full());
+        for s in &report.service {
+            let color = if s.within_targets < s.attempted || s.unstarted > 0 {
+                AMBER
+            } else {
+                SOFT
+            };
+            card = card.child(label(format!(
+                "{} client{} · {}/{} met both targets · {:.2} qualifying requests/s · {:.1} total t/s · {:.1} slowest t/s",
+                s.concurrency, if s.concurrency == 1 { "" } else { "s" }, s.within_targets, s.attempted,
+                s.goodput_rps, s.aggregate_tps, s.worst_tps
+            ), 13., color).w_full());
+            let failures = s
+                .failure_pct
+                .map(|pct| format!(" ({pct:.1}%)"))
+                .unwrap_or_default();
+            let mut detail = format!(
+                "{:.1} s · {} completed follow-ups · {} failed{} · {} unstarted",
+                s.elapsed_s, s.followups, s.failed, failures, s.unstarted
+            );
+            if let (Some(ttft), Some(latency)) = (s.median_ttft_ms, s.median_latency_ms) {
+                detail.push_str(&format!(
+                    " · median first token {ttft:.0} ms · median completion {latency:.0} ms"
+                ));
+            }
+            card = card.child(label(detail, 12., MUTED).w_full());
+        }
+    }
+    if !report.quality.is_empty() {
+        card = card.child(label("Answer checks", 14., SOFT)).child(label(
+            "These fixed examples cover individual behaviors. Basalt’s full quality suite measures precision against a reference.", 12., MUTED).w_full());
+        if !report.lossy_settings.is_empty() {
+            card = card.child(label(format!("Baseline disables {}. A match on these examples does not prove equivalent quality.", report.lossy_settings.join(", ")), 12., MUTED).w_full());
+        }
+        for check in &report.quality {
+            let baseline = check
+                .baseline
+                .as_ref()
+                .map(|s| format!(" · baseline {s}"))
+                .unwrap_or_default();
+            let size = check
+                .prompt_tokens
+                .map(|v| format!(" · {} prompt tokens", grouped_number(v)))
+                .unwrap_or_default();
+            card = card.child(
+                label(
+                    format!(
+                        "{} · {}{baseline}{size}{}",
+                        check.name,
+                        check.status,
+                        check
+                            .comparison
+                            .as_ref()
+                            .map(|s| format!(" · {s}"))
+                            .unwrap_or_default()
+                    ),
+                    13.,
+                    if check.status == "passed"
+                        && check.baseline.as_deref().unwrap_or("passed") == "passed"
+                    {
+                        SOFT
+                    } else {
+                        AMBER
+                    },
+                )
+                .w_full(),
+            );
+        }
     }
     let reasoning: u64 = report.prompts.iter().map(|p| p.reasoning_tokens).sum();
     if reasoning > 0 {
@@ -1718,18 +1790,15 @@ impl Forge {
                 cx,
                 "result-verify",
                 primary_button(
-                    if self
-                        .s
-                        .verify
-                        .as_ref()
-                        .is_some_and(|v| v.report.is_some() && v.error.is_none())
-                    {
+                    if self.s.verify.as_ref().is_some_and(|v| {
+                        v.report.as_ref().is_some_and(|r| !r.needs_review()) && v.error.is_none()
+                    }) {
                         "Verified · Check again"
                     } else {
                         "Verify profile"
                     },
                 ),
-                |ui, _, cx| ui.verify_profile(cx),
+                |ui, _, cx| ui.verify_profile(false, cx),
             ));
         } else if actions.verifying {
             header_actions = header_actions.child(disabled_button("Verifying profile…"));
@@ -1820,7 +1889,12 @@ impl Forge {
                             .gap(px(4.))
                         .when(verifying, |d| d.child(row().child(status_badge("Verifying", AMBER))))
                         .when(!verifying && res.status == "done", |d| d.child(row().child(status_badge("Completed", status_color))))
-                        .when(actions.verify || verifying, |d| d.child(label("Verify includes an image when vision is on. Check results disappear when you open another run.", 12., MUTED).w_full()))
+                        .when(actions.verify, |d| d.child(
+                            row().gap(px(10.)).w_full().child(action(
+                                cx, "result-extended", secondary_button("Extended check"),
+                                |ui, _, cx| ui.verify_profile(true, cx),
+                            )).child(label("Test sustained conversations and fixed answers. Vision profiles include an image. Check results disappear when you open another run.", 12., MUTED).flex_1().min_w_0())
+                        ))
                         .when(mode == Mode::Run && matches!(res.status.as_str(), "cancelled" | "interrupted"), |d| {
                             d.child(label("Resume can reuse matching results. Forge repeats trials flagged for unstable measurements.", 12., SOFT))
                         })
@@ -2236,6 +2310,9 @@ impl Forge {
                                     reps.to_string()
                                 },
                             ))
+                        })
+                        .when_some(doc["placement_check"].as_str(), |rows, text| {
+                            rows.child(summary_line("GPU comparison", text.to_owned()))
                         })
                         .when_some(reference_text(&doc["reference"]), |rows, text| {
                             rows.child(summary_line("Starting profile reference", text))

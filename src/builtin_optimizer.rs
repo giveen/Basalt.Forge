@@ -35,12 +35,20 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../optimizer/tools/optimize/cli.py"),
     ),
     (
+        "tools/optimize/checks.py",
+        include_str!("../optimizer/tools/optimize/checks.py"),
+    ),
+    (
         "tools/optimize/doe.py",
         include_str!("../optimizer/tools/optimize/doe.py"),
     ),
     (
         "tools/optimize/diagnostics.py",
         include_str!("../optimizer/tools/optimize/diagnostics.py"),
+    ),
+    (
+        "tools/optimize/engine_metrics.py",
+        include_str!("../optimizer/tools/optimize/engine_metrics.py"),
     ),
     (
         "tools/optimize/drivers.py",

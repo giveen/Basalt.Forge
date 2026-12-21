@@ -6,6 +6,16 @@ Open **Advanced options** to choose a benchmark workload. Conversation, prose an
 
 For a controlled Quick run, choose **One GPU vs peer** or **Drafting on vs off**. Clear pins for the setting under test. Both profiles use the same context, workload and KV format. Forge runs three passes per profile by default, bypasses saved measurements and shows the measured change in throughput. A profile that fails to fit cannot establish a speedup.
 
+### How Forge confirms a second GPU helps
+
+When the model fits on one GPU, Forge requires a multi-GPU finalist to beat it by **more than 3% in both orders**. The controlled GPU comparison loads one GPU, peer, peer, then one GPU. This order is called ABBA. Each load starts a new engine process. With the default three passes, the first two trials supply the first pair. The reverse pair checks whether the gain repeats.
+
+In automatic searches, Forge reserves this check for a clean multi-GPU finalist more than 3% ahead. It runs four fresh loads at the finalist’s settings with only GPU placement changed. Each uses at least three passes. Context, KV, drafting, cache settings, workload and parallelism stay fixed. The OS file cache can still vary. The extra loads count against the run limit and stay separate from the search trials. If the limit leaves insufficient room, a load fails, or measurements are flagged or disagree, Forge keeps one GPU. A pinned topology or a model that needs additional GPU capacity can still use multiple cards.
+
+Each comparison uses the median of the same number of initial passes per load. Extra adaptive passes still inform the stability check and the original trial score. If you request fewer than three passes, the controlled comparison needs two initial trials plus four fresh confirmation loads. When Forge starts a fresh four-load comparison, both multi-GPU loads must also beat the original one-GPU finalist by more than 3%. Replays never contribute to the score.
+
+The fastest observed trial remains visible. The saved profile follows the confirmation result. Open the multi-GPU trial notes for the rates in load order, or inspect `gpu_confirmation` in `summary.json` or the optional `forge.log`.
+
 For server workloads, the first batch starts after the server is ready. Fresh follow-ups keep the shared system prefix and change the user input. The last batch replays the previous requests to measure cache reuse. Only fresh batches count toward the ranking. The first batch can benefit from an existing OS file cache.
 
 Multiple agents requests a detailed checklist or coding task with up to 128 generated tokens per stream. Multi-user uses up to 256. Resuming an older run with completed agents trials keeps the earlier prompt and 256-token cap. Compare profiles using the same workload. The report shows how far apart the first tokens arrived and how long all streams were active together after receiving their first tokens. This measures client-visible overlap. It cannot tell whether the GPU ran requests concurrently.
@@ -14,11 +24,58 @@ Select a trial to compare batches. Aggregate throughput divides all generated to
 
 When overall spread exceeds 15%, Forge distinguishes a slow first batch from continued variation. At least three later fresh batches must all be faster, have higher measured cache reuse and stay within 15% spread. In that case Forge shows the full spread and caps confidence at Medium. Missing cache readings or continued variation keep the instability warning. Replay never counts toward this check or the score.
 
+### How Forge checks server trials
+
+Forge uses Basalt’s `/apply-template` and `/tokenize` endpoints before timing generation. It adjusts the shared prefix and user message to match the requested token count. Trial notes compare the prompt target and output limit with the token counts Basalt actually reported per stream. If calibration is unavailable, Forge uses an estimate. Forge flags fresh prompts more than 5% off target. Older runs keep their original prompt sizing when resumed.
+
+Each scored stream must return text, a normal finish reason, valid token usage and the final `[DONE]` event. A server error or incomplete stream fails the batch. A failed diagnostic replay leaves the fresh measurements intact and adds a warning. The server trial timeout covers startup, calibration and all batches together, including extra passes. Server cleanup can take additional time.
+
+On resume and retry, Forge checks current fit before reusing or running a configuration unless fit pruning was explicitly disabled. A configuration that no longer fits is skipped.
+
+### Extended checks on a saved profile
+
+Select **Extended check** on the result page to run Verify plus a service test and fixed answer checks. These use a separate local server and leave the saved profile and its ranking unchanged. Results stay on screen until you switch runs. Advanced logging adds numeric results and check statuses to `forge.log`.
+
+The service test starts clients 50 ms apart. Each asks for three names, then sends the actual answer back with a follow-up. A client starts the next conversation independently. Forge tests one client, then two and up to four as the saved profile’s slot count allows. Each level targets at least ten seconds and four conversations, with at least two conversations per client. Each turn allows 64 output tokens. A level stops at 120 seconds or 1,000 conversations. A failed request stops that client.
+
+**Qualifying requests/s** counts successful turns that met both targets divided by the entire level duration. Defaults are two seconds to first token and ten seconds to completion. A slow successful turn still contributes to total tokens/s. Failed and unstarted turns are listed separately. Medians and slowest decode speed use successful turns only. Short samples cannot establish tail latency.
+
+The eight text checks grade exact JSON, a tool name and its arguments, retrieval from up to 8,192 prompt tokens, arithmetic, ordering, code reading, a corrected conversation and a seeded calculation under sampling. Vision adds left/right colors. Forge never executes generated code or tools. The checks report passed, failed or unavailable.
+
+For a saved profile with `route-tail-skip`, `route-prior` or `relaxed-drafting`, the extended check unloads it and starts Basalt again with those options removed from a temporary copy. It compares the same model and fixture prompt lengths and reports regressions, improvements, unchanged results or inconclusive comparisons. The original file is preserved. Relaxed drafting only affects sampling. Routing changes can have no effect when every expert fits on the GPU. These examples cannot establish precision equivalence. Basalt’s full quality suite uses a separate BF16 reference.
+
+### Choosing an optimization workload
+
+Use **Advanced options → Benchmark workload** or pass `--workload` during Preview and Run. The workload pick ranks eligible measured candidates after GPU placement checks. The original speed and context remain visible. Search design and GPU confirmation still use the goal’s throughput metric.
+
+| Workload | Selection rule |
+|---|---|
+| Interactive chat (`chat`) | Lowest median first-token time, then strongest slowest stream |
+| Coding (`coding`) | Highest Python generation throughput, then draft acceptance when available |
+| Agent follow-ups (`followup`) | Lowest median second-turn time, then highest cache reuse |
+| Service targets (`service`) | Most qualifying requests/s over at least five seconds, then lowest median latency |
+| Long prefill (`prefill`) | Fastest prefill at the largest shared test depth |
+| Throughput (`throughput`) | Highest goal throughput |
+| GPU headroom (`memory`) | Most estimated VRAM left on the tightest participating card |
+| Quality first (`quality`) | Most text checks passed, then throughput |
+
+Service and follow-up tests use the requested client count and exclude incomplete levels. Quality first runs the text checks on each candidate. Use Extended check on the saved profile for vision and the separate lossy comparison. These extra measurements consume the trial timeout. If the selected measurement is unavailable, the recommendation explains the fallback.
+
+For CLI use, add `--sustained`, `--quality` or both to `python3 optimizer/verify_profile.py --basalt-root /mnt/storage/basalt --config /path/to/basalt_config.json`. Set `--duration`, `--stage-timeout`, `--ttft-target` and `--latency-target` in seconds. Use `--duration 0 --conversations 12` for a fixed workload. JSON `ok` indicates the check ran successfully. Inspect `needs_review` for missed targets, incomplete conversations and answer checks that did not pass.
+
 ### Reporting a profiling problem
 
 Select **Advanced options → Advanced logging** before reproducing the issue. Open **forge.log** on the result page or find it in the run folder, including after a stopped run. Resume and Verify append to that run's log. For the CLI, use `--advanced-logging` with `--out` or `--resume`.
 
 Each line is a JSON event with a UTC timestamp. The file includes hardware and model details, memory estimates, trial settings, per-pass or per-stream measurements, cache reuse, finish reasons, selection and failure information. During profiling, Forge samples visible GPUs about every two seconds when NVIDIA telemetry is available. Samples can miss short peaks. Logging is off by default.
+
+With advanced logging on, server trials and Verify also read Basalt’s Prometheus metrics before the first timed request and after each batch. The reads are outside the throughput timer and share the server trial deadline. Unsupported or slow exporters are skipped. Each `engine_metrics` event separates the following measurements.
+
+- `delta` covers the interval since the last snapshot. Queue wait runs from arrival to the start of prompt processing. Histogram buckets count requests at or below each bound in seconds. Preempted time sums across requests and can exceed elapsed time. Missing counters are unknown. A counter reset discards the interval.
+- `gauges` and `gpu` show current slots, KV use and capacity where supported, expert slots and GPU memory. GPU indexes follow the server’s visible devices. Compare with the planned card roles in `fit.placements`. Peer slots can hold duplicate experts. Forge uses the plan’s host expert count to estimate GPU coverage.
+- `server_peaks`, GPU peak bytes and `server_totals` cover the server lifetime. Sampling can miss short bursts. A peak seen after a replay might come from an earlier batch.
+
+Look for queue waits and preemptions in the trial notes. Compare them with client first-token gaps and the per-stream `engine_timings` in the log. A long wait alone does not identify the cause. Forge leaves intrusive profiling and trace collection off.
 
 Review the file before attaching it to an issue. Forge excludes prompt and answer text, raw command lines and environment dumps. The log stays local. Include what you expected and which step went wrong. The separate `forge-output.log` contains normal console output and may include local paths.
 
