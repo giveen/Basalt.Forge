@@ -486,6 +486,7 @@ name = "basalt-forge"
 version = "0.2.9"
 dependencies = [
  "anyhow",
+ "ash",
  "async-channel 2.5.0",
  "chrono",
  "dirs 6.0.0",

@@ -149,6 +149,9 @@ fn should_use_x11(display: Option<&str>, native_retry: bool) -> bool {
 const NATIVE_RETRY: &str = "--forge-native-wayland";
 
 #[cfg(target_os = "linux")]
+const GPU_RETRY: &str = "--forge-x11-device";
+
+#[cfg(target_os = "linux")]
 fn prefer_x11_for_window_position() -> (bool, Option<std::ffi::OsString>) {
     let wayland = std::env::var_os("WAYLAND_DISPLAY").filter(|s| !s.is_empty());
     let x11 = should_use_x11(
@@ -253,16 +256,31 @@ pub(crate) fn run() {
             #[cfg(target_os = "linux")]
             if let (Err(error), Some(display)) = (&opened, wayland_fallback) {
                 use std::os::unix::process::CommandExt;
-                // Some GPUs can present to Wayland but not XWayland. GPUI
-                // chooses its backend at startup, so restart once in place.
-                eprintln!("X11 window failed ({error:#}), retrying on Wayland");
-                let exe = std::env::current_exe().expect("Locate Basalt Forge for Wayland retry");
-                let error = std::process::Command::new(exe)
+                // GPUI chooses its device and backend at startup. Preserve
+                // desktop-managed borders if another GPU can present to X11.
+                let exe = std::env::current_exe().expect("Locate Basalt Forge for display retry");
+                let mut restart = std::process::Command::new(exe);
+                restart
                     .args(std::env::args_os().skip(1))
-                    .arg(NATIVE_RETRY)
-                    .env("WAYLAND_DISPLAY", display)
-                    .exec();
-                panic!("Could not restart Basalt Forge on Wayland: {error}");
+                    .env("WAYLAND_DISPLAY", display);
+                let retried = std::env::args_os().any(|arg| arg == GPU_RETRY);
+                if !retried
+                    && std::env::var_os("ZED_DEVICE_ID").is_none()
+                    && let Some(id) = crate::x11_position::presentation_device()
+                {
+                    eprintln!("X11 window failed ({error:#}), retrying with display GPU {id:#x}");
+                    restart
+                        .arg(GPU_RETRY)
+                        .env("ZED_DEVICE_ID", format!("{id:#x}"));
+                } else {
+                    eprintln!("X11 window failed ({error:#}), retrying on Wayland");
+                    if retried {
+                        restart.env_remove("ZED_DEVICE_ID");
+                    }
+                    restart.arg(NATIVE_RETRY);
+                }
+                let error = restart.exec();
+                panic!("Could not restart Basalt Forge: {error}");
             }
             opened.expect("Could not open Basalt Forge");
             #[cfg(target_os = "linux")]

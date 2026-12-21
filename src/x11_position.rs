@@ -14,6 +14,40 @@ const MOVE_INTERVAL: Duration = Duration::from_millis(50);
 const MOVE_ATTEMPTS: usize = 12;
 const TREE_DEPTH: usize = 4;
 
+/// GPUI's Blade backend uses queue family zero and accepts a PCI device ID.
+/// Only probe after the default adapter failed to open an X11 window.
+pub fn presentation_device() -> Option<u32> {
+    use ash::{Entry, khr, vk};
+    let (connection, screen) = x11rb::xcb_ffi::XCBConnection::connect(None).ok()?;
+    let visual = connection.setup().roots.get(screen)?.root_visual;
+    let extensions = [khr::surface::NAME.as_ptr(), khr::xcb_surface::NAME.as_ptr()];
+    let info = vk::InstanceCreateInfo::default().enabled_extension_names(&extensions);
+    // SAFETY: the loader, instance and private XCB connection outlive all
+    // queries. No device or surface is created. Only the numeric ID escapes.
+    unsafe {
+        let entry = Entry::load().ok()?;
+        let instance = entry.create_instance(&info, None).ok()?;
+        let xcb = khr::xcb_surface::Instance::new(&entry, &instance);
+        let device = instance
+            .enumerate_physical_devices()
+            .ok()
+            .and_then(|devices| {
+                devices.into_iter().find_map(|gpu| {
+                    let id = instance.get_physical_device_properties(gpu).device_id;
+                    let supported = (xcb.fp().get_physical_device_xcb_presentation_support_khr)(
+                        gpu,
+                        0,
+                        connection.get_raw_xcb_connection().cast(),
+                        visual,
+                    );
+                    (id != 0 && supported == vk::TRUE).then_some(id)
+                })
+            });
+        instance.destroy_instance(None);
+        device
+    }
+}
+
 pub fn reposition_after_map(pid: u32, x: i32, y: i32) {
     thread::spawn(move || {
         if let Err(error) = reposition(pid, x, y) {
