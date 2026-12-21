@@ -1353,10 +1353,7 @@ def _execute(ap, a):
                     prior = json.loads(summary_path.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     prior = None
-                if not isinstance(prior, dict):
-                    print(json.dumps({"retry_unchanged": True, "error": "No readable saved summary."}))
-                    return 1
-                print(json.dumps({**prior, "retry_unchanged": True}))
+                print(json.dumps({**(prior if isinstance(prior, dict) else {}), "retry_unchanged": True}))
             return 0
         # Targeted retries also republish clean results from the original run.
         for row in previous:

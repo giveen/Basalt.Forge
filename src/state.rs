@@ -203,6 +203,7 @@ pub struct LogLine {
 }
 
 pub struct ActiveRun {
+    pub before_retry: Option<RunRecord>,
     pub id: String,
     pub request: RunRequest,
     pub control: Arc<ChildControl>,

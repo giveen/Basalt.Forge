@@ -516,8 +516,8 @@ class QuickComparisonTests(unittest.TestCase):
             missing = io.StringIO()
             with contextlib.redirect_stdout(missing), contextlib.redirect_stderr(io.StringIO()):
                 code = cli.main([*base, "--community-dir", tmp, "--resume", tmp, "--retry-flagged"])
-            self.assertEqual(code, 1)
-            self.assertIn("error", json.loads(missing.getvalue()))
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(missing.getvalue()), {"retry_unchanged": True})
             self.assertEqual(len(calls), 2)
 
     def test_resume_records_interrupted_trial_when_retry_is_fit_skipped(self):

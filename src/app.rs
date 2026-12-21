@@ -1062,6 +1062,19 @@ impl Forge {
         let elapsed_secs = Some(active.started.elapsed().as_secs());
         let run_dir = PathBuf::from(&active.request.run_dir);
         let parsed = serde_json::from_str::<Value>(stdout.trim()).unwrap_or(Value::Null);
+        if !cancelled
+            && code == Some(0)
+            && parsed["retry_unchanged"] == true
+            && let Some(previous) = active.before_retry
+        {
+            artifacts::log_process(&active.request, "retry_unchanged", code);
+            self.publish_run_record(previous, cx);
+            self.notice(
+                "No trials needed remeasurement. The previous result is unchanged.",
+                false,
+            );
+            return;
+        }
         let (mut status, mut detail) = if cancelled {
             let message = match active.request.mode {
                 Mode::Run => "Run stopped. You can resume it from Profiles & runs.",
@@ -1103,11 +1116,9 @@ impl Forge {
             }
             ("failed", message)
         };
-        let mut snapshot_write_failed = false;
-        if (status == "done" || parsed["valid"] == false)
-            && let Err(err) = artifacts::save_result_json(&run_dir, &parsed)
-        {
-            snapshot_write_failed = true;
+        let snapshot = (status == "done" || parsed["valid"] == false)
+            .then(|| artifacts::save_result_json(&run_dir, &parsed));
+        if let Some(Err(err)) = &snapshot {
             if status == "done" && active.request.mode == Mode::Plan {
                 status = "failed";
                 detail = "The preview could not be saved.".into();
@@ -1123,7 +1134,9 @@ impl Forge {
             .find(|record| record.id == active.id)
         {
             record.status = status.to_string();
-            record.snapshot_write_failed = snapshot_write_failed;
+            if let Some(write) = &snapshot {
+                record.snapshot_write_failed = write.is_err();
+            }
             record.detail = detail.clone();
             record.updated = now.clone();
             record.elapsed_secs = elapsed_secs;
@@ -1142,7 +1155,7 @@ impl Forge {
                 elapsed_secs,
                 previous_secs: 0,
                 previous_ledger_bytes: 0,
-                snapshot_write_failed,
+                snapshot_write_failed: snapshot.is_some_and(|write| write.is_err()),
                 updated: now.clone(),
                 model: active.request.model.clone(),
                 model_name,
@@ -1156,18 +1169,24 @@ impl Forge {
             self.s.recent.insert(0, record.clone());
             record
         };
+        self.publish_run_record(updated, cx);
+    }
+
+    fn publish_run_record(&mut self, updated: RunRecord, cx: &mut Context<Self>) {
         let saved = settings::upsert_recent(&mut self.s.recent, updated.clone());
         self.s.history_saved(saved);
-        if self.s.finish_run_view() {
-            self.s.show_log = status != "done";
-            self.reset_verify();
-            self.s.result = Some(artifacts::load_result(&run_dir, Some(updated)));
-        }
+        let load = self.s.finish_run_view();
         if self.s.unseen_run {
             self.notice(
-                format!("{detail} Open Profiles & runs for details."),
-                status == "failed",
+                format!("{} Open Profiles & runs for details.", updated.detail),
+                updated.status == "failed",
             );
+        }
+        if load {
+            self.s.show_log = updated.status != "done";
+            self.reset_verify();
+            let run_dir = PathBuf::from(&updated.dir);
+            self.s.result = Some(artifacts::load_result(&run_dir, Some(updated)));
         }
         cx.notify();
     }
@@ -1308,10 +1327,16 @@ impl Forge {
         };
         let saved = settings::upsert_recent(&mut self.s.recent, record);
         self.s.history_saved(saved);
-        self.spawn_request(request, window, cx);
+        self.spawn_request(request, None, window, cx);
     }
 
-    fn spawn_request(&mut self, request: RunRequest, window: &mut Window, cx: &mut Context<Self>) {
+    fn spawn_request(
+        &mut self,
+        request: RunRequest,
+        before_retry: Option<RunRecord>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         crate::artifacts::log_process(&request, "launch", None);
         let root = request.root_path();
         let (program, args) = match builtin_optimizer::ensure_extracted() {
@@ -1381,6 +1406,7 @@ impl Forge {
         self.reset_verify();
         self.s.show_log = false;
         self.s.active_run = Some(ActiveRun {
+            before_retry,
             id: request.id.clone(),
             request,
             control,
@@ -1549,7 +1575,8 @@ impl Forge {
         }
         let saved = settings::save_recent(&self.s.recent);
         self.s.history_saved(saved);
-        self.spawn_request(resume_request, window, cx);
+        let before_retry = (!matches!(resume, RunResume::Continue)).then_some(record);
+        self.spawn_request(resume_request, before_retry, window, cx);
     }
 
     pub fn run_in_use(&self, record: &RunRecord) -> bool {

@@ -98,10 +98,6 @@ pub fn completed_output(request: &RunRequest, doc: &Value) -> Result<&'static st
             Err("The optimizer returned an incomplete plan.")
         };
     }
-    let unchanged = doc["retry_unchanged"] == true;
-    if unchanged && doc["valid"].is_null() {
-        return Err("No trials needed remeasurement and no saved result was available.");
-    }
     let paths = request.paths();
     let matches = |field: &str, path: &Path| {
         doc[field]
@@ -122,11 +118,7 @@ pub fn completed_output(request: &RunRequest, doc: &Value) -> Result<&'static st
     {
         return Err("The optimizer did not save a readable report.");
     }
-    if unchanged {
-        Ok("No trials needed remeasurement. The saved profile is unchanged.")
-    } else {
-        Ok("Profile and report saved.")
-    }
+    Ok("Profile and report saved.")
 }
 
 pub fn save_result_json(dir: &Path, outcome: &Value) -> anyhow::Result<()> {
@@ -159,7 +151,13 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
         None => dir.to_path_buf(),
     };
     let summary = read_json(&dir.join("summary.json"));
-    let outcome = if record.as_ref().is_some_and(|r| r.snapshot_write_failed) {
+    // Measured runs publish the full outcome in summary.json before returning it
+    // to Forge. It survives even if both the desktop snapshot and history fail.
+    let outcome = if (summary["valid"].is_boolean()
+        && summary["trials"].is_array()
+        && summary["use_cases"].is_object())
+        || record.as_ref().is_some_and(|r| r.snapshot_write_failed)
+    {
         summary.clone()
     } else {
         read_json(&dir.join("forge-result.json"))
@@ -313,7 +311,7 @@ mod tests {
     fn completion_requires_mode_specific_output() {
         let temp = Temp::new("completion");
         let mut req = request(temp.path(), temp.path(), temp.path());
-        let mut doc =
+        let doc =
             json!({"valid": true, "config_path": req.config_path, "html_path": req.report_path});
         assert!(completed_output(&req, &doc).is_err());
         write_json_atomic(
@@ -327,8 +325,6 @@ mod tests {
             completed_output(&req, &doc),
             Ok("Profile and report saved.")
         );
-        doc["retry_unchanged"] = true.into();
-        assert!(completed_output(&req, &doc).unwrap().contains("unchanged"));
         for bad in [
             Value::Null,
             json!({}),
@@ -351,6 +347,28 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn published_summary_survives_stale_history_and_snapshot() {
+        let temp = Temp::new("stale-history");
+        let dir = temp.path();
+        for valid in [false, true] {
+            save_result_json(dir, &json!({"valid": !valid})).unwrap();
+            write_json_atomic(
+                &dir.join("summary.json"),
+                &json!({"valid":valid,"trials":[],"use_cases":{}}),
+            )
+            .unwrap();
+            let loaded = load_result(
+                dir,
+                Some(RunRecord {
+                    status: "done".into(),
+                    ..Default::default()
+                }),
+            );
+            assert_eq!(loaded.status, if valid { "done" } else { "failed" });
+        }
     }
 
     #[test]
