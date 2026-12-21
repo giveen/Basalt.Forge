@@ -518,6 +518,14 @@ impl FormOptions {
         f
     }
 
+    pub fn matches_run(&self, mut effective: Self) -> bool {
+        if self.mode != Mode::Plan || effective.mode != Mode::Run {
+            return false;
+        }
+        effective.mode = Mode::Plan;
+        self == &effective
+    }
+
     pub fn reserve_memory(&mut self, reserves: &crate::settings::Reserves) -> Result<(), String> {
         reserves.validate()?;
         for (name, value) in [
@@ -1258,6 +1266,32 @@ pub fn context_of(trial: &Value) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_matches_effective_quick_and_full_options() {
+        for full in [false, true] {
+            let form = FormOptions {
+                full,
+                parallel: "4".into(),
+                ..Default::default()
+            };
+            let reserves = crate::settings::Reserves {
+                ram: "512".into(),
+                ..Default::default()
+            };
+            let mut run = form.for_run(false, true);
+            run.reserve_memory(&reserves).unwrap();
+            let mut preview = FormOptions {
+                mode: Mode::Plan,
+                ..form
+            }
+            .for_run(false, true);
+            preview.reserve_memory(&reserves).unwrap();
+            assert!(preview.matches_run(run.clone()));
+            run.pins.clear();
+            assert!(!preview.matches_run(run));
+        }
+    }
+
     #[test]
     fn changing_goals_and_hardware_only_filters_the_new_request() {
         let mut source = FormOptions {

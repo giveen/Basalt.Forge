@@ -1349,8 +1349,11 @@ def _execute(ap, a):
             print("No flagged trials need a new measurement.", file=sys.stderr if a.json else sys.stdout)
             if a.json:
                 summary_path = out_dir / "summary.json"
-                if summary_path.is_file():
-                    print(summary_path.read_text(encoding="utf-8"))
+                try:
+                    prior = json.loads(summary_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    prior = None
+                print(json.dumps({**(prior if isinstance(prior, dict) else {}), "retry_unchanged": True}))
             return 0
         # Targeted retries also republish clean results from the original run.
         for row in previous:

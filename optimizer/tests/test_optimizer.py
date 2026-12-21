@@ -506,6 +506,19 @@ class QuickComparisonTests(unittest.TestCase):
             report = (Path(tmp) / "report.html").read_text()
             self.assertIn("Trial picks", report)
             self.assertIn("Re-measure of t001.", report)
+            unchanged = io.StringIO()
+            with contextlib.redirect_stdout(unchanged), contextlib.redirect_stderr(io.StringIO()):
+                code = cli.main([*base, "--community-dir", tmp, "--resume", tmp, "--retry-flagged"])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(unchanged.getvalue()), {**summary, "retry_unchanged": True})
+            self.assertEqual(len(calls), 2)
+            (Path(tmp) / "summary.json").unlink()
+            missing = io.StringIO()
+            with contextlib.redirect_stdout(missing), contextlib.redirect_stderr(io.StringIO()):
+                code = cli.main([*base, "--community-dir", tmp, "--resume", tmp, "--retry-flagged"])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(missing.getvalue()), {"retry_unchanged": True})
+            self.assertEqual(len(calls), 2)
 
     def test_resume_records_interrupted_trial_when_retry_is_fit_skipped(self):
         machine = make_probe()

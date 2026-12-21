@@ -29,7 +29,93 @@ pub fn page_after_result_delete(page: Page) -> Option<Page> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Page, page_after_result_delete};
+    use super::*;
+
+    #[test]
+    fn close_prompt_prioritizes_active_work() {
+        assert_eq!(close_prompt(false, false), None);
+        assert_eq!(
+            close_prompt(true, false),
+            Some(PickPurpose::DiscardAndClose)
+        );
+        assert_eq!(close_prompt(false, true), Some(PickPurpose::StopAndClose));
+        assert_eq!(close_prompt(true, true), Some(PickPurpose::StopAndClose));
+    }
+
+    #[test]
+    fn picker_only_commits_the_current_ready_listing() {
+        let mut picker = PickerState {
+            path_text: "A".into(),
+            listing: Some(Listing {
+                path: "A".into(),
+                parent: None,
+                entries: vec![],
+                error: None,
+            }),
+            ..Default::default()
+        };
+        for mode in [
+            PickerMode::Install,
+            PickerMode::ModelsFolder,
+            PickerMode::OutputFolder,
+            PickerMode::Profile,
+        ] {
+            picker.mode = mode;
+            picker.selected_file = Some("A/file".into());
+            assert!(picker.confirm_path().is_some());
+            picker.loading = true;
+            assert!(picker.confirm_path().is_none());
+            picker.loading = false;
+            picker.path_text = "B".into();
+            assert!(picker.confirm_path().is_none());
+            picker.path_text = "A".into();
+            picker.listing.as_mut().unwrap().error = Some("failed".into());
+            assert!(picker.confirm_path().is_none());
+            picker.listing.as_mut().unwrap().error = None;
+        }
+        picker.selected_file = None;
+        assert!(picker.confirm_path().is_none());
+    }
+
+    #[test]
+    fn background_completion_preserves_the_open_trial() {
+        let mut state = ForgeState {
+            page: Page::Result,
+            result: Some(ResultData::default()),
+            selected_trial: Some(("single".into(), Value::Null)),
+            show_settings_detail: true,
+            ..Default::default()
+        };
+        assert!(!state.finish_run_view());
+        assert!(state.unseen_run && state.show_settings_detail && state.selected_trial.is_some());
+        state.page = Page::Run;
+        assert!(state.finish_run_view());
+        assert_eq!(state.page, Page::Result);
+        assert!(!state.unseen_run);
+        assert!(state.selected_trial.is_none() && !state.show_settings_detail);
+    }
+
+    #[test]
+    fn history_errors_survive_modal_dismissal_until_a_save() {
+        let mut state = ForgeState {
+            modal: Some(Modal::Picker),
+            install_error: Some("missing root".into()),
+            ..Default::default()
+        };
+        state.history_saved(Err(anyhow::anyhow!("disk full")));
+        state.dismiss_modal();
+        assert!(state.modal.is_none());
+        assert_eq!(state.install_error.as_deref(), Some("missing root"));
+        assert!(
+            state
+                .history_notice
+                .as_deref()
+                .unwrap()
+                .contains("disk full")
+        );
+        state.history_saved(Ok(()));
+        assert!(state.history_notice.is_none());
+    }
 
     #[test]
     fn deleting_the_open_result_returns_to_runs() {
@@ -45,6 +131,16 @@ pub enum PickPurpose {
     DiscardSettings(Page),
     DiscardAndClose,
     StopAndClose,
+}
+
+pub fn close_prompt(dirty: bool, busy: bool) -> Option<PickPurpose> {
+    if busy {
+        Some(PickPurpose::StopAndClose)
+    } else if dirty {
+        Some(PickPurpose::DiscardAndClose)
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +160,25 @@ pub struct PickerState {
     pub loading: bool,
     pub error: Option<String>,
     pub serial: u64,
+}
+
+impl PickerState {
+    pub fn confirm_path(&self) -> Option<&str> {
+        let listing = self.listing.as_ref()?;
+        if self.loading
+            || self.error.is_some()
+            || listing.error.is_some()
+            || listing.path != self.path_text
+        {
+            return None;
+        }
+        let path = match self.mode {
+            PickerMode::Install => self.selected_file.as_deref().unwrap_or(&listing.path),
+            PickerMode::Profile => self.selected_file.as_deref()?,
+            PickerMode::ModelsFolder | PickerMode::OutputFolder => &listing.path,
+        };
+        (!path.trim().is_empty()).then_some(path)
+    }
 }
 
 impl Default for PickerState {
@@ -88,6 +203,7 @@ pub struct LogLine {
 }
 
 pub struct ActiveRun {
+    pub before_retry: Option<RunRecord>,
     pub id: String,
     pub request: RunRequest,
     pub control: Arc<ChildControl>,
@@ -173,7 +289,37 @@ pub struct ForgeState {
     pub notice: Option<Notice>,
     pub modal: Option<Modal>,
     pub picker: PickerState,
-    pub pending_confirm: Option<PickPurpose>,
+}
+
+impl ForgeState {
+    pub fn history_saved(&mut self, saved: anyhow::Result<()>) {
+        self.history_notice = saved
+            .err()
+            .map(|error| format!("Could not save run history. {error:#}"));
+    }
+
+    pub fn dismiss_modal(&mut self) {
+        if matches!(self.modal.take(), Some(Modal::Picker)) {
+            self.picker.serial += 1;
+        }
+    }
+
+    /// Return whether the finished run should replace the loaded result.
+    pub fn finish_run_view(&mut self) -> bool {
+        if matches!(self.modal, Some(Modal::Confirm(PickPurpose::ConfirmStop))) {
+            self.dismiss_modal();
+        }
+        let watching = self.page == Page::Run;
+        self.unseen_run = !watching && self.page != Page::Runs;
+        if watching {
+            self.page = Page::Result;
+        } else if self.result.is_some() {
+            return false;
+        }
+        self.show_settings_detail = false;
+        self.selected_trial = None;
+        true
+    }
 }
 
 impl Default for ForgeState {
@@ -216,7 +362,6 @@ impl Default for ForgeState {
             notice: None,
             modal: None,
             picker: PickerState::default(),
-            pending_confirm: None,
         }
     }
 }

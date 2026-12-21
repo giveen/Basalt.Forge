@@ -1,5 +1,5 @@
 use crate::optimizer::RunRequest;
-use crate::settings::{RunRecord, write_json_atomic};
+use crate::settings::{RunRecord, SnapshotState, write_json_atomic};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -79,6 +79,48 @@ fn text_tail(path: &Path) -> String {
     }
 }
 
+/// A zero exit code alone does not establish that this request published its outputs.
+pub fn completed_output(request: &RunRequest, doc: &Value) -> Result<&'static str, &'static str> {
+    use crate::optimizer::Mode;
+    if !doc.is_object() {
+        return Err("The optimizer returned no readable JSON result.");
+    }
+    if doc["valid"] == false {
+        return Err("Profile rejected.");
+    }
+    if request.mode == Mode::Plan {
+        return if doc["mode"] == "plan-only"
+            && doc["anchor"].is_object()
+            && doc["planned_configs"].is_u64()
+        {
+            Ok("Plan generated.")
+        } else {
+            Err("The optimizer returned an incomplete plan.")
+        };
+    }
+    let paths = request.paths();
+    let matches = |field: &str, path: &Path| {
+        doc[field]
+            .as_str()
+            .is_some_and(|actual| crate::paths::same_path(Path::new(actual), path))
+    };
+    if doc["valid"] != true
+        || !matches("config_path", &paths.config_path)
+        || !read_json(&paths.config_path)["models"][0].is_object()
+    {
+        return Err("The optimizer did not return a readable saved profile.");
+    }
+    if request.mode == Mode::Instant {
+        return Ok("Instant profile saved.");
+    }
+    if !matches("html_path", &paths.report_path)
+        || !fs::metadata(paths.report_path).is_ok_and(|m| m.is_file() && m.len() > 0)
+    {
+        return Err("The optimizer did not save a readable report.");
+    }
+    Ok("Profile and report saved.")
+}
+
 pub fn save_result_json(dir: &Path, outcome: &Value) -> anyhow::Result<()> {
     write_json_atomic(&dir.join("forge-result.json"), outcome)
 }
@@ -108,8 +150,44 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
         Some(text) => PathBuf::from(crate::paths::strip_verbatim_text(text)),
         None => dir.to_path_buf(),
     };
-    let outcome = read_json(&dir.join("forge-result.json"));
-    let summary = read_json(&dir.join("summary.json"));
+    let summary_path = dir.join("summary.json");
+    let snapshot_path = dir.join("forge-result.json");
+    let modified = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok();
+    let summary_time = modified(&summary_path);
+    let snapshot_time = modified(&snapshot_path);
+    // A later attempt can publish files even if the history update is lost.
+    let failed_write = match record.as_ref().map(|r| r.snapshot) {
+        Some(SnapshotState::WriteFailed { at, rejected })
+            if summary_time <= Some(at) && snapshot_time <= Some(at) =>
+        {
+            Some(rejected)
+        }
+        _ => None,
+    };
+    let rejected_write = failed_write == Some(true);
+    let mut summary = read_json(&summary_path);
+    if rejected_write && summary["valid"] != false {
+        summary = Value::Null;
+    }
+    // A failed retry may publish only a rejection, leaving the prior summary.
+    // Prefer the desktop snapshot on ties. A newer full summary can recover
+    // measured results when both the snapshot and history writes failed.
+    let recover = failed_write.is_some()
+        || (summary["valid"].is_boolean()
+            && summary["trials"].is_array()
+            && summary["use_cases"].is_object()
+            && summary_time > snapshot_time);
+    let outcome = if recover {
+        let mut recovered = summary.clone();
+        // A summary is measurement data. Resolve actions from the run folder only.
+        if let Some(fields) = recovered.as_object_mut() {
+            fields.remove("config_path");
+            fields.remove("html_path");
+        }
+        recovered
+    } else {
+        read_json(&snapshot_path)
+    };
     let probe = read_json(&dir.join("probe.json"));
     let baseline = read_json(&dir.join("baseline.json"));
     let request = load_request(&dir);
@@ -120,11 +198,12 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
         .filter(|s| !s.is_empty())
         .map(|s| PathBuf::from(crate::paths::strip_verbatim_text(s)));
     // A resumed run can leave the previous configuration in this folder.
-    let rejected = outcome
-        .get("valid")
-        .and_then(Value::as_bool)
-        .or_else(|| summary.get("valid").and_then(Value::as_bool))
-        == Some(false);
+    let rejected = rejected_write
+        || outcome
+            .get("valid")
+            .and_then(Value::as_bool)
+            .or_else(|| summary.get("valid").and_then(Value::as_bool))
+            == Some(false);
     if rejected {
         config_path = None;
     } else if config_path.is_none() {
@@ -142,7 +221,7 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(|s| PathBuf::from(crate::paths::strip_verbatim_text(s)));
-    if report_path.is_none() {
+    if report_path.is_none() && !(rejected_write && summary.is_null()) {
         let fallback = dir.join("report.html");
         if fallback.is_file() {
             report_path = Some(fallback);
@@ -252,6 +331,171 @@ mod tests {
             report_path: dir.join("report.html").to_string_lossy().into_owned(),
             python_override: String::new(),
             created: "2026-01-01T00:00:00+00:00".into(),
+        }
+    }
+
+    #[test]
+    fn completion_requires_mode_specific_output() {
+        let temp = Temp::new("completion");
+        let mut req = request(temp.path(), temp.path(), temp.path());
+        let doc =
+            json!({"valid": true, "config_path": req.config_path, "html_path": req.report_path});
+        assert!(completed_output(&req, &doc).is_err());
+        write_json_atomic(
+            Path::new(&req.config_path),
+            &json!({"models":[{"model":"test"}]}),
+        )
+        .unwrap();
+        assert!(completed_output(&req, &doc).is_err());
+        fs::write(&req.report_path, "report").unwrap();
+        assert_eq!(
+            completed_output(&req, &doc),
+            Ok("Profile and report saved.")
+        );
+        for bad in [
+            Value::Null,
+            json!({}),
+            json!({"retry_unchanged":true}),
+            json!({"valid":false}),
+        ] {
+            assert!(completed_output(&req, &bad).is_err());
+        }
+        req.mode = Mode::Instant;
+        fs::remove_file(&req.report_path).unwrap();
+        assert!(completed_output(&req, &doc).is_ok());
+        fs::write(&req.config_path, "{").unwrap();
+        assert!(completed_output(&req, &doc).is_err());
+        req.mode = Mode::Plan;
+        assert!(completed_output(&req, &doc).is_err());
+        assert!(
+            completed_output(
+                &req,
+                &json!({"mode":"plan-only","anchor":{},"planned_configs":2})
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn published_summary_survives_stale_history_and_snapshot() {
+        let temp = Temp::new("stale-history");
+        let dir = temp.path();
+        for valid in [false, true] {
+            save_result_json(dir, &json!({"valid": !valid})).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join("forge-result.json"))
+                .unwrap()
+                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+                .unwrap();
+            write_json_atomic(
+                &dir.join("summary.json"),
+                &json!({"valid":valid,"trials":[],"use_cases":{}}),
+            )
+            .unwrap();
+            let loaded = load_result(
+                dir,
+                Some(RunRecord {
+                    status: "done".into(),
+                    ..Default::default()
+                }),
+            );
+            assert_eq!(loaded.status, if valid { "done" } else { "failed" });
+        }
+    }
+
+    #[test]
+    fn rejection_without_snapshot_hides_prior_publication() {
+        let temp = Temp::new("early-rejection");
+        let dir = temp.path();
+        let prior = json!({"valid":true,"trials":[],"use_cases":{}});
+        write_json_atomic(&dir.join("summary.json"), &prior).unwrap();
+        save_result_json(dir, &prior).unwrap();
+        fs::write(dir.join("basalt_config.json"), "{}").unwrap();
+        fs::write(dir.join("report.html"), "report").unwrap();
+        let loaded = load_result(
+            dir,
+            Some(RunRecord {
+                status: "failed".into(),
+                snapshot: SnapshotState::WriteFailed {
+                    at: SystemTime::now(),
+                    rejected: true,
+                },
+                ..Default::default()
+            }),
+        );
+        assert!(loaded.summary.is_null() && loaded.outcome.is_null());
+        assert!(loaded.config_path.is_none() && loaded.report_path.is_none());
+        let mut stale = loaded.record.unwrap();
+        stale.snapshot = SnapshotState::WriteFailed {
+            at: UNIX_EPOCH,
+            rejected: true,
+        };
+        let newer = load_result(dir, Some(stale));
+        assert_eq!(newer.outcome["valid"], true);
+        assert!(newer.report_path.is_some());
+    }
+
+    #[test]
+    fn recovered_summary_cannot_redirect_actions_or_override_a_later_rejection() {
+        let temp = Temp::new("recovery-order");
+        let dir = temp.path();
+        let config = dir.join("basalt_config.json");
+        let report = dir.join("report.html");
+        write_json_atomic(&config, &json!({"models":[{}]})).unwrap();
+        fs::write(&report, "report").unwrap();
+        let summary = dir.join("summary.json");
+        write_json_atomic(
+            &summary,
+            &json!({"valid":true,"trials":[],"use_cases":{},
+            "config_path":"other.json","html_path":"other.html"}),
+        )
+        .unwrap();
+        let loaded = load_result(dir, None);
+        assert_eq!(loaded.config_path.as_deref(), Some(config.as_path()));
+        assert_eq!(loaded.report_path.as_deref(), Some(report.as_path()));
+        save_result_json(dir, &json!({"valid":false})).unwrap();
+        let rejected = load_result(dir, None);
+        assert_eq!(rejected.status, "failed");
+        assert!(rejected.config_path.is_none());
+    }
+
+    #[test]
+    fn failed_snapshot_replacement_uses_published_files_on_reopen() {
+        let temp = Temp::new("snapshot");
+        let dir = temp.path();
+        save_result_json(dir, &json!({"valid":false})).unwrap();
+        write_json_atomic(
+            &dir.join("basalt_config.json"),
+            &json!({"models":[{"model":"test"}]}),
+        )
+        .unwrap();
+        fs::write(dir.join("report.html"), "report").unwrap();
+        for mode in ["instant", "run"] {
+            if mode == "run" {
+                write_json_atomic(
+                    &dir.join("summary.json"),
+                    &json!({"valid":true,"trials":[]}),
+                )
+                .unwrap();
+            }
+            let record = RunRecord {
+                mode: mode.into(),
+                status: "done".into(),
+                snapshot: SnapshotState::WriteFailed {
+                    at: SystemTime::now(),
+                    rejected: false,
+                },
+                ..Default::default()
+            };
+            let loaded = load_result(dir, Some(record));
+            assert_eq!(loaded.status, "done");
+            assert_eq!(loaded.config["models"][0]["model"], "test");
+            assert!(loaded.config_path.unwrap().is_file());
+            if mode == "run" {
+                assert_eq!(loaded.outcome["valid"], true);
+                assert!(loaded.report_path.unwrap().is_file());
+            }
         }
     }
 

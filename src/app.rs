@@ -235,20 +235,14 @@ pub(crate) fn run() {
                     let close_view = view.clone();
                     window.on_window_should_close(cx, move |window, cx| {
                         close_view.update(cx, |ui, cx| {
-                            if ui.settings_dirty() {
-                                ui.s.modal = Some(Modal::Confirm(PickPurpose::DiscardAndClose));
+                            if let Some(purpose) = close_prompt(
+                                ui.settings_dirty(),
+                                ui.s.active_run.is_some() || ui.verify_control.is_some(),
+                            ) {
+                                ui.s.modal = Some(Modal::Confirm(purpose));
                                 window.focus(&ui.focus);
                                 cx.notify();
                                 return false;
-                            }
-                            if ui.s.active_run.is_some() || ui.verify_control.is_some() {
-                                ui.s.modal = Some(Modal::Confirm(PickPurpose::StopAndClose));
-                                window.focus(&ui.focus);
-                                cx.notify();
-                                return false;
-                            }
-                            if let Some((_, control)) = ui.verify_control.take() {
-                                control.stop();
                             }
                             ui.capture_window_bounds(window);
                             ui.persist_window();
@@ -593,12 +587,6 @@ impl Forge {
         verify_is_current(control_id, open_id)
     }
 
-    fn history_saved(&mut self, saved: bool) {
-        if saved {
-            self.s.history_notice = None;
-        }
-    }
-
     pub fn verify_profile(&mut self, extended: bool, cx: &mut Context<Self>) {
         if self.s.active_run.is_some() {
             self.notice("Stop the active run before checking a profile.", true);
@@ -718,11 +706,7 @@ impl Forge {
 
     pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.s.modal.is_some() {
-            self.s.modal = None;
-            self.s.pending_confirm = None;
-            self.s.install_error = None;
-            window.focus(&self.focus);
-            cx.notify();
+            self.close_modal(window, cx);
             return;
         }
         if self.s.selected_trial.is_some() {
@@ -732,9 +716,7 @@ impl Forge {
     }
 
     pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.s.modal = None;
-        self.s.pending_confirm = None;
-        self.s.install_error = None;
+        self.s.dismiss_modal();
         window.focus(&self.focus);
         cx.notify();
     }
@@ -1079,37 +1061,38 @@ impl Forge {
         };
         let elapsed_secs = Some(active.started.elapsed().as_secs());
         let run_dir = PathBuf::from(&active.request.run_dir);
-        let parsed: Option<Value> = serde_json::from_str(stdout.trim()).ok();
-        if let Some(value) = &parsed {
-            let _ = crate::artifacts::save_result_json(&run_dir, value);
+        let parsed = serde_json::from_str::<Value>(stdout.trim()).unwrap_or(Value::Null);
+        if !cancelled
+            && code == Some(0)
+            && parsed["retry_unchanged"] == true
+            && let Some(previous) = active.before_retry
+        {
+            artifacts::log_process(&active.request, "retry_unchanged", code);
+            self.publish_run_record(previous, cx);
+            self.notice(
+                "No trials needed remeasurement. The previous result is unchanged.",
+                false,
+            );
+            return;
         }
-        let parsed_invalid = parsed
-            .as_ref()
-            .and_then(|v| v.get("valid"))
-            .and_then(|v| v.as_bool())
-            == Some(false);
-        let status = if cancelled {
-            "cancelled"
-        } else if code == Some(0) && !parsed_invalid {
-            "done"
-        } else {
-            "failed"
-        };
-        crate::artifacts::log_process(&active.request, status, code);
-        let detail = if cancelled {
-            "Run stopped. The ledger is saved, so you can resume this live run.".to_string()
-        } else if status == "done" {
-            match active.request.mode {
-                Mode::Run => "Profile and report saved.".to_string(),
-                Mode::Instant => "Instant profile saved.".to_string(),
-                Mode::Plan => "Plan generated.".to_string(),
+        let (mut status, mut detail) = if cancelled {
+            let message = match active.request.mode {
+                Mode::Run => "Run stopped. You can resume it from Profiles & runs.",
+                Mode::Instant => "Instant profile generation stopped.",
+                Mode::Plan => "Preview stopped.",
+            };
+            ("cancelled", message.to_owned())
+        } else if code == Some(0) {
+            match artifacts::completed_output(&active.request, &parsed) {
+                Ok(message) => ("done", message.to_owned()),
+                Err(reason) => {
+                    let detail = parsed["error"]
+                        .as_str()
+                        .map_or_else(|| reason.to_owned(), |error| format!("{reason} {error}"));
+                    ("failed", detail)
+                }
             }
         } else {
-            let parsed_error = parsed
-                .as_ref()
-                .and_then(|v| v.get("error"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
             let tail = active
                 .log
                 .iter()
@@ -1122,26 +1105,32 @@ impl Forge {
                 .rev()
                 .collect::<Vec<_>>()
                 .join(" · ");
-            let mut message = if code == Some(0) && parsed_invalid {
-                "Profile rejected.".to_string()
-            } else if let Some(code) = code {
+            let mut message = if let Some(code) = code {
                 format!("Optimizer exited with code {code}.")
             } else {
                 "The optimizer stopped before it finished.".to_string()
             };
-            if let Some(err) = parsed_error {
-                message = format!("{message} {err}");
-            } else if parsed_invalid {
-                message = if tail.is_empty() {
-                    format!("{message} The generated config did not pass validation.")
-                } else {
-                    format!("{message} {tail}")
-                };
-            } else if !tail.is_empty() {
-                message = format!("{message} {tail}");
+            let reason = parsed["error"].as_str().unwrap_or(&tail);
+            if !reason.is_empty() {
+                message = format!("{message} {reason}");
             }
-            message
+            ("failed", message)
         };
+        let snapshot = (status == "done" || parsed["valid"] == false).then(|| {
+            let Err(err) = artifacts::save_result_json(&run_dir, &parsed) else {
+                return settings::SnapshotState::Current;
+            };
+            if status == "done" && active.request.mode == Mode::Plan {
+                status = "failed";
+                detail = "The preview could not be saved.".into();
+            }
+            detail.push_str(&format!(" Could not save Forge’s result snapshot. {err:#}"));
+            settings::SnapshotState::WriteFailed {
+                at: std::time::SystemTime::now(),
+                rejected: parsed["valid"] == false,
+            }
+        });
+        crate::artifacts::log_process(&active.request, status, code);
         let now = chrono::Local::now().to_rfc3339();
         let updated = if let Some(record) = self
             .s
@@ -1150,6 +1139,9 @@ impl Forge {
             .find(|record| record.id == active.id)
         {
             record.status = status.to_string();
+            if let Some(state) = snapshot {
+                record.snapshot = state;
+            }
             record.detail = detail.clone();
             record.updated = now.clone();
             record.elapsed_secs = elapsed_secs;
@@ -1168,6 +1160,7 @@ impl Forge {
                 elapsed_secs,
                 previous_secs: 0,
                 previous_ledger_bytes: 0,
+                snapshot: snapshot.unwrap_or_default(),
                 updated: now.clone(),
                 model: active.request.model.clone(),
                 model_name,
@@ -1181,21 +1174,24 @@ impl Forge {
             self.s.recent.insert(0, record.clone());
             record
         };
+        self.publish_run_record(updated, cx);
+    }
+
+    fn publish_run_record(&mut self, updated: RunRecord, cx: &mut Context<Self>) {
         let saved = settings::upsert_recent(&mut self.s.recent, updated.clone());
-        self.history_saved(saved);
-        let result = artifacts::load_result(&run_dir, Some(updated));
-        self.s.show_log = status != "done";
-        self.s.show_settings_detail = false;
-        self.s.selected_trial = None;
-        self.reset_verify();
-        self.s.result = Some(result);
-        let show_result = self.s.page == Page::Run;
-        if show_result {
-            self.s.page = Page::Result;
+        self.s.history_saved(saved);
+        let load = self.s.finish_run_view();
+        if self.s.unseen_run {
+            self.notice(
+                format!("{} Open Profiles & runs for details.", updated.detail),
+                updated.status == "failed",
+            );
         }
-        self.s.unseen_run = !show_result && self.s.page != Page::Runs;
-        if self.s.unseen_run && status != "failed" {
-            self.notice(format!("{detail} Open Profiles & runs for details."), false);
+        if load {
+            self.s.show_log = updated.status != "done";
+            self.reset_verify();
+            let run_dir = PathBuf::from(&updated.dir);
+            self.s.result = Some(artifacts::load_result(&run_dir, Some(updated)));
         }
         cx.notify();
     }
@@ -1259,7 +1255,6 @@ impl Forge {
         }
         if self.s.form.mode == Mode::Run {
             self.s.modal = Some(Modal::Confirm(PickPurpose::ConfirmRun));
-            self.s.pending_confirm = Some(PickPurpose::ConfirmRun);
             window.focus(&self.focus);
             cx.notify();
         } else {
@@ -1324,6 +1319,7 @@ impl Forge {
             elapsed_secs: None,
             previous_secs: 0,
             previous_ledger_bytes: 0,
+            snapshot: settings::SnapshotState::Current,
             updated: now,
             model: request.model.clone(),
             model_name: model.name.clone(),
@@ -1335,11 +1331,17 @@ impl Forge {
             report_path: request.report_path.clone(),
         };
         let saved = settings::upsert_recent(&mut self.s.recent, record);
-        self.history_saved(saved);
-        self.spawn_request(request, window, cx);
+        self.s.history_saved(saved);
+        self.spawn_request(request, None, window, cx);
     }
 
-    fn spawn_request(&mut self, request: RunRequest, window: &mut Window, cx: &mut Context<Self>) {
+    fn spawn_request(
+        &mut self,
+        request: RunRequest,
+        before_retry: Option<RunRecord>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         crate::artifacts::log_process(&request, "launch", None);
         let root = request.root_path();
         let (program, args) = match builtin_optimizer::ensure_extracted() {
@@ -1358,7 +1360,7 @@ impl Forge {
                     record.updated = now;
                     let updated = record.clone();
                     let saved = settings::upsert_recent(&mut self.s.recent, updated);
-                    self.history_saved(saved);
+                    self.s.history_saved(saved);
                 }
                 self.notice(format!("Could not start the optimizer. {e}"), true);
                 crate::artifacts::log_process(&request, "extraction_failed", None);
@@ -1382,7 +1384,7 @@ impl Forge {
                     record.updated = now;
                     let updated = record.clone();
                     let saved = settings::upsert_recent(&mut self.s.recent, updated);
-                    self.history_saved(saved);
+                    self.s.history_saved(saved);
                 }
                 self.notice(format!("Could not start the optimizer. {e}"), true);
                 self.s.page = Page::Optimize;
@@ -1409,6 +1411,7 @@ impl Forge {
         self.reset_verify();
         self.s.show_log = false;
         self.s.active_run = Some(ActiveRun {
+            before_retry,
             id: request.id.clone(),
             request,
             control,
@@ -1424,25 +1427,16 @@ impl Forge {
 
     pub fn confirm_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let modal = self.s.modal.take();
-        self.s.pending_confirm = None;
         match modal {
-            Some(Modal::Confirm(PickPurpose::DiscardAndClose)) => {
-                if let Some((_, control)) = self.verify_control.take() {
-                    control.stop();
-                }
-                self.capture_window_bounds(window);
-                self.persist_window();
-                window.remove_window();
-            }
-            Some(Modal::Confirm(PickPurpose::StopAndClose)) => {
+            Some(Modal::Confirm(PickPurpose::DiscardAndClose | PickPurpose::StopAndClose)) => {
                 if let Some(active) = &self.s.active_run {
                     active.control.stop();
                     if let Some(record) = self.s.recent.iter_mut().find(|r| r.id == active.id) {
                         record.detail = "Stopping…".into();
                         record.updated = chrono::Local::now().to_rfc3339();
                     }
-                    let saved = settings::save_recent(&self.s.recent).is_ok();
-                    self.history_saved(saved);
+                    let saved = settings::save_recent(&self.s.recent);
+                    self.s.history_saved(saved);
                 }
                 if let Some((_, control)) = self.verify_control.take() {
                     control.stop();
@@ -1465,9 +1459,9 @@ impl Forge {
                         record.detail = "Stopping…".into();
                         record.updated = chrono::Local::now().to_rfc3339();
                     }
-                    let saved = settings::save_recent(&self.s.recent).is_ok();
-                    self.history_saved(saved);
-                    self.notice("Stopping the optimizer and its benchmark processes…", false);
+                    let saved = settings::save_recent(&self.s.recent);
+                    self.s.history_saved(saved);
+                    self.notice("Stopping the optimizer…", false);
                 }
                 window.focus(&self.focus);
             }
@@ -1479,7 +1473,6 @@ impl Forge {
     pub fn ask_stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.s.active_run.is_some() {
             self.s.modal = Some(Modal::Confirm(PickPurpose::ConfirmStop));
-            self.s.pending_confirm = Some(PickPurpose::ConfirmStop);
             window.focus(&self.focus);
             cx.notify();
         }
@@ -1585,9 +1578,10 @@ impl Forge {
             slot.elapsed_secs = Some(0);
             slot.updated = now;
         }
-        let saved = settings::save_recent(&self.s.recent).is_ok();
-        self.history_saved(saved);
-        self.spawn_request(resume_request, window, cx);
+        let saved = settings::save_recent(&self.s.recent);
+        self.s.history_saved(saved);
+        let before_retry = (!matches!(resume, RunResume::Continue)).then_some(record);
+        self.spawn_request(resume_request, before_retry, window, cx);
     }
 
     pub fn run_in_use(&self, record: &RunRecord) -> bool {
@@ -1647,7 +1641,7 @@ impl Forge {
             self.notice(format!("Could not remove run. {err:#}"), true);
             return;
         }
-        self.history_saved(true);
+        self.s.history_saved(Ok(()));
         let removed_open = self
             .s
             .result
@@ -1774,6 +1768,7 @@ impl Forge {
         let serial = self.s.picker.serial;
         let mode = self.s.picker.mode;
         self.s.picker.loading = true;
+        self.s.picker.listing = None;
         self.s.picker.error = None;
         self.s.picker.selected_file = None;
         let sender = self.events.clone();
@@ -1833,27 +1828,9 @@ impl Forge {
 
     pub fn confirm_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mode = self.s.picker.mode;
-        let current = self.s.picker.listing.as_ref().and_then(|list| {
-            (!list.error.is_some() && !list.path.is_empty()).then(|| list.path.clone())
-        });
-        let selected = self.s.picker.selected_file.clone();
-        let path = match mode {
-            PickerMode::Install => selected.or(current).unwrap_or_default(),
-            PickerMode::Profile => selected.unwrap_or_default(),
-            PickerMode::ModelsFolder | PickerMode::OutputFolder => current.unwrap_or_default(),
-        };
-        if path.trim().is_empty() {
-            self.s.picker.error = Some(
-                if mode == PickerMode::Profile {
-                    "Choose a profile first."
-                } else {
-                    "Choose a folder first."
-                }
-                .into(),
-            );
-            cx.notify();
+        let Some(path) = self.s.picker.confirm_path().map(str::to_owned) else {
             return;
-        }
+        };
         match mode {
             PickerMode::Profile => {
                 self.set_input("compare-config", &path, cx);
@@ -1900,20 +1877,6 @@ impl Forge {
             PickerMode::Profile => "Use this profile",
             PickerMode::Install => "Use this folder",
             PickerMode::ModelsFolder | PickerMode::OutputFolder => "Use this folder",
-        }
-    }
-
-    pub fn picker_can_confirm(&self) -> bool {
-        let listing_ok = self
-            .s
-            .picker
-            .listing
-            .as_ref()
-            .is_some_and(|l| l.error.is_none() && !l.path.is_empty());
-        match self.s.picker.mode {
-            PickerMode::Install => listing_ok || self.s.picker.selected_file.is_some(),
-            PickerMode::Profile => listing_ok && self.s.picker.selected_file.is_some(),
-            PickerMode::ModelsFolder | PickerMode::OutputFolder => listing_ok,
         }
     }
 
