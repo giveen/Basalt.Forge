@@ -46,6 +46,7 @@ class VerifyTests(unittest.TestCase):
     def test_expected_reasoning_answers_are_exact(self):
         for response in ("**37**.", "__37__", "`37`", "```text\n37\n```"):
             self.assertTrue(checks._evaluate("Arithmetic", dict(content=response)))
+            self.assertFalse(checks._evaluate("Arithmetic", dict(content=response), strict=True))
         for response in ("-37", "37.5", "37 or 38", "37 jars"):
             self.assertFalse(checks._evaluate("Arithmetic", dict(content=response)))
         for name, text in [("Ordering", "Mira"), ("Arithmetic", "37"), ("Code reading", "30"),

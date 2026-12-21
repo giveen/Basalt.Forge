@@ -699,6 +699,7 @@ def run_server_trial(
     parallel: int | None = None,
     calibrate: bool = True,
     priority: str = "",
+    quality_version: int = 2,
     reps: int = 1,
     timeout_s: int = 600,
     min_tgs: float = 0.0,
@@ -935,8 +936,9 @@ def run_server_trial(
             from .checks import sustained, quality_checks
             from types import SimpleNamespace
             if priority == "quality":
+                extra["quality_version"] = quality_version
                 extra["answers"] = quality_checks(port, model_id, int(cfg.get("max_context") or 4096),
-                                                  None, trial_deadline=deadline)
+                                                  None, trial_deadline=deadline, strict=quality_version == 1)
             else:
                 options = SimpleNamespace(duration=5 if priority == "service" else 0,
                                           conversations=4, ttft_target=2, latency_target=10)

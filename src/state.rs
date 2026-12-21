@@ -266,7 +266,7 @@ pub struct ForgeState {
     pub scanning: bool,
     pub setup_options: bool,
     pub models_serial: u64,
-    pub placement: Option<(String, Vec<String>)>,
+    pub placement: Option<(String, Value)>,
     pub models_root: String,
     pub models_scroll: ScrollHandle,
     pub form: FormOptions,

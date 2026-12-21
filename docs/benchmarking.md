@@ -87,6 +87,8 @@ CLI examples include `--quick --use-case single --workload conv --isolate gpu`, 
 
 ## Forge 0.3.3 validation
 
+New Quality runs accept simple Markdown wrappers around an otherwise exact answer. When retrying a previous run, Forge retains the original scoring rule for all candidates. Start a new run to use the new rule. Older Forge versions cannot read scoring versions, so avoid retrying a newer Quality run after downgrading.
+
 These Linux checks used Basalt v0.10.0, Qwen4-35B-A3B-Unbound v1.4 NVFP4 and driver 620.73.04. They illustrate how to interpret the results on this hardware.
 
 ### First and later batches

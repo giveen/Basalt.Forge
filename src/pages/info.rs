@@ -216,8 +216,7 @@ impl Forge {
             let gpus = hw["gpus"].as_array().map(Vec::as_slice).unwrap_or_default();
             for (i, gpu) in gpus.iter().enumerate() {
                 let name = crate::install::gpu_label(gpu);
-                let id = gpu["index"].as_u64().unwrap_or(i as u64);
-                let mut card = panel().child(section_title(format!("GPU {id}   {name}"), ""));
+                let mut card = panel().child(section_title(format!("GPU {i}   {name}"), ""));
                 if let Some(total) = gpu["vram_mib"].as_u64().filter(|n| *n != 0) {
                     let free = gpu["free_vram_mib"].as_u64().filter(|&f| f <= total);
                     let info = free

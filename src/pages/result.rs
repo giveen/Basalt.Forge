@@ -1890,7 +1890,7 @@ impl Forge {
             match res.status.as_str() {
                 "done" => GREEN,
                 "failed" => RED,
-                "cancelled" | "interrupted" => AMBER,
+                "cancelled" | "interrupted" | "blocked" => AMBER,
                 _ => MUTED,
             }
         };
@@ -2360,8 +2360,11 @@ impl Forge {
                 let doc = &res.outcome;
                 let mut plan =
                     panel().child(section_title("What Forge will test", preview_scope(doc)));
-                if let Some(reason) = doc["blocked"].as_str() {
-                    plan = panel().child(section_title("Placement unavailable", reason.to_owned()));
+                if doc["blocked"].is_string() {
+                    plan = panel().child(section_title(
+                        "No trials planned",
+                        "Return to Optimize to check the settings.",
+                    ));
                 } else if doc.is_object() {
                     let rows = col()
                         .w_full()

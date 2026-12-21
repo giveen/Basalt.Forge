@@ -438,11 +438,14 @@ fn peer_reads(gpus: &[Value], matrix: &str) -> (Option<bool>, Vec<String>) {
         else {
             continue;
         };
-        if !ids.contains(&from) {
+        let Some(source) = ids.iter().position(|&id| id == from) else {
             continue;
-        }
+        };
         for (to, status) in row.enumerate() {
-            if to as u64 == from || !ids.contains(&(to as u64)) {
+            let Some(target) = ids.iter().position(|&id| id == to as u64) else {
+                continue;
+            };
+            if source == target {
                 continue;
             }
             let description = match status {
@@ -454,7 +457,7 @@ fn peer_reads(gpus: &[Value], matrix: &str) -> (Option<bool>, Vec<String>) {
                 _ => continue,
             };
             statuses.push(status);
-            pairs.push(format!("GPU {from} → GPU {to}   {description}"));
+            pairs.push(format!("GPU {source} → GPU {target}   {description}"));
         }
     }
     if gpus.len() > 1 && pairs.len() == gpus.len() * (gpus.len() - 1) {
@@ -947,7 +950,7 @@ mod tests {
         assert_eq!(uniform, None);
         assert_eq!(
             pairs,
-            ["GPU 0 → GPU 1   unsupported", "GPU 1 → GPU 0   supported"]
+            ["GPU 1 → GPU 0   unsupported", "GPU 0 → GPU 1   supported"]
         );
     }
     #[test]

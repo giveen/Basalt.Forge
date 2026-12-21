@@ -42,6 +42,7 @@ fn mode_display(mode: &str) -> (&'static str, &'static str) {
 fn status_colors(status: &str) -> (&'static str, u32) {
     match status {
         "done" => ("DONE", MUTED_GREEN),
+        "blocked" => ("UNAVAILABLE", AMBER),
         "running" => ("RUNNING", AMBER),
         "cancelled" => ("STOPPED", AMBER),
         "interrupted" => ("INTERRUPTED", AMBER),

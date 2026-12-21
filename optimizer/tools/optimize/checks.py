@@ -143,7 +143,7 @@ def _plain_answer(content):
     return text.removesuffix(".")
 
 
-def _evaluate(name, message):
+def _evaluate(name, message, *, strict=False):
     if name == "Tool arguments":
         calls = message["tool_calls"]
         if len(calls) != 1 or calls[0]["function"]["name"] != "lookup_bin":
@@ -152,11 +152,12 @@ def _evaluate(name, message):
     elif name == "Structured output":
         data = json.loads(message["content"])
     else:
-        return _plain_answer(message["content"]) == _EXPECTED[name]
+        answer = message["content"]
+        return (answer.strip().lower() if strict else _plain_answer(answer)) == _EXPECTED[name]
     return data == {"bin": 42, "zone": "east"} and type(data["bin"]) is int
 
 
-def quality_checks(port, model, context, image, *, trial_deadline=None):
+def quality_checks(port, model, context, image, *, trial_deadline=None, strict=False):
     schema = dict(type="object", properties={"bin": {"type": "integer"}, "zone": {"type": "string"}},
                   required=["bin", "zone"], additionalProperties=False)
     cases = [
@@ -209,8 +210,10 @@ def quality_checks(port, model, context, image, *, trial_deadline=None):
                 result["reason"] = "Cut off at the token limit"
             elif choice["finish_reason"] != finish:
                 result["reason"] = "Unexpected response format"
-            elif _evaluate(name, choice["message"]):
+            elif _evaluate(name, choice["message"], strict=strict):
                 result["status"] = "passed"
+            elif strict and name in _EXPECTED:
+                result["reason"] = "Did not match the original run’s exact answer"
             else:
                 expected = _EXPECTED.get(name)
                 if expected and expected.isdigit() and not re.fullmatch(

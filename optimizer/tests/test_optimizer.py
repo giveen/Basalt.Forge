@@ -1008,7 +1008,16 @@ class QuickComparisonTests(unittest.TestCase):
         result = json.loads(output.getvalue())
         self.assertEqual(result["planned_configs"], 0)
         self.assertIn("peer", result["blocked"])
-        self.assertEqual(result["available_placements"], [])
+        self.assertFalse(result["placement_support"]["peer"])
+        self.assertFalse(result["valid"])
+        self.assertNotIn("anchor", result)
+        with patch.object(probe, "_run_cmd", return_value=(124, "", "timed out")):
+            machine.mode_plans["peer"] = probe._run_gpu_plan("basalt", Path("test.basalt"), [])
+        with patch.object(cli, "probe_system", return_value=machine), contextlib.redirect_stdout(io.StringIO()) as output:
+            cli.main(["test.basalt", "--json", "--plan-only", "--quick", "--use-case", "single", "--isolate", "gpu"])
+        result = json.loads(output.getvalue())
+        self.assertNotIn("peer", result["placement_support"])
+        self.assertIn("Retry", result["blocked"])
 
     def test_comparison_device_pin_matches_visible_card(self):
         machine = make_probe()

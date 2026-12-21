@@ -912,12 +912,15 @@ def _execute(ap, a):
     if not do_run:
         uc = workload(uc_names[0])
         requested = "peer" if a.isolate == "gpu" else pins.get("gpu_topology")
+        support = {mode: mode in probe.valid_modes for mode in ("peer", "split")
+                   if not probe.mode_plans.get(mode, {}).get("inconclusive")}
         if a.json and requested in ("peer", "split") and requested not in probe.valid_modes:
-            print(json.dumps(dict(mode="plan-only", model=probe.pack.model, quant=probe.pack.quant,
-                                  use_case=uc.name, anchor={}, planned_configs=0,
-                                  available_placements=probe.valid_modes,
-                                  blocked=f"Basalt cannot use {requested} with this pack on the detected GPUs. "
-                                          "Choose Auto GPU mode and No comparison.")))
+            reason = (f"Basalt could not check {requested} placement. Retry the preview."
+                      if requested not in support else
+                      f"Basalt cannot use {requested} with this pack on the detected GPUs. "
+                      "Choose Auto GPU mode and No comparison.")
+            print(json.dumps(dict(mode="placement-blocked", valid=False, planned_configs=0,
+                                  placement_support=support, blocked=reason)))
             return 0
         try:
             factors = build_factor_space(
@@ -985,7 +988,7 @@ def _execute(ap, a):
             "factors": factor_plan,
         }
         if device is None:
-            plan_doc["available_placements"] = probe.valid_modes
+            plan_doc["placement_support"] = support
         if a.isolate == "gpu":
             loads = 4 if reps >= 3 else 6
             plan_doc["placement_check"] = (
@@ -1029,6 +1032,11 @@ def _execute(ap, a):
         if not _validate_config(engine_bin, source):
             ap.error("The comparison profile failed Basalt's config check.")
     ledger = TrialLedger(out_dir)
+    previous = ledger.all_results()
+    grading = {t.get("quality_version", 1) for t in previous if t.get("answers")}
+    if a.workload == "quality" and grading and grading not in ({1}, {2}):
+        ap.error("This run contains incompatible answer scores. Start a new Quality run.")
+    quality_version = 1 if grading == {1} else 2
     ledger.save_json("probe.json", probe.to_dict())
     ledger.save_json("baseline.json", baseline.to_dict())
 
@@ -1041,7 +1049,6 @@ def _execute(ap, a):
         print("Measurement reuse unavailable: missing identity or fit checks disabled.", file=sys.stderr)
     # Without a complete machine and model identity only deduplicate this invocation.
     fingerprint = cache.fingerprint or str(time.time_ns())
-    previous = ledger.all_results()
     legacy_prompts = {t.get("use_case") for t in previous
                       if t.get("status") == "OK" and ("prompt_target" not in t or t.get("legacy_prompt"))}
     # Keep retries comparable with already scored trials in pre-change ledgers.
@@ -1061,6 +1068,7 @@ def _execute(ap, a):
         return {
             "measurement_version": (4 if uc.driver == "server" and uc.name not in legacy_prompts
                                     else 3 if uc.name == "agents" and not legacy_agents else 2),
+            **({"quality_version": quality_version} if a.workload == "quality" else {}),
             "fingerprint": fingerprint,
             "workload": asdict(uc),
             "priority": a.workload,
@@ -1097,6 +1105,7 @@ def _execute(ap, a):
                 parallel=a.parallel or None, reps=passes, timeout_s=a.timeout, min_tgs=a.min_tgs,
                 calibrate=uc.name not in legacy_prompts,
                 priority=a.workload if tid else "",
+                quality_version=quality_version,
             )
         return run_bench_trial(
             bench_bin, resolved_model, cfg, probe, uc, contender_tps=contender,
@@ -1362,6 +1371,8 @@ def _execute(ap, a):
             print(report_txt)
             if cfg_path:
                 print(recommendation["reason"], "Confidence:", recommendation["confidence"])
+                if recommendation.get("memory_note"):
+                    print(recommendation["memory_note"])
                 print(f"Saved config: {cfg_path}")
                 print(f"Saved report: {html_path}")
                 print(f"Start serving with:\n  {engine_bin} serve --config {cfg_path}")

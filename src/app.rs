@@ -86,9 +86,9 @@ fn requested_placement(form: &FormOptions) -> Option<&str> {
     form.pins
         .lines()
         .filter_map(|line| line.split_once('='))
-        .find_map(|(k, v)| {
-            (k.trim() == "gpu_topology" && matches!(v.trim(), "peer" | "split")).then_some(v.trim())
-        })
+        .rfind(|(k, _)| k.trim() == "gpu_topology")
+        .map(|(_, v)| v.trim())
+        .filter(|v| matches!(*v, "peer" | "split"))
 }
 
 pub struct Forge {
@@ -1085,14 +1085,11 @@ impl Forge {
             && code == Some(0)
             && active.request.mode == Mode::Plan
             && active.request.root == self.s.settings.root
-            && let Some(modes) = parsed["available_placements"].as_array()
+            && parsed["placement_support"].is_object()
         {
             self.s.placement = Some((
                 active.request.model.clone(),
-                modes
-                    .iter()
-                    .filter_map(|m| m.as_str().map(str::to_owned))
-                    .collect(),
+                parsed["placement_support"].clone(),
             ));
         }
         if !cancelled
@@ -1115,6 +1112,11 @@ impl Forge {
                 Mode::Plan => "Preview stopped.",
             };
             ("cancelled", message.to_owned())
+        } else if active.request.mode == Mode::Plan
+            && parsed["mode"] == "placement-blocked"
+            && let Some(reason) = parsed["blocked"].as_str()
+        {
+            ("blocked", reason.to_owned())
         } else if code == Some(0) {
             match artifacts::completed_output(&active.request, &parsed) {
                 Ok(message) => ("done", message.to_owned()),
@@ -1242,7 +1244,10 @@ impl Forge {
 
     pub fn placement_supported(&self, mode: &str) -> Option<bool> {
         let (model, modes) = self.s.placement.as_ref()?;
-        (model == &self.s.settings.model_path).then(|| modes.iter().any(|m| m == mode))
+        if model != &self.s.settings.model_path {
+            return None;
+        }
+        modes[mode].as_bool()
     }
 
     pub fn needs_placement_preview(&self, form: &FormOptions) -> bool {
@@ -2399,6 +2404,17 @@ pub(crate) fn json_pretty(value: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn placement_checks_use_the_effective_pin() {
+        let mut form = super::FormOptions {
+            pins: "gpu_topology=peer\ngpu_topology=single".into(),
+            ..Default::default()
+        };
+        assert_eq!(super::requested_placement(&form), None);
+        form.pins.push_str("\ngpu_topology = split");
+        assert_eq!(super::requested_placement(&form), Some("split"));
+    }
+
     use super::{
         WINDOW_HEIGHT, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH, WINDOW_WIDTH, resolve_window_placement,
         should_use_x11,

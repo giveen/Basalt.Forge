@@ -479,7 +479,6 @@ impl Forge {
                         .flex_wrap()
                         .gap(px(6.))
                         .children(cards.iter().enumerate().map(|(index, gpu)| {
-                            let index = gpu["index"].as_u64().map(|n|n as usize).unwrap_or(index);
                             let name = crate::install::gpu_label(gpu);
                             let mark = if device == Some(index) { "✓ " } else { "" };
                             choice_chip(
