@@ -77,6 +77,32 @@ fn detail(text: impl Into<SharedString>) -> Div {
         .line_height(px(20.))
 }
 
+fn multi_gpu_summary(gpus: &[serde_json::Value]) -> (String, String) {
+    let mut summary = format!("{} GPUs detected", gpus.len());
+    let total = gpus.iter().try_fold(0_u64, |sum, gpu| {
+        sum.checked_add(gpu["vram_mib"].as_u64().filter(|&mib| mib > 0)?)
+    });
+    if let Some(mib) = total {
+        summary.push_str(&format!(
+            "   ·   {:.1} GiB combined VRAM",
+            mib as f64 / 1024.
+        ));
+    }
+    let names = gpus
+        .iter()
+        .map(|gpu| {
+            let name = gpu["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("GPU");
+            name.strip_prefix("NVIDIA GeForce ").unwrap_or(name)
+        })
+        .collect::<Vec<_>>()
+        .join(" + ");
+    (summary, names)
+}
+
 impl Forge {
     pub fn open_guide(&mut self, topic: &str, w: &mut Window, cx: &mut Context<Self>) {
         self.s.guide_search = topic.to_owned();
@@ -262,17 +288,31 @@ impl Forge {
                         .child(section_title("Multiple GPUs", "").flex_1())
                         .child(self.guide_link(cx, "placement", "GPU placement")),
                 );
-                if let Some(reads) = hw["peer_reads"].as_array().filter(|v| !v.is_empty()) {
+                let (summary, names) = multi_gpu_summary(gpus);
+                placement = placement
+                    .child(detail(summary).text_color(rgb(GREEN)))
+                    .child(detail(names));
+                if let Some(supported) = hw["uniform_peer_reads"].as_bool() {
+                    placement = placement.child(if supported {
+                        detail("Direct P2P reads supported").text_color(rgb(GREEN))
+                    } else {
+                        detail("Direct P2P reads unavailable").text_color(rgb(AMBER))
+                    });
+                } else if let Some(reads) = hw["peer_reads"].as_array().filter(|v| !v.is_empty()) {
                     placement = placement
-                        .child(detail("Direct peer reads reported by NVIDIA"))
+                        .child(detail("Direct P2P reads reported by NVIDIA"))
                         .children(
                             reads
                                 .iter()
                                 .filter_map(|v| v.as_str())
                                 .map(|s| detail(s.to_owned())),
                         );
+                } else {
+                    placement = placement.child(detail("Direct P2P read support unknown"));
                 }
-                page=page.child(placement.child(detail("Direct peer access and Basalt placement are separate capabilities. Use Preview plan to check a pack or Quick comparison to measure peer mode.")));
+                page = page.child(placement.child(detail(
+                    "Basalt can use multiple GPUs without direct P2P reads. Use Preview plan to check placement for your model and settings.",
+                )));
             }
             page = page.child(
                 panel()
@@ -348,7 +388,20 @@ impl Forge {
 
 #[cfg(test)]
 mod tests {
-    use super::{TOPICS, matches_topic};
+    use super::{TOPICS, matches_topic, multi_gpu_summary};
+    #[test]
+    fn multi_gpu_summary_requires_all_memory_sizes() {
+        let mut gpus = [
+            serde_json::json!({"name":"NVIDIA GeForce RTX 5090","vram_mib":32768}),
+            serde_json::json!({"name":"NVIDIA GeForce RTX 5060 Ti","vram_mib":8192}),
+        ];
+        let (summary, names) = multi_gpu_summary(&gpus);
+        assert_eq!(summary, "2 GPUs detected   ·   40.0 GiB combined VRAM");
+        assert_eq!(names, "RTX 5090 + RTX 5060 Ti");
+        gpus[1]["vram_mib"] = 0.into();
+        assert_eq!(multi_gpu_summary(&gpus).0, "2 GPUs detected");
+    }
+
     #[test]
     fn guide_search_supports_words_from_titles_and_body() {
         assert!(matches_topic("GPU placement", "Choose a peer", "PEER  gpu"));
