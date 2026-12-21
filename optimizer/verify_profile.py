@@ -15,6 +15,7 @@ import zlib
 from pathlib import Path
 from typing import Any
 
+from tools.optimize import diagnostics
 from tools.optimize.drivers import failure_detail, _classify_failure, _free_port, _kill_pg, _spawn_server, decode_rate, watch_forge
 
 PROMPTS: tuple[tuple[str, str], ...] = (
@@ -173,9 +174,17 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--basalt-root", required=True)
     ap.add_argument("--config", required=True)
+    ap.add_argument("--log-dir")
     ap.add_argument("--max-tokens", type=int, default=MAX_TOKENS)
     ap.add_argument("--load-timeout", type=float, default=LOAD_TIMEOUT_S)
     args = ap.parse_args(argv)
+    with diagnostics.session(args.log_dir, mode="verify", cap=args.max_tokens):
+        code = _verify(args)
+        diagnostics.event("exit", code=code)
+        return code
+
+
+def _verify(args):
 
     def _stop(signum: int, _frame: Any) -> None:
         raise SystemExit(128 + signum)
@@ -226,19 +235,22 @@ def main(argv: list[str] | None = None) -> int:
             status = _classify_failure(proc.returncode or 1, err_txt)
             raise RuntimeError(f"server failed to start ({status}): {last or 'no output'}") from None
         model_id = _model_id(port)
+        diagnostics.event("verify_ready", vision=vision)
         _warmup(port, model_id)
-        prompts = [
-            _stream_prompt(port, model_id, name, prompt, max_tokens=args.max_tokens)
-            for name, prompt in PROMPTS
-        ]
+        prompts = []
+        for name, prompt in PROMPTS:
+            prompts.append(_stream_prompt(port, model_id, name, prompt, max_tokens=args.max_tokens))
+            diagnostics.event("verify_prompt", **prompts[-1])
         if vision:
             try:
                 prompts.append(_stream_prompt(port, model_id, "Image", _image_prompt(), max_tokens=args.max_tokens))
+                diagnostics.event("verify_prompt", **prompts[-1])
             except (RuntimeError, OSError, http.client.HTTPException) as exc:
                 raise RuntimeError(f"Image check failed: {exc}") from exc
         print(json.dumps({"ok": True, "model": model_id, "prompts": prompts}))
         return 0
     except Exception as exc:
+        diagnostics.event("verify_failure", error_type=type(exc).__name__)
         print(json.dumps({"ok": False, "error": str(exc)}))
         return 1
     finally:

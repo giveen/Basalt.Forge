@@ -5,6 +5,7 @@ import json
 import os
 import platform
 import re
+import struct
 import subprocess
 import sys
 import tomllib
@@ -633,6 +634,25 @@ def _lookup_models_json_max_context(repo_root: Path, model_name: str) -> int:
     return 0
 
 
+def _has_vision(names, kv):
+    arch = kv.get("general.architecture", "")
+    return (f"{arch}.vision.block_count" in kv
+            or any(k in n for n in names for k in ("vision", "mmproj")))
+
+
+def scan_vision(path: str) -> bool | None:
+    """Inspect the section index and bounded metadata only, without probing a GPU."""
+    try:
+        mf = ModelFile(path)
+        if mf.section("meta")[1] > (16 << 20):
+            return None
+        meta = json.loads(mf.read("meta"))
+        kv = meta.get("gguf_kv")
+        return _has_vision(mf.names(), kv) if isinstance(kv, dict) else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, struct.error, OverflowError):
+        return None
+
+
 def _probe_pack(model_path: Path) -> PackInfo:
     info = PackInfo(path=str(model_path))
     mf = ModelFile(str(model_path))
@@ -647,8 +667,7 @@ def _probe_pack(model_path: Path) -> PackInfo:
         info.context_source = "pack"
     names = set(mf.names())
     info.has_ple = arch in ("qwen4exp", "deepseek41", "hy4flash") or any(k in n for n in names for k in ("ple", "ngram", "engram"))
-    info.has_vision = (f"{arch}.vision.block_count" in kv
-                       or any(k in n for n in names for k in ("vision", "mmproj")))
+    info.has_vision = _has_vision(names, kv)
     info.has_mtp = bool({"mtp/dense", "mtp/experts"} & names)
     info.has_dflash2 = "dflash2" in names
     info.has_dmtp = "dmtp" in names

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from . import diagnostics
 from .baselines import community_source, comparable_reference, match_baseline
 from .doe import (
     ARRAYS,
@@ -49,6 +50,7 @@ from .report import (
     build_result_view,
     describe_selection,
     format_terminal_report,
+    profile_candidates,
     select_picks,
     select_retry_targets,
     write_basalt_config,
@@ -253,6 +255,9 @@ def _build_anchor(
     for f in factors:
         if f.name in pins:
             anchor[f.name] = pins[f.name]
+        elif (f.name == "gpu_topology" and "single" in f.levels
+              and (mode_plan(probe, "single").get("memory") or {}).get("verdict") == "fits"):
+            anchor[f.name] = "single"
         elif (f.name, f.levels[0]) in (("pool_affinity", "default"), ("draft_experts", "auto")):
             # Omission lets Basalt adapt worker counts and draft slots to the machine.
             anchor[f.name] = f.levels[0]
@@ -389,6 +394,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-fit-prune", action="store_true")
     ap.add_argument("--no-vision", action="store_true", help="Disable vision and media caching for new profiles. A saved comparison profile keeps its own settings.")
     ap.add_argument("--out", default="")
+    ap.add_argument("--advanced-logging", action="store_true", help="Record diagnostics in forge.log under --out or --resume")
+    ap.add_argument("--forge-version", default="standalone", help=argparse.SUPPRESS)
     ap.add_argument("--resume", default="")
     ap.add_argument("--retry-flagged", action="store_true",
                     help="Re-measure only trials with measurement warnings in the existing ledger")
@@ -566,6 +573,7 @@ def _quick_plan(anchor, design, probe, uc, baseline, args):
         choices = [control, *(c for c in choices if c != control)]
     reference = None
     if (args.use_case == "auto" and uc.fixtures == "conv" and not args.max_runs and choices
+            and choices[0].get("gpu_topology", "single") == anchor.get("gpu_topology", "single")
             and choices[0].get("spec") == anchor.get("spec")):
         reference = _auto_reference(choices[0], baseline, probe)
         if reference:
@@ -576,6 +584,20 @@ def _quick_plan(anchor, design, probe, uc, baseline, args):
 def main(argv: list[str] | None = None) -> int:
     ap = _build_parser()
     a = ap.parse_args(argv)
+    if a.advanced_logging and not (a.out or a.resume):
+        ap.error("Advanced logging needs --out or --resume.")
+    folder = (a.resume or a.out) if a.advanced_logging else None
+    with diagnostics.session(folder, forge=a.forge_version,
+            mode="instant" if a.instant_config else "plan" if a.plan_only else "run",
+            resume=bool(a.resume), goal=a.use_case, workload=a.workload, quick=a.quick,
+            reps=a.reps, parallel=a.parallel, timeout_s=a.timeout, max_ctx=a.max_ctx,
+            max_runs=a.max_runs, reuse=a.reuse_measurements, vision_off=a.no_vision):
+        code = _execute(ap, a)
+        diagnostics.event("exit", code=code)
+        return code
+
+
+def _execute(ap, a):
     if a.isolate and (a.compare_config or a.instant_config or a.max_runs == 1 or a.use_case == "all"):
         ap.error("Controlled comparisons require a single goal, two trials and no saved comparison.")
     if a.workload != "auto":
@@ -632,6 +654,7 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("Choose a different output path to preserve the comparison profile.")
     factor_overrides = _parse_kv_pairs(a.factor)
     probe = probe_system(model_path, engine_bin, bench_bin, device_bin, repo_root)
+    diagnostics.hardware(probe)
     baseline = match_baseline(probe, community_dir, gpu_mode_filter=str(pins.get("gpu_topology", "")))
 
     if a.instant_config:
@@ -673,6 +696,7 @@ def main(argv: list[str] | None = None) -> int:
         publish_errors = []
         out_p = _publish_config(engine_bin, a.instant_config, inst_cfg, str(Path(model_path).resolve()), probe, a.serve_port, publish_errors)
         valid = out_p is not None
+        diagnostics.event("instant", valid=valid, config=diagnostics.settings(inst_cfg))
         if a.json:
             print(json.dumps({"config_path": str(out_p) if valid else None, "config": inst_cfg, "valid": valid,
                               **({"error": publish_errors[0]} if publish_errors else {})}, indent=2))
@@ -758,8 +782,12 @@ def main(argv: list[str] | None = None) -> int:
     if not a.reps and (a.isolate or a.workload == "coding" or a.use_case in ("agents", "multi-user")):
         reps = 3
 
+    legacy_agents = False
+
     def workload(name):
         spec = USE_CASES[name]
+        if name == "agents" and legacy_agents:
+            spec = replace(spec, gen_tokens=256)
         if a.workload == "coding":
             return replace(spec, driver="server", fixtures="coding")
         if a.workload != "auto":
@@ -837,6 +865,7 @@ def main(argv: list[str] | None = None) -> int:
             "candidates": preview_candidates,
             "factors": factor_plan,
         }
+        diagnostics.event("plan", anchor=diagnostics.settings(anchor), trials=planned, reps=reps)
         if a.json:
             print(json.dumps(plan_doc, indent=2))
         else:
@@ -881,6 +910,9 @@ def main(argv: list[str] | None = None) -> int:
     # Without a complete machine and model identity only deduplicate this invocation.
     fingerprint = cache.fingerprint or str(time.time_ns())
     previous = ledger.all_results()
+    # Keep retries comparable with already scored trials in pre-change ledgers.
+    legacy_agents = any(t.get("use_case") == "agents" and t.get("status") == "OK"
+                        and t.get("gen_tokens", 256) == 256 for t in previous)
     offset = max((int(t["trial_id"][1:]) for t in previous
                   if re.fullmatch(r"t[0-9]+", str(t.get("trial_id", "")))), default=0)
     all_trials: list[dict[str, Any]] = []
@@ -893,7 +925,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def context_for(uc: Any) -> dict[str, Any]:
         return {
-            "measurement_version": 2,
+            "measurement_version": 3 if uc.name == "agents" and not legacy_agents else 2,
             "fingerprint": fingerprint,
             "workload": asdict(uc),
             "model": resolved_model,
@@ -919,7 +951,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def refresh_picks(uc: Any) -> None:
         current = [row for row in ledger.all_results() if row.get("use_case") == uc.name]
-        view = build_result_view(current, uc.objective, use_case=uc.name)
+        view = build_result_view(current, uc.objective, use_case=uc.name, probe=probe)
         ledger.record_picks(uc.name, uc.objective, view["picks"])
 
     def execute_cfg(cfg: dict[str, Any], uc: Any, context: dict[str, Any], *,
@@ -965,8 +997,13 @@ def main(argv: list[str] | None = None) -> int:
             retry_reason = f"Re-measuring {existing['trial_id']} as {tid}. {first_note}"
             print(retry_reason, file=sys.stderr, flush=True)
 
+        fit_verdict = None
         if fit_cache is not None and not retrying:
             fv = fit_cache.check(cfg)
+            fit_verdict = fv.verdict
+            diagnostics.event("fit", trial=tid, config=diagnostics.settings(cfg), ok=fv.ok,
+                              verdict=fv.verdict, free_vram_min_mib=fv.free_vram_min_mib,
+                              experts_on_gpu_share=fv.experts_on_gpu_share, host_ram_mib=fv.host_ram_mib)
             if not fv.ok:
                 rec = {
                     "trial_id": tid,
@@ -989,6 +1026,8 @@ def main(argv: list[str] | None = None) -> int:
 
         retry_field = f" retry={quote(retry_reason, safe='')}" if retry_reason else ""
         ledger.record_pending(tid, ckey, cfg, retry_reason)
+        diagnostics.event("trial_start", trial=tid, goal=uc.name, reps=reps, retry=bool(retry_reason),
+                          config=diagnostics.settings(cfg))
         if res is not None:
             print(f"Reusing a matching measurement for {tid}.", file=sys.stderr)
         elif uc.driver == "server":
@@ -1012,6 +1051,8 @@ def main(argv: list[str] | None = None) -> int:
         if not res.get("cached") and not res.get("anomalies") and not a.isolate:
             cache.put(ckey, uc, res)
         rec = {"trial_id": tid, "config_key": ckey, "config": cfg, "use_case": uc.name, **res}
+        if fit_verdict:
+            rec["fit_verdict"] = fit_verdict
         if retry_reason:
             rec["retry_reason"] = retry_reason
         ledger.record_result(rec)
@@ -1039,7 +1080,8 @@ def main(argv: list[str] | None = None) -> int:
             engine_bin=engine_bin, model_path=resolved_model,
             metric_key=uc_final.objective, ceiling_info=ceiling_info,
         )
-        picks = select_picks(final_trials, metric_key=uc_final.objective)
+        eligible, gpu_note = profile_candidates(final_trials, probe, uc_final.objective)
+        picks = select_picks(eligible, metric_key=uc_final.objective)
         best = picks.get("balanced") or picks.get("fastest")
         reason = "Highest measured throughput among eligible profiles."
         mc_pick = picks.get("max_context")
@@ -1065,7 +1107,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg_path: Path | None = None
         recommendation = None
         publish_errors = []
-        if a.isolate and best:
+        if a.isolate and best and not gpu_note:
             pair = [t for t in final_trials if t["status"] == "OK"]
             if len(pair) == 2:
                 first, second = pair
@@ -1080,6 +1122,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 reason += " Only one configuration passed. No speed comparison is available."
         if best:
+            if gpu_note:
+                reason += " " + gpu_note
             cfg_path = _publish_config(engine_bin, a.config_out or (out_dir / "basalt_config.json"),
                                        best["config"], resolved_model, probe, a.serve_port, publish_errors)
             if cfg_path:
@@ -1089,13 +1133,17 @@ def main(argv: list[str] | None = None) -> int:
                     recommendation["reason"] += (
                         f" The separate fit probe reached {ceiling:,} tokens. Only benchmark trials "
                         f"can set the saved limit of {best['context']:,} tokens.")
-                recommendation["pick"] = "max_context" if best is mc_pick else "balanced"
+                longest = select_picks(final_trials, uc_final.objective)["max_context"]
+                recommendation["pick"] = "max_context" if best is longest else "balanced"
+        if recommendation:
+            diagnostics.event("selection", **recommendation)
         views = {
-            name: build_result_view(rows, objective_for(name), use_case=name)
+            name: build_result_view(rows, objective_for(name), use_case=name, probe=probe)
             for name, rows in trials_by_uc.items()
         }
         views[uc_final.name] = build_result_view(
-            final_trials, uc_final.objective, recommendation, use_case=uc_final.name,
+            final_trials, uc_final.objective, recommendation, probe=probe,
+            use_case="auto" if a.use_case == "auto" else uc_final.name,
         )
         html_path = Path(a.html) if a.html else (out_dir / "report.html")
         write_html_report(html_path, probe, baseline, final_trials, effects_last,
@@ -1313,7 +1361,8 @@ def main(argv: list[str] | None = None) -> int:
 
         do_ceil = a.probe_ceiling if a.probe_ceiling is not None else (uc.probe_ceiling and not a.no_probe_ceiling)
         if do_ceil and uc.driver == "bench" and not a.isolate and not _host_memory_failed(uc_trials):
-            picks = select_picks(uc_trials, metric_key=metric_key)
+            eligible, _ = profile_candidates(uc_trials, probe, metric_key)
+            picks = select_picks(eligible, metric_key=metric_key)
             if picks.get("max_context"):
                 ceiling_info = probe_context_ceiling(
                     bench_bin, resolved_model,

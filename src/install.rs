@@ -209,6 +209,38 @@ fn configure_command(_cmd: &mut Command) {
     }
 }
 
+pub fn scan_vision(
+    report: &InstallReport,
+    packs: &mut [crate::models::ModelPack],
+) -> std::io::Result<()> {
+    use std::process::Stdio;
+    if packs.is_empty() {
+        return Ok(());
+    }
+    let mut cmd = Command::new(&report.python);
+    configure_command(&mut cmd);
+    let mut child = cmd
+        .arg(crate::builtin_optimizer::script_path(&report.optimizer))
+        .arg("--scan-vision")
+        .arg("--basalt-root")
+        .arg(&report.root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let paths: Vec<_> = packs.iter().map(|p| &p.path).collect();
+    let sent = serde_json::to_writer(child.stdin.take().unwrap(), &paths);
+    let output = child.wait_with_output()?;
+    sent?;
+    let flags: Vec<Option<bool>> = serde_json::from_slice(&output.stdout)?;
+    if !output.status.success() || flags.len() != packs.len() {
+        return Err(std::io::Error::other("Incomplete model metadata"));
+    }
+    for (pack, flag) in packs.iter_mut().zip(flags) {
+        pack.has_vision = flag;
+    }
+    Ok(())
+}
+
 fn is_text_file_busy(error: &std::io::Error) -> bool {
     #[cfg(unix)]
     {

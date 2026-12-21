@@ -10,7 +10,7 @@ from typing import Any
 from .baselines import BaselineSummary
 from .doe import MainEffect, MorrisEffect, pareto_frontier
 from .factors import config_to_basalt_config, config_to_server_flags
-from .probe import ProbeResult, context_limits
+from .probe import ProbeResult, context_limits, mode_plan
 
 
 def _serve_cmd(engine_bin: str, model_path: str, cfg: dict[str, Any], probe: ProbeResult) -> str:
@@ -23,22 +23,72 @@ def _config_signature(trial: dict[str, Any]) -> str | None:
     return json.dumps(cfg, sort_keys=True, separators=(",", ":")) if isinstance(cfg, dict) else None
 
 
+def _successful_trials(trials, metric_key):
+    ok = [(t, _config_signature(t)) for t in trials
+          if t.get("status") == "OK" and float(t.get(metric_key, 0) or 0) > 0]
+    clean = {sig for t, sig in ok if not t.get("anomalies") and sig is not None}
+    return [t for t, sig in ok if not t.get("anomalies") or sig is None or sig not in clean]
+
+
+def _gpu_preference(ok, probe, metric_key):
+    """Apply the GPU preference before either speed or context can select a profile."""
+    single, multi = [], []
+    for t in ok:
+        mode = (t.get("config") or {}).get("gpu_topology", "single")
+        (single if mode == "single" else multi).append(t)
+    if not single or not multi:
+        return ok, ""
+
+    def rate(t):
+        return float(t[metric_key])
+
+    base = max(single, key=rate)
+    # The trial plan includes its actual context, KV and reserve settings.
+    # Older ledgers and runs without fit pruning only have the initial probe.
+    verdict = base.get("fit_verdict")
+    if not verdict or verdict == "unknown":
+        memory = mode_plan(probe, "single").get("memory") or {}
+        resident = context_limits(probe, base.get("config") or {}).get("fits") or 0
+        verdict = "fits" if 0 < (base.get("context") or 0) <= resident else memory.get("verdict")
+    if verdict != "fits":
+        return ok, ""
+
+    # A noisy result is insufficient evidence to occupy an additional card.
+    winners = [t for t in multi if not t.get("anomalies") and not base.get("anomalies")
+               and rate(t) > rate(base) * 1.03]
+    other = max(winners or multi, key=rate)
+    delta = (rate(other) / rate(base) - 1) * 100
+    unit = "total t/s" if metric_key == "agg_tps" else "decode t/s"
+    note = (f"One GPU measured {rate(base):,.2f} {unit}. "
+            f"{other['config']['gpu_topology'].capitalize()} measured {rate(other):,.2f} {unit} ({delta:+.2f}%). ")
+    if winners:
+        note += "The gain exceeds the 3% threshold for using additional GPUs."
+    elif base.get("anomalies") or other.get("anomalies"):
+        note += "Kept one GPU because the measurements were flagged. Repeat the comparison to confirm the difference."
+    else:
+        note += "Kept one GPU because the gain did not exceed 3%."
+    return single + winners, note
+
+
+def profile_candidates(trials, probe, metric_key):
+    return _gpu_preference(_successful_trials(trials, metric_key), probe, metric_key)
+
+
 def select_picks(
     trials: list[dict[str, Any]],
     metric_key: str = "tg_tps",
     balanced_ctx_floor: int = 8192,
+    *, probe: ProbeResult | None = None,
 ) -> dict[str, dict[str, Any] | None]:
-    ok = [(t, _config_signature(t)) for t in trials
-          if t.get("status") == "OK" and float(t.get(metric_key, 0) or 0) > 0]
-    clean = {sig for t, sig in ok if not t.get("anomalies") and sig is not None}
-    ok = [t for t, sig in ok
-          if not t.get("anomalies") or sig is None or sig not in clean]
+    ok = _successful_trials(trials, metric_key)
     if not ok:
         return {"fastest": None, "balanced": None, "max_context": None}
 
     fastest = max(ok, key=lambda t: float(t.get(metric_key, 0) or 0))
-    bal_pool = [t for t in ok if int(t.get("context", 0) or 0) >= balanced_ctx_floor]
-    balanced = max(bal_pool, key=lambda t: float(t.get(metric_key, 0) or 0)) if bal_pool else fastest
+    # Fastest and longest are observations. Balanced follows the profile policy.
+    eligible = _gpu_preference(ok, probe, metric_key)[0] if probe else ok
+    bal_pool = [t for t in eligible if int(t.get("context", 0) or 0) >= balanced_ctx_floor]
+    balanced = max(bal_pool or eligible, key=lambda t: float(t[metric_key]))
     max_ctx = max(ok, key=lambda t: (int(t.get("context", 0) or 0), float(t.get(metric_key, 0) or 0)))
     return {"fastest": fastest, "balanced": balanced, "max_context": max_ctx}
 
@@ -137,8 +187,16 @@ def trial_notes(trial: dict[str, Any]) -> list[dict[str, Any]]:
         if "finish_gap_ms" in wave:
             detail = (f" {wave['tokens']:,} tokens in {wave['wall_s']:.2f} s. "
                       f"First and last streams finished {wave['finish_gap_ms']:,.1f} ms apart.")
+        if "decode_overlap_ms" in wave:
+            detail += f" First tokens arrived {wave['first_token_gap_ms']:,.1f} ms apart."
+            if wave["decode_overlap_ms"] > 0:
+                detail += f" All streams overlapped for {wave['decode_overlap_ms']:,.1f} ms after first tokens."
+            else:
+                detail += " One stream finished before all streams received their first token."
         add(f"{phase} · {wave['agg_tps']:.1f} total t/s, {wave['tg_tps']:.1f} t/s per stream, "
             f"{wave['ttft_ms']:.1f} ms to first token, cache hit {hit}.{detail}")
+    if trial.get("warmup_note"):
+        add(trial["warmup_note"])
     if trial.get("pp_by_depth"):
         add("Prefill " + ", ".join(f"at {int(depth):,} tokens {speed:,.2f} t/s"
                                     for depth, speed in trial["pp_by_depth"].items()))
@@ -156,9 +214,10 @@ def build_result_view(
     *,
     use_case: str = "",
     single_context: bool | None = None,
+    probe: ProbeResult | None = None,
 ) -> dict[str, Any]:
     """Build the picks, labels, warnings and notes shared by HTML and Forge."""
-    picks = select_picks(trials, metric_key=metric_key)
+    picks = select_picks(trials, metric_key=metric_key, probe=probe)
     if single_context is None:
         contexts = {int(t.get("context") or 0) for t in trials
                     if t.get("status") == "OK" and float(t.get(metric_key, 0) or 0) > 0}
@@ -219,12 +278,25 @@ def describe_selection(best, probe, baseline, reason):
     limits = context_limits(probe, cfg)
     selected = best["context"]
     resident, startup = limits.get("fits"), limits.get("starts")
+    plan = mode_plan(probe, cfg.get("gpu_topology", "single"))
+    cards = (plan.get("memory") or {}).get("cards") or []
+    readings = [f"GPU {card['device']} had {card['free'] / (1 << 30):.2f} GiB free"
+                for card in cards if "device" in card and isinstance(card.get("free"), int)]
+    memory_note = None
+    if readings:
+        memory_note = (", ".join(readings) + " when Basalt estimated capacity. "
+                       "Other GPU activity can change these estimates between runs.")
+        if probe.pack.has_vision:
+            memory_note += " Forge requests this estimate before applying the profile’s Vision setting."
     issues = list(best.get("anomalies", []))
     if best.get("spill_bytes"):
         issues.append("Experts already use disk at startup. Disk speed and file caching can change the result.")
     elif best.get("ram_experts_mib"):
         issues.append(f"Basalt placed {best['ram_experts_mib'] / 1024:.1f} GiB of experts in system RAM at startup. "
                       "Memory bandwidth and longer conversations can affect speed.")
+    elif resident == 0 and (plan.get("memory") or {}).get("verdict") == "ram":
+        issues.append("Basalt expects experts to stream from system RAM even at short contexts. "
+                      "Memory bandwidth and other workloads can affect speed.")
     elif resident is not None and selected > resident:
         issues.append("The selected context may move experts into system RAM as it fills.")
     if startup is not None and selected > startup:
@@ -232,10 +304,13 @@ def describe_selection(best, probe, baseline, reason):
     if best.get("community_target_met"):
         reason = "Native context reached at least 85% of matching community conversation and 16K prefill speeds."
     confidence = "Medium"
+    if best.get("warmup_note"):
+        reason += " " + best["warmup_note"]
     if issues:
         confidence = "Low"
-    elif best.get("valid_reps", 0) >= 3 or (best.get("community_target_met") and baseline.top_matches
-                                          and baseline.top_matches[0].confidence == "high"):
+    elif not best.get("warmup_note") and (best.get("valid_reps", 0) >= 3 or (
+            best.get("community_target_met") and baseline.top_matches
+            and baseline.top_matches[0].confidence == "high")):
         confidence = "High"
     if best.get("cached"):
         reason += " Reused a recent matching measurement."
@@ -255,7 +330,7 @@ def describe_selection(best, probe, baseline, reason):
     vision = f" · Vision {cfg.get('vision', 'off')}" if probe.pack.has_vision or cfg.get("vision") else ""
     return dict(reason=f"{best['trial_id']} · {topology} GPU · {cfg.get('kv', 'default')} KV{spec}{vision}. {reason}",
                 reference=best.get("reference"), trial_id=best["trial_id"],
-                confidence=confidence, anomalies=issues, cached=bool(best.get("cached")),
+                confidence=confidence, anomalies=issues, cached=bool(best.get("cached")), memory_note=memory_note,
                 resident_context=resident, startup_context=startup, selected_context=selected)
 
 
@@ -274,12 +349,12 @@ def format_terminal_report(
 ) -> str:
     lines: list[str] = []
     hw = probe.hardware
-    gpu_str = ", ".join(f"GPU{g.index} {g.name} ({g.vram_mib // 1024} GiB)" for g in hw.gpus)
+    gpu_str = ", ".join(f"GPU{g.index} {g.name} ({g.vram_mib / 1024:.0f} GiB)" for g in hw.gpus)
     lines.append(f"=== basalt-optimize: {probe.pack.model or probe.pack.arch} ({probe.pack.quant or 'unknown'}) ===")
     max_ctx_lbl = f"{probe.pack.context_length} ({probe.pack.context_source})" if probe.pack.context_length else "unknown"
     prof = probe.profile
     lines.append(
-        f"Hardware: {hw.cpu_name} ({hw.cpu_cores} cores) | RAM {hw.ram_total_mib // 1024} GiB ({hw.ram_gbps:.1f} GB/s, {prof.ram_tier}) | "
+        f"Hardware: {hw.cpu_name} ({hw.cpu_cores} cores) | RAM {hw.ram_total_mib / 1024:.0f} GiB ({hw.ram_gbps:.1f} GB/s, {prof.ram_tier}) | "
         f"{gpu_str} (vram={prof.vram_tier}, main=GPU{prof.main_gpu}) | max_ctx={max_ctx_lbl}"
     )
 
@@ -287,7 +362,7 @@ def format_terminal_report(
     ok_count = sum(1 for t in trials if t.get("status") == "OK")
     lines.append(f"\nRESULTS: {ok_count}/{len(trials)} configs succeeded")
 
-    picks = select_picks(trials, metric_key=metric_key)
+    picks = select_picks(trials, metric_key=metric_key, probe=probe)
     for label, key in (("FASTEST", "fastest"), ("BALANCED", "balanced"), ("MAX CONTEXT", "max_context")):
         t = picks.get(key)
         if not t:
@@ -365,6 +440,8 @@ def _speed_charts(trials, selected_id, metric_key, labels=None):
         peak, fastest = rows[0]
         unit = "Total throughput" if metric == "agg_tps" else "Decode speed"
         goal_label = goal_labels.get(goal, goal)
+        if goal == "single" and labels.get("goal") == GOAL_LABELS["auto"]:
+            goal_label = labels["goal"]
         workload_label = fixture_labels.get(workload, workload)
         heading = " · ".join(filter(None, [unit, goal_label, workload_label]))
         bars = []
@@ -406,7 +483,7 @@ def write_html_report(
 ) -> Path:
     p = Path(out_path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    view = view or build_result_view(trials, metric_key, recommendation)
+    view = view or build_result_view(trials, metric_key, recommendation, probe=probe)
     labels = view.get("labels") or {}
     fixture_labels = labels.get("fixtures") or FIXTURE_LABELS
     goal_labels = labels.get("goals") or GOAL_LABELS
@@ -435,6 +512,9 @@ def write_html_report(
 
     show_aggregate = metric_key == "agg_tps" or any(t.get("agg_tps") for t in trials)
     aggregate_heading = "<th>Total t/s</th>" if show_aggregate else ""
+    optional_metrics = [(key, title) for key, title in (("pp_tps", "Prefill t/s"), ("ttft_ms", "TTFT ms"))
+                        if any(measurement(t, key) != "—" for t in trials)]
+    metric_headings = "".join(f"<th>{title}</th>" for _, title in optional_metrics)
     rows_html = []
     selected_id = (recommendation or {}).get("trial_id")
     selected = None
@@ -477,14 +557,13 @@ def write_html_report(
             details.append(f"<details><summary>{tid} · Measurements and notes</summary><ul>{items}</ul></details>")
         warn_html = "".join(f'<div class="warn">{html.escape(str(text))}</div>' for text in warnings)
         marker = ' class="saved"' if saved else ''
+        metrics = "".join(f"<td>{measurement(t, key)}</td>" for key, _ in optional_metrics)
         rows_html.append(
             f"<tr{marker}><td>{tid}{' · Saved' if saved else ''}{warn_html}</td>"
             f"<td>{html.escape(status)}</td><td>{source}</td>"
             f"<td>{html.escape(fixtures)}</td>"
             f"<td>{measurement(t, 'tg_tps')}</td>"
-            f"{aggregate_cell}"
-            f"<td>{measurement(t, 'pp_tps')}</td>"
-            f"<td>{measurement(t, 'ttft_ms')}</td>"
+            f"{aggregate_cell}{metrics}"
             f"<td>{int(t.get('context', 0) or 0):,}</td>"
             f"{disk_cell}<td>{html.escape(brief)}<details><summary>Full settings</summary><pre>{cfg}</pre></details></td></tr>"
         )
@@ -527,6 +606,8 @@ def write_html_report(
             selection += f"<p>Estimated context with experts in GPU memory · {resident:,} tokens</p>"
         if r.get("startup_context"):
             selection += f"<p>Estimated startup limit · {r['startup_context']:,} tokens</p>"
+        if r.get("memory_note"):
+            selection += f"<p>{html.escape(r['memory_note'])}</p>"
         selection += "".join(f'<p class="warn">{html.escape(note)}</p>' for note in r["anomalies"])
     pick_parts = []
     pick_labels = labels.get("picks") or PICK_LABELS
@@ -580,13 +661,14 @@ svg {{ max-width:100%; height:auto }}
 <body>
 <header>BASALT FORGE &nbsp; / &nbsp; BENCHMARK REPORT</header>
 <h1>{html.escape(probe.pack.model or probe.pack.arch)} · {html.escape(probe.pack.quant)}</h1>
+{('<p>Goal: ' + html.escape(labels['goal']) + '</p>') if labels.get('goal') else ''}
 <p>{html.escape(" + ".join(g.name for g in probe.hardware.gpus))} · {html.escape(probe.hardware.cpu_name)} · RAM: {probe.hardware.ram_total_mib / 1024:.0f} GiB</p>
 <section>{selection}</section>
 {picks_html}
 {_speed_charts(trials, selected_id, metric_key, labels)}
 <h2>Trial comparison ({len(trials)})</h2>
 <div class="scroll" tabindex="0" aria-label="Trial comparison"><table>
-<thead><tr><th>Trial</th><th>Status</th><th>Source</th><th>Workload</th><th>Decode / stream t/s</th>{aggregate_heading}<th>Prefill t/s</th><th>TTFT ms</th><th>Context</th>{spill_heading}<th>Settings</th></tr></thead>
+<thead><tr><th>Trial</th><th>Status</th><th>Source</th><th>Workload</th><th>Decode / stream t/s</th>{aggregate_heading}{metric_headings}<th>Context</th>{spill_heading}<th>Settings</th></tr></thead>
 <tbody>{"".join(rows_html)}</tbody>
 </table></div>
 {"".join(details)}

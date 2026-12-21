@@ -366,6 +366,44 @@ class QuickComparisonTests(unittest.TestCase):
         opts.pin, opts.factor = [], ["max_context=16384,32768"]
         self.assertEqual(size(), 16384)
 
+    def test_vision_scan_handles_metadata_sections_and_unreadable_packs(self):
+        from tools.optimize.probe import scan_vision
+        with patch("tools.optimize.probe.ModelFile") as reader:
+            pack = reader.return_value
+            pack.section.return_value = (4096, 100)
+            pack.names.return_value = ["meta", "dense"]
+            pack.read.return_value = b'{"gguf_kv":{"general.architecture":"mistral5"}}'
+            self.assertIs(scan_vision("text"), False)
+            pack.names.return_value = ["meta", "mmproj"]
+            self.assertIs(scan_vision("image"), True)
+            pack.names.return_value = ["meta"]
+            pack.read.return_value = b'{"gguf_kv":{"general.architecture":"mistral5","mistral5.vision.block_count":32}}'
+            self.assertIs(scan_vision("integrated"), True)
+            pack.read.return_value = b'{'
+            self.assertIsNone(scan_vision("corrupt"))
+            pack.read.return_value = b'{}'
+            self.assertIsNone(scan_vision("unknown"))
+            pack.read.reset_mock()
+            pack.section.return_value = (4096, 17 << 20)
+            self.assertIsNone(scan_vision("oversized"))
+            pack.read.assert_not_called()
+            reader.side_effect = OSError()
+            self.assertIsNone(scan_vision("missing"))
+
+    def test_capacity_readings_follow_selected_topology(self):
+        p = make_probe()
+        p.pack.has_vision = True
+        p.mode_plans["peer"] = {"memory": {"cards": [
+            {"device": 0, "free": 16 << 30}, {"device": 1, "free": 7 << 30}]}}
+        row = trial("t1", config={"gpu_topology": "peer"})
+        baseline = BaselineSummary("model", 0)
+        note = cli.describe_selection(row, p, baseline, "")["memory_note"]
+        self.assertIn("GPU 0 had 16.00 GiB free", note)
+        self.assertIn("GPU 1 had 7.00 GiB free", note)
+        self.assertIn("before applying", note)
+        row["config"]["gpu_topology"] = "split"
+        self.assertIsNone(cli.describe_selection(row, p, baseline, "")["memory_note"])
+
     def test_measured_ram_placement_is_distinct_from_disk_spill(self):
         best = dict(trial_id="t001", config={"kv": "fp16"}, context=16384,
                     ram_experts_mib=107843, spill_bytes=0)
@@ -666,10 +704,12 @@ class QuickComparisonTests(unittest.TestCase):
     def test_auto_stops_only_after_a_passing_local_measurement(self):
         match = BaselineMatch(96, "test", "Test", "Q4", "int8", "1x GPU", "single",
                               500, 1500, "", decode_conv_tps=100)
-        with patch.object(cli, "_auto_reference", return_value=match):
-            calls, doc = self.run_cli("--use-case", "auto", "--no-probe-ceiling")
+        with patch.object(cli, "_auto_reference", return_value=match), tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "auto.html"
+            calls, doc = self.run_cli("--use-case", "auto", "--no-probe-ceiling", "--html", str(report))
             self.assertEqual(len(calls), 1)
             self.assertTrue(doc["trials"][0]["community_target_met"])
+            self.assertIn("Goal: Auto", report.read_text(encoding="utf-8"))
             match.decode_conv_tps = 500
             calls, _ = self.run_cli("--use-case", "auto", "--no-probe-ceiling")
             self.assertEqual(len(calls), 2)
@@ -783,6 +823,7 @@ class QuickComparisonTests(unittest.TestCase):
                 return {"status": "OOM", "tg_tps": 0.0}
             if uc.driver == "server":
                 return {"status": "OK", "tg_tps": 100, "agg_tps": 210 + len(calls),
+                        "gen_tokens": uc.gen_tokens,
                         "min_stream_tps": 95, "pp_tps": 0, "fixtures": uc.fixtures, "context": config["max_context"]}
             return {"status": "OK", "tg_tps": rates[len(calls) - 1] if rates else 100 + len(calls),
                     "fixtures": uc.fixtures, "pp_by_depth": {"16384": 1500},
@@ -805,6 +846,42 @@ class QuickComparisonTests(unittest.TestCase):
             if not plan:
                 self.assertTrue(Path(doc["config_path"]).is_file())
             return calls, doc
+
+    def test_agent_resume_keeps_original_prompt_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, result = self.run_cli("--out", tmp, "--use-case", "agents")
+            self.assertEqual(result["trials"][0]["gen_tokens"], 128)
+            path = Path(tmp) / "trials.jsonl"
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            for row in rows:
+                row.pop("gen_tokens", None)
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            calls, resumed = self.run_cli("--resume", tmp, "--use-case", "agents")
+            self.assertTrue(calls)
+            self.assertEqual(resumed["trials"][0]["gen_tokens"], 256)
+
+    def test_advanced_log_is_opt_in_and_appends_without_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "forge.log"
+            self.run_cli("--out", tmp, plan=True)
+            self.assertFalse(path.exists())
+            for plan in (True, False):
+                self.run_cli("--out", tmp, "--advanced-logging", plan=plan)
+            raw = path.read_text(encoding="utf-8")
+            events = [json.loads(line)["event"] for line in raw.splitlines()]
+            self.assertEqual(events.count("start"), 2)
+            self.assertEqual(events.count("exit"), 2)
+            for kind in ("probe", "capacity", "plan", "trial_start", "trial_end", "selection"):
+                self.assertIn(kind, events)
+            self.assertNotIn("test.basalt", raw)
+            self.assertNotIn(str(tmp), raw)
+            self.assertNotIn("engine_flags", raw)
+
+    def test_diagnostics_failure_does_not_interrupt_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "forge.log").mkdir()
+            _, doc = self.run_cli("--out", tmp, "--advanced-logging", plan=True)
+            self.assertIn("anchor", doc)
 
     def test_auto_keeps_longer_context_at_three_percent_boundary(self):
         def pair(anchor, *_):
@@ -885,7 +962,7 @@ class QuickComparisonTests(unittest.TestCase):
             path.write_text(source)
             options = ["--compare-config", str(path), "--max-ctx", "4096", "--reps", "3"]
             _, preview = self.run_cli(*options, plan=True)
-            calls, doc = self.run_cli(*options, "--config-out", str(Path(tmp) / "winner.json"))
+            calls, doc = self.run_cli(*options, "--config-out", str(Path(tmp) / "winner.json"), rates=[100, 105])
             self.assertEqual(preview["candidates"], calls)
             self.assertEqual([c["max_context"] for c in calls], [4096, 4096])
             self.assertEqual([c["ram_reserve_mib"] for c in calls], [12288, 12288])
@@ -929,9 +1006,59 @@ class QuickComparisonTests(unittest.TestCase):
         self.assertEqual(plan["fixtures"], "prose")
         self.assertEqual([c["gpu_topology"] for c in calls], ["single", "peer"])
         self.assertEqual(*[{k:v for k,v in c.items() if k not in ("gpu_topology", "gpu_share")} for c in calls])
-        self.assertIn("+1.0%", doc["recommendation"]["reason"])
+        self.assertIn("+0.99%", doc["recommendation"]["reason"])
+        self.assertEqual(doc["recommendation"]["trial_id"], "t001")
+        self.assertIn("did not exceed 3%", doc["recommendation"]["reason"])
         with self.assertRaises(SystemExit):
             self.run_cli(*options, "--pin", "gpu_topology=peer")
+
+    def test_gpu_preference_applies_to_saved_config_and_context_tiebreak(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for speed, winner in ((99, "single"), (103, "single"), (103.01, "peer")):
+                with self.subTest(speed=speed):
+                    path = Path(tmp) / "winner.json"
+                    _, doc = self.run_cli("--isolate", "gpu", "--config-out", str(path), rates=[100, speed])
+                    saved = json.loads(path.read_text())["models"][0]
+                    self.assertEqual(saved.get("gpu-mode", "single"), winner)
+                    self.assertEqual(doc["recommendation"]["trial_id"], "t001" if winner == "single" else "t002")
+
+        def pair(anchor, *_):
+            return (dict(anchor, gpu_topology="single", max_context=16384),
+                    [dict(anchor, gpu_topology="split", max_context=65536)], None)
+        with patch.object(cli, "_quick_plan", side_effect=pair):
+            _, doc = self.run_cli("--no-probe-ceiling", rates=[100, 102])
+            self.assertEqual(doc["recommendation"]["selected_context"], 16384)
+
+    def test_gpu_preference_replays_dual_card_agents_trials(self):
+        machine = make_probe()
+        rows = [dict(trial(mode, tg=1000 - rate, config={"gpu_topology": mode}), agg_tps=rate)
+                for mode, rate in (("single", 563.11), ("peer", 566.97), ("split", 296.37))]
+        picks = select_picks(rows, "agg_tps", probe=machine)
+        self.assertEqual(picks["fastest"]["trial_id"], "peer")
+        self.assertEqual(picks["balanced"]["trial_id"], "single")
+        for mode in ("peer", "split", "pool"):
+            other = dict(rows[1], config={"gpu_topology": mode}, agg_tps=600)
+            for noisy in (False, True):
+                other["anomalies"] = ["Unstable"] if noisy else []
+                eligible, note = cli.profile_candidates([rows[0], other], machine, "agg_tps")
+                self.assertEqual(other in eligible, not noisy)
+                self.assertIn("total t/s", note)
+        machine.gpu_plan["memory"]["verdict"] = "ram"
+        self.assertEqual(cli.profile_candidates(rows, machine, "agg_tps")[0], rows)
+        rows[0]["fit_verdict"] = "fits"
+        self.assertEqual(cli.profile_candidates(rows, machine, "agg_tps")[0], [rows[0]])
+        rows[0]["fit_verdict"] = "ram"
+        self.assertEqual(cli.profile_candidates(rows, make_probe(), "agg_tps")[0], rows)
+        self.assertEqual(cli.profile_candidates(rows[1:], make_probe(), "agg_tps")[0], rows[1:])
+
+    def test_single_card_anchor_precedes_community_placement_unless_pinned(self):
+        machine = make_probe()
+        baseline = BaselineSummary("model", 0)
+        baseline.anchor_config["gpu_topology"] = "peer"
+        factors = [cli.Factor("gpu_topology", ["peer", "single"])]
+        for pins, mode in (({}, "single"), ({"gpu_topology": "peer"}, "peer")):
+            cfg = cli._build_anchor(factors, pins, baseline, {}, machine, USE_CASES["agents"], 8192)
+            self.assertEqual(cfg["gpu_topology"], mode)
 
     def test_refinement_changes_one_setting_and_keeps_only_improvements(self):
         from tools.optimize.doe import MainEffect
@@ -1129,6 +1256,16 @@ print('{"results": []}')
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_stream_overlap_uses_first_token_arrival_and_earliest_finish(self):
+        from tools.optimize.drivers import _stream_timing
+        a = dict(finished_at=15, wall_s=5, ttft_s=1)
+        b = dict(finished_at=19, wall_s=8, ttft_s=2)
+        self.assertEqual(_stream_timing([a, b]), dict(first_token_gap_ms=2000, decode_overlap_ms=2000))
+        b["ttft_s"] = 5
+        self.assertEqual(_stream_timing([a, b])["decode_overlap_ms"], 0)
+        self.assertEqual(_stream_timing([a]), {})
+        self.assertEqual(_stream_timing([a, dict(b, ttft_s=0)]), {})
+
     def test_replayed_prompts_do_not_enter_server_score(self):
         from tools.optimize import drivers
         from unittest.mock import MagicMock
@@ -1174,24 +1311,45 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(result["tg_tps"], 110)
 
     def test_first_batch_and_later_outliers_keep_the_same_score_but_explain_the_spread(self):
-        from tools.optimize.drivers import _batch_warnings
+        from tools.optimize.drivers import _batch_diagnostics
         for index, later in ((0, "0.0%"), (1, "40.2%")):
             rates = [217.2] * 5
             rates[index] = 129.9
             median, spread, rejected, _ = validate_measurements([
                 dict(tps=r, tokens=220, wall_s=1.) for r in rates])
             self.assertEqual((median, spread, rejected), (217.2, 40.2, 0))
-            warnings = _batch_warnings(rates, spread, True)
+            warnings, warmup = _batch_diagnostics(rates, spread, True)
+            self.assertIsNone(warmup)
             self.assertEqual(len(warnings), 1)
             self.assertIn(f"spread of {later}", warnings[0])
-        self.assertEqual(_batch_warnings([200.] * 3, 0., False), ["Prompt replay unavailable."])
+        self.assertEqual(_batch_diagnostics([200.] * 3, 0., False), (["Prompt replay unavailable."], None))
         waves = [dict(phase=phase, cache_hit_pct=hit) for phase, hit in
                  (("cold", 0), ("warm", 70), ("warm", 81), ("replay", 100))]
-        note = _batch_warnings([14.6, 25.9, 26.4], 45.6, True, waves)[0]
+        note = _batch_diagnostics([14.6, 25.9, 26.4], 45.6, True, waves)[0][0]
         self.assertIn("first batch reused 0.0%", note)
         self.assertIn("median of 75.5%", note)
         waves[0]["cache_hit_pct"] = None
-        self.assertNotIn("reused", _batch_warnings([14.6, 25.9, 26.4], 45.6, True, waves)[0])
+        self.assertNotIn("reused", _batch_diagnostics([14.6, 25.9, 26.4], 45.6, True, waves)[0][0])
+
+    def test_warmup_requires_consistent_later_batches_and_cache_evidence(self):
+        from tools.optimize.drivers import _batch_diagnostics
+        rates = [14.63, 25.91, 26.38, 24.80, 25.18]
+        waves = [dict(phase="cold", cache_hit_pct=0)] + [
+            dict(phase="warm", cache_hit_pct=75.5) for _ in rates[1:]]
+        replay = dict(phase="replay", cache_hit_pct=99.8)
+        warnings, note = _batch_diagnostics(rates, 46.7, True, waves + [replay])
+        self.assertEqual(warnings, [])
+        self.assertIn("46.7%", note)
+        self.assertIn("6.2%", note)
+        row = dict(trial("t1", config={"gpu_topology": "split"}), valid_reps=5, warmup_note=note)
+        result = cli.describe_selection(row, make_probe(), BaselineSummary("model", 0), "")
+        self.assertEqual(result["confidence"], "Medium")
+        self.assertIn(note, result["reason"])
+        self.assertEqual(_batch_diagnostics(rates, 46.7, False, waves)[0], ["Prompt replay unavailable."])
+        self.assertIsNone(_batch_diagnostics(rates[:-1] + [18.0], 46.7, True, waves)[1])
+        for hit in (None, 75.5):
+            waves[0]["cache_hit_pct"] = hit
+            self.assertIsNone(_batch_diagnostics(rates, 46.7, True, waves)[1])
 
     def test_retry_and_display_agree_at_noise_boundary(self):
         from tools.optimize.drivers import _noisy
@@ -1283,7 +1441,9 @@ class MeasurementTests(unittest.TestCase):
         self.assertNotIn("<svg", doc)
         self.assertNotIn("trade-offs</h2>", doc)
         self.assertNotIn("<th>Total t/s</th>", doc)
-        self.assertIn("<td>100.0</td><td>—</td><td>—</td>", doc)
+        self.assertIn("<td>100.0</td><td>65,536</td>", doc)
+        self.assertNotIn("<th>Prefill t/s</th>", doc)
+        self.assertNotIn("<th>TTFT ms</th>", doc)
         self.assertIn("RAM: 126 GiB", doc)
         self.assertIn("not the prompt depth", doc)
         self.assertIn("Verify profile measures it separately", doc)
@@ -1294,7 +1454,8 @@ class MeasurementTests(unittest.TestCase):
         row.update(agg_tps=168, ttft_ms=123.4)
         doc = self.render_report([row], metric_key="agg_tps")
         self.assertIn("<th>Decode / stream t/s</th><th>Total t/s</th>", doc)
-        self.assertIn("<td>42.0</td><td>168.0</td><td>—</td><td>123.4</td>", doc)
+        self.assertIn("<td>42.0</td><td>168.0</td><td>123.4</td>", doc)
+        self.assertNotIn("<th>Prefill t/s</th>", doc)
         self.assertNotIn("Experts on disk (GiB)", doc)
         self.assertIn("How to read the measurements", doc)
         self.assertIn("Measurements and notes", self.render_report([dict(row, anomalies=["Noisy"])]))
@@ -1373,7 +1534,9 @@ class MeasurementTests(unittest.TestCase):
             row.update(agg_tps=40, ttft_ms=30, error="<failure & reason>")
             rows.append(row)
         doc = self.render_report(rows)
-        self.assertEqual(doc.count("<td>—</td><td>—</td><td>—</td><td>—</td>"), 2)
+        self.assertEqual(doc.count("<td>—</td><td>—</td><td>65,536</td>"), 2)
+        self.assertNotIn("<th>TTFT ms</th>", doc)
+        self.assertNotIn("<th>Prefill t/s</th>", doc)
         self.assertIn("&lt;failure &amp; reason&gt;", doc)
         self.assertIn("kv=&lt;unsafe&gt;", doc)
         self.assertNotIn("<unsafe>", doc)
@@ -1431,6 +1594,12 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(len(messages[1]["content"]), len(next_batch[1]["content"]))
         self.assertEqual(next_batch, _build_messages(4096, 0.75, 2, 1))
         self.assertIn("regression tests", _build_messages(1024, 0, 0, coding=True)[0]["content"])
+        self.assertEqual(USE_CASES["agents"].gen_tokens, 128)
+        detailed = _build_messages(4096, 0.75, 2, detailed=True)
+        self.assertEqual(messages[0], detailed[0])
+        self.assertEqual(len(messages[1]["content"]), len(detailed[1]["content"]))
+        self.assertIn("twenty invariants", detailed[1]["content"])
+        self.assertIn("concise bullet points", messages[1]["content"])
 
 
 class FactorTests(unittest.TestCase):

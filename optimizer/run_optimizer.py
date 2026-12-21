@@ -33,6 +33,13 @@ def _use_basalt_model_file():
 
 _use_basalt_model_file()
 
+if __name__ == "__main__" and sys.argv[1:2] == ["--scan-vision"]:
+    import json
+    from tools.optimize.probe import scan_vision
+
+    print(json.dumps([scan_vision(path) for path in json.load(sys.stdin)]))
+    sys.exit(0)
+
 from tools.optimize.cli import main
 
 if __name__ == "__main__":

@@ -616,7 +616,10 @@ impl Forge {
         self.clear_notice();
         self.notice("Checking the saved profile…", false);
         let (tx, rx) = async_channel::unbounded();
-        let args = verify::verify_args(&script, &root, &config_path);
+        let mut args = verify::verify_args(&script, &root, &config_path);
+        if request.options.advanced_logging {
+            args.extend(["--log-dir".into(), request.run_dir.clone()]);
+        }
         match process::spawn_streaming(&python, &args, &root, tx, None) {
             Ok(control) => self.verify_control = Some((request.id, control)),
             Err(error) => {
@@ -751,6 +754,12 @@ impl Forge {
         let serial = self.s.models_serial;
         let models_dir = self.s.settings.models_dir.clone();
         let last_model_dir = self.s.settings.last_model_dir.clone();
+        let report = self
+            .s
+            .report
+            .as_ref()
+            .filter(|r| r.valid && r.root == Path::new(&root))
+            .cloned();
         let key = format!("{root}\n{models_dir}");
         let sender = self.events.clone();
         std::thread::spawn(move || {
@@ -761,7 +770,13 @@ impl Forge {
             } else if !last_model_dir.trim().is_empty() {
                 extra.push(last_model_dir);
             }
-            let models = models::discover(&root_path, &extra);
+            let mut models = models::discover(&root_path, &extra);
+            if let Some(report) = report
+                && let Err(err) = crate::install::scan_vision(&report, &mut models)
+            {
+                eprintln!("Could not check model vision support: {err}");
+            }
+            models::describe(&root_path, &mut models);
             let _ = sender.send_blocking(AppEvent::Models {
                 serial,
                 key,
@@ -791,6 +806,7 @@ impl Forge {
         let meta = fs::metadata(&path).ok();
         let canonical = crate::paths::canonicalize(&path).unwrap_or(path);
         Some(ModelPack {
+            has_vision: None,
             description: String::new(),
             path: canonical.to_string_lossy().into_owned(),
             name: canonical
@@ -1009,6 +1025,7 @@ impl Forge {
         } else {
             "failed"
         };
+        crate::artifacts::log_process(&active.request, status, code);
         let detail = if cancelled {
             "Run stopped. The ledger is saved, so you can resume this live run.".to_string()
         } else if status == "done" {
@@ -1223,6 +1240,7 @@ impl Forge {
     }
 
     fn spawn_request(&mut self, request: RunRequest, window: &mut Window, cx: &mut Context<Self>) {
+        crate::artifacts::log_process(&request, "launch", None);
         let root = request.root_path();
         let (program, args) = match builtin_optimizer::ensure_extracted() {
             Ok(extracted) => {
@@ -1243,6 +1261,7 @@ impl Forge {
                     self.history_saved(saved);
                 }
                 self.notice(format!("Could not start the optimizer. {e}"), true);
+                crate::artifacts::log_process(&request, "extraction_failed", None);
                 self.s.page = Page::Optimize;
                 return;
             }
@@ -1255,6 +1274,7 @@ impl Forge {
         let control = match process::spawn_streaming(&program, &args, &root, tx, Some(log_path)) {
             Ok(control) => control,
             Err(e) => {
+                crate::artifacts::log_process(&request, "spawn_failed", None);
                 let now = chrono::Local::now().to_rfc3339();
                 if let Some(record) = self.s.recent.iter_mut().find(|r| r.id == request.id) {
                     record.status = "failed".into();
@@ -1880,6 +1900,7 @@ impl Forge {
     pub fn toggle_bool(&mut self, key: &'static str, cx: &mut Context<Self>) {
         match key {
             "screen" => self.s.form.screen = !self.s.form.screen,
+            "advanced-logging" => self.s.form.advanced_logging = !self.s.form.advanced_logging,
             "confirm" => self.s.form.confirm = !self.s.form.confirm,
             "reuse-measurements" => {
                 self.s.form.reuse_measurements = !self.s.form.reuse_measurements

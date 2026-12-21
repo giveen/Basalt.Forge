@@ -17,6 +17,7 @@ import time
 from typing import Any
 
 from .factors import UseCaseSpec, config_to_engine_flags, config_to_server_flags, resolve_model_max_context
+from . import diagnostics
 from .probe import ProbeResult, context_limits
 
 MAX_PLAUSIBLE_TG_TPS = 2500.0
@@ -211,6 +212,7 @@ def run_bench_trial(
 
     elapsed = round(time.monotonic() - t0, 2)
     if p.returncode != 0:
+        diagnostics.event("bench_failure", code=p.returncode, host_memory=bool(HOST_MEMORY_ERROR.search(p.stderr)))
         return {
             "status": _classify_failure(p.returncode, p.stderr),
             "tg_tps": 0.0,
@@ -299,6 +301,8 @@ def run_bench_trial(
         for toks, ms in by_rep_tg.values()
     ]
     tg_med, tg_spread, tg_rej, tg_reason = validate_measurements(tg_samples, max_ceiling=MAX_PLAUSIBLE_TG_TPS)
+    diagnostics.event("bench", decode=tg_samples, prefill=pp_by_depth, sm_mhz=sm_clocks,
+                      acceptance_pct=acc_vals, ms_per_window=ms_win_vals)
     if tg_med <= 0.0:
         return {"status": "IMPLAUSIBLE", "tg_tps": 0.0, "pp_tps": 0.0, "elapsed_s": elapsed, "error": tg_reason}
 
@@ -447,8 +451,19 @@ def _noisy(rates):
     return _spread_pct(rates, statistics.median(rates)) > 15
 
 
-def _batch_warnings(rates, spread, replayed, waves=()):
+def _stream_timing(streams):
+    """Common interval from the last first-token arrival to the first completion."""
+    if len(streams) < 2 or not all(r["ttft_s"] > 0 for r in streams):
+        return {}
+    first = [r["finished_at"] - r["wall_s"] + r["ttft_s"] for r in streams]
+    end = min(r["finished_at"] for r in streams)
+    return dict(first_token_gap_ms=round((max(first) - min(first)) * 1000, 1),
+                decode_overlap_ms=round(max(0, end - max(first)) * 1000, 1))
+
+
+def _batch_diagnostics(rates, spread, replayed, waves=()):
     warnings = []
+    warmup = None
     if spread > 15:
         note = f"Aggregate throughput varied by {spread:.1f}% across repetitions."
         if len(rates) >= 3:
@@ -462,14 +477,18 @@ def _batch_warnings(rates, spread, replayed, waves=()):
                 if later > hits[0]:
                     note += (f" The first batch reused {hits[0]:.1f}% of prompt tokens. "
                              f"Later batches reused a median of {later:.1f}%.")
-        warnings.append(note)
+                if (len(warm) >= 3 and rates[0] < min(warm) and not _noisy(warm)
+                        and min(hits[1:]) > hits[0]):
+                    warmup = note + " Only the first batch was slow. All fresh batches count toward the score."
+        if not warmup:
+            warnings.append(note)
     if not replayed:
         warnings.append("Prompt replay unavailable.")
-    return warnings
+    return warnings, warmup
 
 
 def _build_messages(target_tokens: int, reuse_fraction: float, stream_id: int,
-                    wave: int = 0, coding: bool = False) -> list[dict[str, str]]:
+                    wave: int = 0, coding: bool = False, detailed: bool = False) -> list[dict[str, str]]:
     # ~4 chars per token; put shared prefix in system role so Basalt's prompt-cache-root can reuse it.
     total_chars = max(128, target_tokens * 4)
     shared_chars = int(total_chars * max(0.0, min(0.95, reuse_fraction)))
@@ -478,7 +497,12 @@ def _build_messages(target_tokens: int, reuse_fraction: float, stream_id: int,
     tag = f"{wave:04d}-{stream_id:04d} Stream {stream_id} "
     if coding:
         sample = "def count(xs, counts={}):\n    for x in xs: counts[x] = counts.get(x, 0) + 1\n    return counts\n"
-        task = "Fix the shared state bug in count and write Python regression tests."
+        task = ("Fix the shared state bug in count and write twelve Python regression tests with detailed explanations."
+                if detailed else "Fix the shared state bug in count and write Python regression tests.")
+    elif detailed:
+        sample = "Review agent scheduling, tool permissions, task retries and recovery after a failed tool call. "
+        task = ("Write a detailed engineering checklist of twenty invariants for this system. "
+                "For each, explain the risk, give a failure example and describe a regression test.")
     else:
         sample = "Summarize key invariants and return concise bullet points. "
         task = "List the most important invariants."
@@ -527,6 +551,7 @@ def run_server_trial(
             if proc.poll() is not None:
                 stderr_f.seek(0)
                 err_txt = stderr_f.read()
+                diagnostics.event("server_failure", code=proc.returncode, host_memory=bool(HOST_MEMORY_ERROR.search(err_txt)))
                 return {
                     "status": _classify_failure(proc.returncode or 1, err_txt),
                     "tg_tps": 0.0,
@@ -552,6 +577,7 @@ def run_server_trial(
             return {"status": "TIMEOUT", "tg_tps": 0.0, "agg_tps": 0.0, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": "server /health load timeout"}
 
         # Query served model id
+        diagnostics.event("server_ready", load_s=round(time.monotonic() - t0, 3))
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         try:
             conn.request("GET", "/v1/models")
@@ -571,7 +597,8 @@ def run_server_trial(
 
         def worker(idx: int, wave: int) -> None:
             messages = _build_messages(use_case.prompt_tokens, use_case.reuse, idx,
-                                       wave, use_case.fixtures == "coding")
+                                       wave, use_case.fixtures == "coding",
+                                       detailed=use_case.name == "agents" and use_case.gen_tokens == 128)
             req_body = json.dumps({
                 "model": model_id,
                 "messages": messages,
@@ -586,7 +613,8 @@ def run_server_trial(
             ttft = 0.0
             comp_toks = 0
             prompt_toks = 0
-            cached_toks = 0
+            cached_toks = None
+            finish = None
             reasoning_toks = 0
             chunks = 0
             try:
@@ -598,7 +626,7 @@ def run_server_trial(
                 )
                 r = c.getresponse()
                 if r.status != 200:
-                    results[idx] = {"ok": False, "error": f"HTTP {r.status}"}
+                    results[idx] = {"ok": False, "error": f"HTTP {r.status}", "http_status": r.status}
                     return
                 for raw in r:
                     ln = raw.decode("utf-8", errors="replace").strip()
@@ -616,10 +644,13 @@ def run_server_trial(
                         comp_toks = int(u.get("completion_tokens") or comp_toks)
                         prompt_toks = int(u.get("prompt_tokens") or prompt_toks)
                         ptd = u.get("prompt_tokens_details") or {}
-                        cached_toks = int(ptd.get("cached_tokens") or cached_toks)
+                        if ptd.get("cached_tokens") is not None:
+                            cached_toks = int(ptd["cached_tokens"])
                         ctd = u.get("completion_tokens_details") or {}
                         reasoning_toks = int(ctd.get("reasoning_tokens") or reasoning_toks)
                     for ch in j.get("choices") or []:
+                        if ch.get("finish_reason") in ("length", "stop", "tool_calls", "content_filter"):
+                            finish = ch["finish_reason"]
                         delta = ch.get("delta") or {}
                         if delta.get("content") or delta.get("reasoning_content"):
                             if ttft == 0.0:
@@ -638,15 +669,18 @@ def run_server_trial(
                     "decode_tokens": decode_tokens,
                     "prompt_tokens": prompt_toks,
                     "cached_tokens": cached_toks,
+                    "finish": finish,
+                    "token_source": "usage" if comp_toks else "chunks",
                     "wall_s": wall,
                     "finished_at": st + wall,
+                    "start_offset_ms": round((st - w_start) * 1000, 2),
                     "gen_s": gen_s,
                     "ttft_s": ttft,
                     "tps": tps,
                     "reasoning_tokens": reasoning_toks,
                 }
             except Exception as exc:
-                results[idx] = {"ok": False, "error": str(exc)}
+                results[idx] = {"ok": False, "error": str(exc), "error_type": type(exc).__name__}
             finally:
                 c.close()
 
@@ -673,7 +707,12 @@ def run_server_trial(
             for th in threads:
                 th.join()
             w_wall = max(0.01, time.monotonic() - w_start)
+            phase = "replay" if replay else "cold" if wave == 0 else "warm"
             ok_streams = [r for r in results if r.get("ok")]
+            timing = _stream_timing(ok_streams)
+            diagnostics.event("batch", phase=phase, batch=wave + 1, wall_s=w_wall, cap=use_case.gen_tokens,
+                              **timing, streams=[{k: v for k, v in r.items() if k not in ("error", "finished_at")}
+                                                 for r in results])
             if len(ok_streams) != n_streams:
                 if replay:
                     break
@@ -712,10 +751,13 @@ def run_server_trial(
             total_toks = sum(int(r["tokens"]) for r in ok_streams)
             ttfts_ms = [float(r["ttft_s"]) * 1000.0 for r in ok_streams]
             tot_prompt = sum(int(r.get("prompt_tokens", 0) or 0) for r in ok_streams)
-            tot_cached = sum(int(r.get("cached_tokens", 0) or 0) for r in ok_streams)
-            hit = 100.0 * tot_cached / tot_prompt if tot_prompt else None
+            hit = None
+            if all(r.get("cached_tokens") is not None and
+                   0 <= r["cached_tokens"] <= r["prompt_tokens"] and r["prompt_tokens"] > 0
+                   for r in ok_streams):
+                hit = 100.0 * sum(r["cached_tokens"] for r in ok_streams) / tot_prompt
             finishes = [r["finished_at"] for r in ok_streams]
-            waves.append(dict(phase="replay" if replay else "cold" if wave == 0 else "warm",
+            waves.append(dict(phase=phase, **timing,
                               tokens=total_toks, wall_s=round(w_wall, 3),
                               finish_gap_ms=round((max(finishes) - min(finishes)) * 1000, 1),
                               agg_tps=round(total_toks / w_wall, 2),
@@ -757,6 +799,7 @@ def run_server_trial(
         ttft_min_ms = round(statistics.median(wave_ttft_mins), 1)
         ttft_max_ms = round(statistics.median(wave_ttft_maxs), 1)
         cache_hit_pct = round(statistics.median(wave_hits), 1) if wave_hits else None
+        warnings, warmup = _batch_diagnostics(wave_aggs, agg_spread, waves[-1]["phase"] == "replay", waves)
 
         if min_tgs > 0 and min_s < min_tgs:
             return {"status": "SLOW", "tg_tps": med_s, "agg_tps": agg_tps, "min_stream_tps": min_s, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": f"min_stream_tps {min_s} < {min_tgs}"}
@@ -767,7 +810,8 @@ def run_server_trial(
             "agg_tps": agg_tps,
             "valid_reps": len(wave_samples),
             "spread_pct": agg_spread,
-            "anomalies": _batch_warnings(wave_aggs, agg_spread, waves[-1]["phase"] == "replay", waves),
+            "anomalies": warnings,
+            "warmup_note": warmup,
             "min_stream_tps": min_s,
             "ttft_ms": ttft_ms,
             "ttft_min_ms": ttft_min_ms,
@@ -775,6 +819,7 @@ def run_server_trial(
             "cache_hit_pct": cache_hit_pct,
             "reasoning_tokens": reasoning,
             "waves": waves,
+            "gen_tokens": use_case.gen_tokens,
             "fixtures": use_case.fixtures,
             "extra_reps": fresh_count - max(1, reps),
             "pp_tps": 0.0,

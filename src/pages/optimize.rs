@@ -434,6 +434,7 @@ impl Forge {
             )
         });
         let narrow = window_is_narrow(width);
+        let text_only = selected.is_some_and(|m| m.has_vision == Some(false));
         let install_ready = s.report.as_ref().is_some_and(|r| r.valid);
         let blocker = if !install_ready {
             Some("Check the Basalt install in Settings.".to_string())
@@ -453,6 +454,12 @@ impl Forge {
             Mode::Plan => "Preview plan",
             Mode::Run => "Run optimizer",
         };
+        let start_icon = icon(match form.mode {
+            Mode::Run => "play",
+            Mode::Plan => "sliders",
+            Mode::Instant => "bolt",
+        })
+        .size(px(14.));
         let start_control: AnyElement = if s.active_run.is_some() {
             action(
                 cx,
@@ -462,25 +469,14 @@ impl Forge {
             )
             .into_any_element()
         } else if blocker.is_some() {
-            disabled_button(if selected.is_none() {
-                "Select a pack first"
-            } else {
-                primary_label
-            })
-            .into_any_element()
+            disabled_button(primary_label)
+                .child(start_icon.text_color(rgb(DIM)))
+                .into_any_element()
         } else {
             action(
                 cx,
                 "optimize-start",
-                primary_button(primary_label).child(
-                    icon(match form.mode {
-                        Mode::Run => "play",
-                        Mode::Plan => "sliders",
-                        Mode::Instant => "bolt",
-                    })
-                    .size(px(14.))
-                    .text_color(rgb(0x111111)),
-                ),
+                primary_button(primary_label).child(start_icon.text_color(rgb(0x111111))),
                 |ui, window, cx| ui.request_run(window, cx),
             )
             .into_any_element()
@@ -924,11 +920,12 @@ impl Forge {
                         .gap(px(6.))
                         .child(label("Vision", 12.5, SOFT))
                         .child(label(
-                            "Dynamic lets a supported profile read images on demand. Off saves a text-only profile. Text-only packs ignore this setting. Single-stream trials measure text only.",
+                            if text_only { "This pack accepts text only. Your vision preference is saved for other packs." }
+                            else { "Dynamic lets a supported profile read images on demand. Off saves a text-only profile. Single-stream trials measure text only." },
                             11.5,
                             MUTED,
                         ))
-                        .child(row().flex_wrap().gap(px(6.)).children(
+                        .when(!text_only, |d| d.child(row().flex_wrap().gap(px(6.)).children(
                             Vision::ALL.iter().enumerate().map(|(i, vision)| {
                                 choice_chip(
                                     cx,
@@ -938,7 +935,7 @@ impl Forge {
                                     move |ui, cx| ui.set_vision(*vision, cx),
                                 )
                             }),
-                        )),
+                        ))),
                 )
                 .child(
                     col()
@@ -1031,6 +1028,10 @@ impl Forge {
                             ))
                         }),
                 )
+                .child(col().gap(px(4.)).child(checkbox_row(
+                    cx, 7, "Advanced logging", form.advanced_logging,
+                    |ui, cx| ui.toggle_bool("advanced-logging", cx),
+                )).child(label("Save hardware, model settings and timing details to forge.log in the run folder. Review it before sharing with a bug report.", 11.5, MUTED).w_full()))
                 .child(
                     col()
                         .gap(px(5.))
@@ -1190,9 +1191,13 @@ impl Forge {
                     .child(summary_row("Goal", form.goal.label(), FG, false))
                     .child(summary_row(
                         "Vision",
-                        match form.vision {
-                            Vision::Dynamic => "Dynamic if supported",
-                            Vision::Off => "Off · text only",
+                        if text_only {
+                            "Unavailable · text only"
+                        } else {
+                            match form.vision {
+                                Vision::Dynamic => "Dynamic if supported",
+                                Vision::Off => "Off · text only",
+                            }
                         },
                         FG,
                         false,

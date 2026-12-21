@@ -41,7 +41,14 @@ class VerifyTests(unittest.TestCase):
             binary.touch()
             config = Path(tmp) / "profile.json"
             config.write_text(json.dumps({"models": [model]}), encoding="utf-8")
-            rc = verify.main(["--basalt-root", tmp, "--config", str(config)])
+            rc = verify.main(["--basalt-root", tmp, "--config", str(config), "--log-dir", tmp])
+            logged = (Path(tmp) / "forge.log").read_text(encoding="utf-8")
+            events = [json.loads(line) for line in logged.splitlines()]
+            self.assertEqual(events[0]["mode"], "verify")
+            self.assertEqual(events[-1]["code"], rc)
+            self.assertEqual(events[2]["name"], "Code")
+            self.assertNotIn("data:image", logged)
+            self.assertNotIn("profile.json", logged)
             stop.assert_called_once_with(spawn.return_value)
             self.assertEqual(rc, int(fail_image))
             return json.loads(out.getvalue())

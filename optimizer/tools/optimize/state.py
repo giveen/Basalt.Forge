@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from tools.model_file import ModelFile
+from . import diagnostics
 
 
 def _digest(obj: Any) -> str:
@@ -211,6 +212,10 @@ class TrialLedger:
         )
 
     def record_result(self, result: dict[str, Any]) -> None:
+        diagnostics.event("trial_end", **{k: result[k] for k in (
+            "trial_id", "status", "use_case", "cached", "elapsed_s", "context", "tg_tps", "pp_tps",
+            "agg_tps", "spread_pct", "valid_reps", "extra_reps", "ttft_ms", "cache_hit_pct",
+            "ram_experts_mib", "spill_bytes", "anomalies", "warmup_note") if k in result})
         payload = {"event": "RESULT", "ts": time.time(), **result}
         self._append(payload)
         self._trials[str(result["config_key"])] = payload

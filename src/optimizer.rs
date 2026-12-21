@@ -206,6 +206,7 @@ pub struct FormOptions {
     pub confirm: bool,
     pub exhaustive: bool,
     pub reuse_measurements: bool,
+    pub advanced_logging: bool,
     pub include_experimental: bool,
     pub allow_lossy: bool,
     pub no_fit_prune: bool,
@@ -240,6 +241,7 @@ impl Default for FormOptions {
             confirm: false,
             exhaustive: false,
             reuse_measurements: false,
+            advanced_logging: false,
             workload: String::new(),
             isolate: String::new(),
             include_experimental: false,
@@ -564,6 +566,13 @@ pub fn make_args(
     push_value(&mut args, "--basalt-root", root.display());
     push_value(&mut args, "--model", model.display());
     push_flag(&mut args, "--json");
+    if opts.advanced_logging {
+        push_flag(&mut args, "--advanced-logging");
+        push_value(&mut args, "--forge-version", env!("CARGO_PKG_VERSION"));
+        if mode != Mode::Run {
+            push_value(&mut args, "--out", paths.run_dir.display());
+        }
+    }
     match mode {
         Mode::Instant => {
             push_value(&mut args, "--instant-config", paths.config_path.display());
@@ -1500,7 +1509,8 @@ mod tests {
         let model = write_model(&temp);
         let paths = run_paths(&temp);
         type CheckboxCase = (&'static str, fn(&mut FormOptions));
-        let cases: [CheckboxCase; 7] = [
+        let cases: [CheckboxCase; 8] = [
+            ("--advanced-logging", |opts| opts.advanced_logging = true),
             ("--screen", |opts| opts.screen = true),
             ("--confirm", |opts| opts.confirm = true),
             ("--exhaustive", |opts| opts.exhaustive = true),
@@ -1578,6 +1588,7 @@ mod tests {
             confirm: true,
             exhaustive: true,
             reuse_measurements: true,
+            advanced_logging: true,
             workload: String::new(),
             isolate: String::new(),
             include_experimental: true,
@@ -1590,6 +1601,7 @@ mod tests {
         };
         let plan = make_args(temp.path(), &opts, &model, Mode::Plan, &paths, false).unwrap();
         assert!(!plan.contains(&"--reuse-measurements".to_string()));
+        assert!(plan.contains(&"--advanced-logging".to_string()));
         for (flag, value) in [
             ("--serve-port", "8091"),
             ("--max-ctx", "65536"),
@@ -1711,6 +1723,7 @@ mod tests {
             confirm: true,
             exhaustive: true,
             reuse_measurements: true,
+            advanced_logging: false,
             workload: String::new(),
             isolate: String::new(),
             include_experimental: true,
