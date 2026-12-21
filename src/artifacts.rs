@@ -152,20 +152,31 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
     };
     let summary_path = dir.join("summary.json");
     let snapshot_path = dir.join("forge-result.json");
-    let snapshot = record.as_ref().map(|r| r.snapshot).unwrap_or_default();
+    let modified = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok();
+    let summary_time = modified(&summary_path);
+    let snapshot_time = modified(&snapshot_path);
+    // A later attempt can publish files even if the history update is lost.
+    let failed_write = match record.as_ref().map(|r| r.snapshot) {
+        Some(SnapshotState::WriteFailed { at, rejected })
+            if summary_time <= Some(at) && snapshot_time <= Some(at) =>
+        {
+            Some(rejected)
+        }
+        _ => None,
+    };
+    let rejected_write = failed_write == Some(true);
     let mut summary = read_json(&summary_path);
-    if snapshot == SnapshotState::RejectedWithoutSnapshot && summary["valid"] != false {
+    if rejected_write && summary["valid"] != false {
         summary = Value::Null;
     }
     // A failed retry may publish only a rejection, leaving the prior summary.
     // Prefer the desktop snapshot on ties. A newer full summary can recover
     // measured results when both the snapshot and history writes failed.
-    let modified = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok();
-    let recover = snapshot != SnapshotState::Current
+    let recover = failed_write.is_some()
         || (summary["valid"].is_boolean()
             && summary["trials"].is_array()
             && summary["use_cases"].is_object()
-            && modified(&summary_path) > modified(&snapshot_path));
+            && summary_time > snapshot_time);
     let outcome = if recover {
         let mut recovered = summary.clone();
         // A summary is measurement data. Resolve actions from the run folder only.
@@ -187,7 +198,7 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
         .filter(|s| !s.is_empty())
         .map(|s| PathBuf::from(crate::paths::strip_verbatim_text(s)));
     // A resumed run can leave the previous configuration in this folder.
-    let rejected = snapshot == SnapshotState::RejectedWithoutSnapshot
+    let rejected = rejected_write
         || outcome
             .get("valid")
             .and_then(Value::as_bool)
@@ -210,9 +221,7 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(|s| PathBuf::from(crate::paths::strip_verbatim_text(s)));
-    if report_path.is_none()
-        && !(snapshot == SnapshotState::RejectedWithoutSnapshot && summary.is_null())
-    {
+    if report_path.is_none() && !(rejected_write && summary.is_null()) {
         let fallback = dir.join("report.html");
         if fallback.is_file() {
             report_path = Some(fallback);
@@ -408,12 +417,23 @@ mod tests {
             dir,
             Some(RunRecord {
                 status: "failed".into(),
-                snapshot: SnapshotState::RejectedWithoutSnapshot,
+                snapshot: SnapshotState::WriteFailed {
+                    at: SystemTime::now(),
+                    rejected: true,
+                },
                 ..Default::default()
             }),
         );
         assert!(loaded.summary.is_null() && loaded.outcome.is_null());
         assert!(loaded.config_path.is_none() && loaded.report_path.is_none());
+        let mut stale = loaded.record.unwrap();
+        stale.snapshot = SnapshotState::WriteFailed {
+            at: UNIX_EPOCH,
+            rejected: true,
+        };
+        let newer = load_result(dir, Some(stale));
+        assert_eq!(newer.outcome["valid"], true);
+        assert!(newer.report_path.is_some());
     }
 
     #[test]
@@ -462,7 +482,10 @@ mod tests {
             let record = RunRecord {
                 mode: mode.into(),
                 status: "done".into(),
-                snapshot: SnapshotState::PublishedWithoutSnapshot,
+                snapshot: SnapshotState::WriteFailed {
+                    at: SystemTime::now(),
+                    rejected: false,
+                },
                 ..Default::default()
             };
             let loaded = load_result(dir, Some(record));

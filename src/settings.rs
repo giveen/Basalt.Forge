@@ -168,8 +168,10 @@ impl Settings {
 pub enum SnapshotState {
     #[default]
     Current,
-    PublishedWithoutSnapshot,
-    RejectedWithoutSnapshot,
+    WriteFailed {
+        at: std::time::SystemTime,
+        rejected: bool,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

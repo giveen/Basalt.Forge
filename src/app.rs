@@ -1125,10 +1125,9 @@ impl Forge {
                 detail = "The preview could not be saved.".into();
             }
             detail.push_str(&format!(" Could not save Forge’s result snapshot. {err:#}"));
-            if parsed["valid"] == false {
-                settings::SnapshotState::RejectedWithoutSnapshot
-            } else {
-                settings::SnapshotState::PublishedWithoutSnapshot
+            settings::SnapshotState::WriteFailed {
+                at: std::time::SystemTime::now(),
+                rejected: parsed["valid"] == false,
             }
         });
         crate::artifacts::log_process(&active.request, status, code);
