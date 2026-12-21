@@ -1116,15 +1116,21 @@ impl Forge {
             }
             ("failed", message)
         };
-        let snapshot = (status == "done" || parsed["valid"] == false)
-            .then(|| artifacts::save_result_json(&run_dir, &parsed));
-        if let Some(Err(err)) = &snapshot {
+        let snapshot = (status == "done" || parsed["valid"] == false).then(|| {
+            let Err(err) = artifacts::save_result_json(&run_dir, &parsed) else {
+                return settings::SnapshotState::Current;
+            };
             if status == "done" && active.request.mode == Mode::Plan {
                 status = "failed";
                 detail = "The preview could not be saved.".into();
             }
             detail.push_str(&format!(" Could not save Forge’s result snapshot. {err:#}"));
-        }
+            if parsed["valid"] == false {
+                settings::SnapshotState::RejectedWithoutSnapshot
+            } else {
+                settings::SnapshotState::PublishedWithoutSnapshot
+            }
+        });
         crate::artifacts::log_process(&active.request, status, code);
         let now = chrono::Local::now().to_rfc3339();
         let updated = if let Some(record) = self
@@ -1134,8 +1140,8 @@ impl Forge {
             .find(|record| record.id == active.id)
         {
             record.status = status.to_string();
-            if let Some(write) = &snapshot {
-                record.snapshot_write_failed = write.is_err();
+            if let Some(state) = snapshot {
+                record.snapshot = state;
             }
             record.detail = detail.clone();
             record.updated = now.clone();
@@ -1155,7 +1161,7 @@ impl Forge {
                 elapsed_secs,
                 previous_secs: 0,
                 previous_ledger_bytes: 0,
-                snapshot_write_failed: snapshot.is_some_and(|write| write.is_err()),
+                snapshot: snapshot.unwrap_or_default(),
                 updated: now.clone(),
                 model: active.request.model.clone(),
                 model_name,
@@ -1314,7 +1320,7 @@ impl Forge {
             elapsed_secs: None,
             previous_secs: 0,
             previous_ledger_bytes: 0,
-            snapshot_write_failed: false,
+            snapshot: settings::SnapshotState::Current,
             updated: now,
             model: request.model.clone(),
             model_name: model.name.clone(),

@@ -1,5 +1,5 @@
 use crate::optimizer::RunRequest;
-use crate::settings::{RunRecord, write_json_atomic};
+use crate::settings::{RunRecord, SnapshotState, write_json_atomic};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -152,12 +152,16 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
     };
     let summary_path = dir.join("summary.json");
     let snapshot_path = dir.join("forge-result.json");
-    let summary = read_json(&summary_path);
+    let snapshot = record.as_ref().map(|r| r.snapshot).unwrap_or_default();
+    let mut summary = read_json(&summary_path);
+    if snapshot == SnapshotState::RejectedWithoutSnapshot && summary["valid"] != false {
+        summary = Value::Null;
+    }
     // A failed retry may publish only a rejection, leaving the prior summary.
     // Prefer the desktop snapshot on ties. A newer full summary can recover
     // measured results when both the snapshot and history writes failed.
     let modified = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok();
-    let recover = record.as_ref().is_some_and(|r| r.snapshot_write_failed)
+    let recover = snapshot != SnapshotState::Current
         || (summary["valid"].is_boolean()
             && summary["trials"].is_array()
             && summary["use_cases"].is_object()
@@ -183,11 +187,12 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
         .filter(|s| !s.is_empty())
         .map(|s| PathBuf::from(crate::paths::strip_verbatim_text(s)));
     // A resumed run can leave the previous configuration in this folder.
-    let rejected = outcome
-        .get("valid")
-        .and_then(Value::as_bool)
-        .or_else(|| summary.get("valid").and_then(Value::as_bool))
-        == Some(false);
+    let rejected = snapshot == SnapshotState::RejectedWithoutSnapshot
+        || outcome
+            .get("valid")
+            .and_then(Value::as_bool)
+            .or_else(|| summary.get("valid").and_then(Value::as_bool))
+            == Some(false);
     if rejected {
         config_path = None;
     } else if config_path.is_none() {
@@ -205,7 +210,9 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(|s| PathBuf::from(crate::paths::strip_verbatim_text(s)));
-    if report_path.is_none() {
+    if report_path.is_none()
+        && !(snapshot == SnapshotState::RejectedWithoutSnapshot && summary.is_null())
+    {
         let fallback = dir.join("report.html");
         if fallback.is_file() {
             report_path = Some(fallback);
@@ -389,6 +396,27 @@ mod tests {
     }
 
     #[test]
+    fn rejection_without_snapshot_hides_prior_publication() {
+        let temp = Temp::new("early-rejection");
+        let dir = temp.path();
+        let prior = json!({"valid":true,"trials":[],"use_cases":{}});
+        write_json_atomic(&dir.join("summary.json"), &prior).unwrap();
+        save_result_json(dir, &prior).unwrap();
+        fs::write(dir.join("basalt_config.json"), "{}").unwrap();
+        fs::write(dir.join("report.html"), "report").unwrap();
+        let loaded = load_result(
+            dir,
+            Some(RunRecord {
+                status: "failed".into(),
+                snapshot: SnapshotState::RejectedWithoutSnapshot,
+                ..Default::default()
+            }),
+        );
+        assert!(loaded.summary.is_null() && loaded.outcome.is_null());
+        assert!(loaded.config_path.is_none() && loaded.report_path.is_none());
+    }
+
+    #[test]
     fn recovered_summary_cannot_redirect_actions_or_override_a_later_rejection() {
         let temp = Temp::new("recovery-order");
         let dir = temp.path();
@@ -434,7 +462,7 @@ mod tests {
             let record = RunRecord {
                 mode: mode.into(),
                 status: "done".into(),
-                snapshot_write_failed: true,
+                snapshot: SnapshotState::PublishedWithoutSnapshot,
                 ..Default::default()
             };
             let loaded = load_result(dir, Some(record));

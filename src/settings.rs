@@ -164,6 +164,14 @@ impl Settings {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum SnapshotState {
+    #[default]
+    Current,
+    PublishedWithoutSnapshot,
+    RejectedWithoutSnapshot,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RunRecord {
@@ -177,7 +185,7 @@ pub struct RunRecord {
     /// Byte boundary before the most recent resume, excluding new attempts.
     pub previous_ledger_bytes: u64,
     /// A failed replacement can leave an older forge-result.json in the run directory.
-    pub snapshot_write_failed: bool,
+    pub snapshot: SnapshotState,
     pub model: String,
     pub model_name: String,
     pub mode: String,
@@ -267,10 +275,12 @@ fn write_record(dir: &Path, record: &RunRecord) -> Result<()> {
 
 // One atomic file per run. Damaged files stay in place for inspection; files for
 // records that are no longer in the list are removed.
-fn write_records(dir: &Path, records: &[RunRecord]) -> Result<()> {
+fn write_records(dir: &Path, records: &[RunRecord], deleting: Option<&str>) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("Could not create {}", dir.display()))?;
     for record in records {
-        write_record(dir, record)?;
+        if deleting != Some(record.id.as_str()) {
+            write_record(dir, record)?;
+        }
     }
     let wanted = records
         .iter()
@@ -396,7 +406,7 @@ fn read_history(path: &Path) -> (Vec<RunRecord>, Option<String>) {
     });
     normalize_records(&mut records);
     sort_records(&mut records);
-    if let Err(e) = write_records(&dir, &records)
+    if let Err(e) = write_records(&dir, &records, None)
         && notice.is_none()
     {
         notice = Some(format!("Could not save run history. {e}"));
@@ -409,7 +419,7 @@ pub fn load_recent() -> (Vec<RunRecord>, Option<String>) {
 }
 
 pub fn save_recent_file(path: &Path, records: &[RunRecord]) -> Result<()> {
-    write_records(&history_dir(path), records)
+    write_records(&history_dir(path), records, None)
 }
 
 pub fn save_recent(records: &[RunRecord]) -> Result<()> {
@@ -498,9 +508,13 @@ fn remove_run_from(
     let mut remaining = records.clone();
     remaining.remove(pos);
     // Finish unrelated writes and stale-copy cleanup before removing this entry.
-    save_recent_file(index, records)?;
+    write_records(&history_dir(index), records, Some(id))?;
     let entry = history_dir(index).join(record_file_name(id));
-    fs::remove_file(&entry).with_context(|| format!("Could not remove {}", entry.display()))?;
+    if let Err(error) = fs::remove_file(&entry)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error).with_context(|| format!("Could not remove {}", entry.display()));
+    }
     if let Some(dir) = folder
         && let Err(error) = move_to_trash(dir)
     {
@@ -522,8 +536,15 @@ pub fn upsert_in(records: &mut Vec<RunRecord>, record: RunRecord) {
 }
 
 pub fn upsert_recent(records: &mut Vec<RunRecord>, record: RunRecord) -> Result<()> {
-    upsert_in(records, record);
-    save_recent(records)
+    upsert_in(records, record.clone());
+    let index = data_dir().join("recent-runs.json");
+    if let Err(err) = save_recent_file(&index, records) {
+        // A different entry may have failed before we reached the updated run.
+        write_record(&history_dir(&index), &record)
+            .with_context(|| format!("Could not retry saving this run after {err:#}"))?;
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub fn grouped_number(n: u64) -> String {
