@@ -158,8 +158,12 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
         Some(text) => PathBuf::from(crate::paths::strip_verbatim_text(text)),
         None => dir.to_path_buf(),
     };
-    let outcome = read_json(&dir.join("forge-result.json"));
     let summary = read_json(&dir.join("summary.json"));
+    let outcome = if record.as_ref().is_some_and(|r| r.snapshot_write_failed) {
+        summary.clone()
+    } else {
+        read_json(&dir.join("forge-result.json"))
+    };
     let probe = read_json(&dir.join("probe.json"));
     let baseline = read_json(&dir.join("baseline.json"));
     let request = load_request(&dir);
@@ -347,6 +351,42 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn failed_snapshot_replacement_uses_published_files_on_reopen() {
+        let temp = Temp::new("snapshot");
+        let dir = temp.path();
+        save_result_json(dir, &json!({"valid":false})).unwrap();
+        write_json_atomic(
+            &dir.join("basalt_config.json"),
+            &json!({"models":[{"model":"test"}]}),
+        )
+        .unwrap();
+        fs::write(dir.join("report.html"), "report").unwrap();
+        for mode in ["instant", "run"] {
+            if mode == "run" {
+                write_json_atomic(
+                    &dir.join("summary.json"),
+                    &json!({"valid":true,"trials":[]}),
+                )
+                .unwrap();
+            }
+            let record = RunRecord {
+                mode: mode.into(),
+                status: "done".into(),
+                snapshot_write_failed: true,
+                ..Default::default()
+            };
+            let loaded = load_result(dir, Some(record));
+            assert_eq!(loaded.status, "done");
+            assert_eq!(loaded.config["models"][0]["model"], "test");
+            assert!(loaded.config_path.unwrap().is_file());
+            if mode == "run" {
+                assert_eq!(loaded.outcome["valid"], true);
+                assert!(loaded.report_path.unwrap().is_file());
+            }
+        }
     }
 
     #[test]

@@ -2532,7 +2532,11 @@ impl Forge {
             }
         }
 
-        if res.outcome.is_null() && res.summary.is_null() && res.status == "done" {
+        if res.outcome.is_null()
+            && res.summary.is_null()
+            && res.config.is_null()
+            && res.status == "done"
+        {
             body = body.child(panel().child(label(
                 "The optimizer finished, but Forge did not get a result. The output below may say why.",
                 13.,

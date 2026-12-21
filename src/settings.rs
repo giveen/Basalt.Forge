@@ -176,6 +176,8 @@ pub struct RunRecord {
     pub previous_secs: u64,
     /// Byte boundary before the most recent resume, excluding new attempts.
     pub previous_ledger_bytes: u64,
+    /// A failed replacement can leave an older forge-result.json in the run directory.
+    pub snapshot_write_failed: bool,
     pub model: String,
     pub model_name: String,
     pub mode: String,

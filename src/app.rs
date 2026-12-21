@@ -1103,13 +1103,16 @@ impl Forge {
             }
             ("failed", message)
         };
+        let mut snapshot_write_failed = false;
         if (status == "done" || parsed["valid"] == false)
             && let Err(err) = artifacts::save_result_json(&run_dir, &parsed)
         {
-            if status == "done" {
+            snapshot_write_failed = true;
+            if status == "done" && active.request.mode == Mode::Plan {
                 status = "failed";
+                detail = "The preview could not be saved.".into();
             }
-            detail.push_str(&format!(" Could not save the result. {err:#}"));
+            detail.push_str(&format!(" Could not save Forge’s result snapshot. {err:#}"));
         }
         crate::artifacts::log_process(&active.request, status, code);
         let now = chrono::Local::now().to_rfc3339();
@@ -1120,6 +1123,7 @@ impl Forge {
             .find(|record| record.id == active.id)
         {
             record.status = status.to_string();
+            record.snapshot_write_failed = snapshot_write_failed;
             record.detail = detail.clone();
             record.updated = now.clone();
             record.elapsed_secs = elapsed_secs;
@@ -1138,6 +1142,7 @@ impl Forge {
                 elapsed_secs,
                 previous_secs: 0,
                 previous_ledger_bytes: 0,
+                snapshot_write_failed,
                 updated: now.clone(),
                 model: active.request.model.clone(),
                 model_name,
@@ -1290,6 +1295,7 @@ impl Forge {
             elapsed_secs: None,
             previous_secs: 0,
             previous_ledger_bytes: 0,
+            snapshot_write_failed: false,
             updated: now,
             model: request.model.clone(),
             model_name: model.name.clone(),
