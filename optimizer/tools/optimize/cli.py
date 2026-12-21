@@ -6,6 +6,7 @@ import json
 import math
 import re
 import socket
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -47,10 +48,13 @@ from .factors import (
 )
 from .probe import context_limits, get_largest_context, mode_plan, probe_system, probe_system_summary
 from .report import (
+    GPU_GAIN,
     build_result_view,
+    gpu_finalists,
     describe_selection,
     format_terminal_report,
     profile_candidates,
+    workload_pick,
     select_picks,
     select_retry_targets,
     write_basalt_config,
@@ -367,7 +371,9 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--use-case", choices=["auto", "single", "max-context", "agents", "multi-user", "all"], default="auto")
     ap.add_argument("--quick", action="store_true", help="Compare two prioritized profiles, retry failed candidates. Use --exhaustive for the full quick array.")
     ap.add_argument("--full", action="store_true", help="Thorough sweep (3 reps + confirm)")
-    ap.add_argument("--workload", choices=["auto", "conv", "struct", "prose", "coding"], default="auto")
+    ap.add_argument("--workload", choices=["auto", "conv", "struct", "prose", "coding", "chat",
+                                          "service", "followup", "quality", "prefill", "memory", "throughput"],
+                    default="auto")
     ap.add_argument("--isolate", choices=["gpu", "spec"], help="Quick matched pair varying only topology or draft window")
     ap.add_argument("--screen", action="store_true", help="Run Morris screening before Taguchi")
     ap.add_argument("--iterate", type=int, default=1, help="Refinement passes (default 1)")
@@ -572,7 +578,7 @@ def _quick_plan(anchor, design, probe, uc, baseline, args):
         control = dict(anchor, spec=0)
         choices = [control, *(c for c in choices if c != control)]
     reference = None
-    if (args.use_case == "auto" and uc.fixtures == "conv" and not args.max_runs and choices
+    if (args.use_case == "auto" and args.workload == "auto" and uc.fixtures == "conv" and not args.max_runs and choices
             and choices[0].get("gpu_topology", "single") == anchor.get("gpu_topology", "single")
             and choices[0].get("spec") == anchor.get("spec")):
         reference = _auto_reference(choices[0], baseline, probe)
@@ -581,9 +587,96 @@ def _quick_plan(anchor, design, probe, uc, baseline, args):
     return anchor, choices, reference
 
 
+def _confirm_placement(base, other, uc, probe, measure, fit, reps, budget, reuse_pair):
+    """Independent loads, outside the search ledger so repeats cannot become new winners."""
+    key = uc.objective
+    multi = dict(other["config"])
+    mode = multi["gpu_topology"]
+    single = dict(multi, gpu_topology="single")
+    single.pop("gpu_share", None)
+    if mode == "split" and single.get("drafter") == "dmtp":
+        single["drafter"] = "mtp"  # Same effective drafter as config_to_engine_flags.
+    passes = max(3, reps)
+    runs = []
+    evidence = dict(baseline=base["trial_id"], candidate=other["trial_id"], metric=key,
+                    passes=passes, runs=runs, confirmed=False, settings=diagnostics.settings(multi))
+
+    def inconclusive(reason):
+        evidence["reason"] = f"Kept one GPU. Placement comparison inconclusive because {reason}."
+        return evidence
+
+    flags = config_to_server_flags if uc.driver == "server" else config_to_engine_flags
+    a_flags, b_flags = flags(single, probe), flags(multi, probe)
+    def workload_flags(args):
+        rest = list(args)
+        for name in ("--gpu", "--gpu-mode", "--gpu-share"):
+            if name in rest:
+                i = rest.index(name)
+                del rest[i:i+2]
+        return rest
+
+    if "--gpu-mode" not in b_flags or workload_flags(a_flags) != workload_flags(b_flags):
+        return inconclusive("the engine settings could not be matched")
+    reuse_pair = (reuse_pair and reps >= 3 and base["config"] == single
+                  and not base.get("cached") and not other.get("cached"))
+    if budget is not None and budget < (2 if reuse_pair else 4):
+        return inconclusive("the run limit leaves too few loads for a repeat")
+    if fit:
+        for cfg in (single, multi):
+            verdict = fit.check(cfg)
+            if not verdict.ok or (cfg is single and verdict.verdict != "fits"):
+                return inconclusive("the matched settings did not pass the fit check")
+
+    first_workload = None
+    for index, cfg in enumerate((single, multi, multi, single)):
+        if reuse_pair and index < 2:
+            row = (base, other)[index]
+        else:
+            print(f"GPU comparison {index + 1}/4 · {cfg['gpu_topology']} · {passes} passes",
+                  file=sys.stderr, flush=True)
+            diagnostics.event("gpu_load", position=index + 1, config=diagnostics.settings(cfg), reps=passes)
+            row = measure(cfg, uc, passes)
+        fresh = [w for w in row.get("waves", []) if w.get("phase") != "replay"][:passes]
+        rate = float(row.get(key) or 0)
+        # Adaptive passes still determine stability. Compare only the common
+        # requested prefix so each load has the same mix of cold and warm work.
+        if row.get("valid_reps", 0) > passes:
+            rates = [w[key] for w in fresh] if fresh else row.get("decode_pass_tps", [])[:passes]
+            rate = round(statistics.median(rates), 2) if len(rates) == passes else 0
+        runs.append(dict(mode=cfg["gpu_topology"], status=row["status"], rate=rate if math.isfinite(rate) else None,
+                         valid_reps=row.get("valid_reps", 0), flagged=bool(row.get("anomalies")),
+                         context=row.get("context"), trial=row.get("trial_id")))
+        if (row["status"] != "OK" or row.get("anomalies") or row.get("cached")
+                or not math.isfinite(rate) or rate <= 0 or runs[-1]["valid_reps"] < passes):
+            return inconclusive(f"load {index + 1} failed or lacked enough clean measurements")
+        workload = (row.get("context"), row.get("fixtures"), row.get("streams_total"),
+                    row.get("gen_tokens"), row.get("prompt_target"), row.get("prompt_calibrated"),
+                    tuple((w["prompt_min"], w["prompt_max"], w["tokens"], w.get("cache_hit_pct"))
+                          for w in fresh))
+        if first_workload is None:
+            first_workload = workload
+        if workload != first_workload or row.get("context") != other.get("context"):
+            return inconclusive("the measured workloads or cache reuse differed")
+
+    a1, b1, b2, a2 = [r["rate"] for r in runs]
+    gains = [(b1 / a1 - 1) * 100, (b2 / a2 - 1) * 100]
+    evidence["gains_pct"] = gains
+    evidence["confirmed"] = (b1 > a1 * GPU_GAIN and b2 > a2 * GPU_GAIN
+                             and other[key] > base[key] * GPU_GAIN)
+    if evidence["confirmed"] and not reuse_pair and min(b1, b2) <= base[key] * GPU_GAIN:
+        evidence["confirmed"] = False
+        return inconclusive("the repeat did not consistently beat the original one-GPU finalist by over 3%")
+    evidence["reason"] = (f"Matched {mode} gains in opposite orders were {gains[0]:+.2f}% and {gains[1]:+.2f}%. "
+                          + ("Both exceeded 3%." if evidence["confirmed"] else
+                             "Kept one GPU because the gain did not exceed 3% consistently."))
+    return evidence
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = _build_parser()
     a = ap.parse_args(argv)
+    if a.timeout <= 0:
+        ap.error("--timeout must be positive")
     if a.advanced_logging and not (a.out or a.resume):
         ap.error("Advanced logging needs --out or --resume.")
     folder = (a.resume or a.out) if a.advanced_logging else None
@@ -603,10 +696,12 @@ def _execute(ap, a):
     if a.workload != "auto":
         if a.instant_config or a.use_case == "all":
             ap.error("Choose one goal and Preview or Run to select a workload.")
-        if a.use_case in ("agents", "multi-user") and a.workload != "coding":
-            ap.error("Server goals support their default workload or coding.")
-        if a.workload == "coding" and a.use_case == "max-context":
-            ap.error("Choose Auto, Single stream or a server goal for coding.")
+        if a.use_case in ("agents", "multi-user") and a.workload in ("conv", "struct", "prose", "prefill"):
+            ap.error("Select a server workload for this goal.")
+        if a.workload in ("coding", "chat", "service", "followup", "quality") and a.use_case == "max-context":
+            ap.error("Choose Auto, Single stream or a server goal for this workload.")
+        if a.workload == "memory" and a.no_fit_prune:
+            ap.error("Memory optimization needs fit checks.")
         if a.workload == "struct" and 0 < a.max_ctx < 10240:
             ap.error("Structured output needs at least 10240 tokens of context.")
     if not 0 <= a.serve_port <= 65535:
@@ -779,7 +874,8 @@ def _execute(ap, a):
         ap.error("Compare requires Quick without advanced sweep options or targets.")
     if a.isolate and not quick_pair:
         ap.error("Controlled comparisons require Quick without advanced sweep options or targets.")
-    if not a.reps and (a.isolate or a.workload == "coding" or a.use_case in ("agents", "multi-user")):
+    if not a.reps and (a.isolate or a.workload in ("coding", "chat", "service", "followup", "quality")
+                       or a.use_case in ("agents", "multi-user")):
         reps = 3
 
     legacy_agents = False
@@ -788,9 +884,9 @@ def _execute(ap, a):
         spec = USE_CASES[name]
         if name == "agents" and legacy_agents:
             spec = replace(spec, gen_tokens=256)
-        if a.workload == "coding":
-            return replace(spec, driver="server", fixtures="coding")
-        if a.workload != "auto":
+        if a.workload in ("coding", "chat", "service", "followup", "quality"):
+            return replace(spec, driver="server", fixtures="coding" if a.workload == "coding" else "conversation")
+        if a.workload in ("conv", "struct", "prose"):
             return replace(spec, fixtures=a.workload)
         if spec.driver == "server":
             return replace(spec, fixtures="conversation")
@@ -859,17 +955,29 @@ def _execute(ap, a):
             "use_case": uc.name,
             "orthogonal_array": oa_name,
             "planned_configs": planned,
+            "workload": a.workload,
             "repetitions": reps,
             "fixtures": uc.fixtures,
             "anchor": anchor,
             "candidates": preview_candidates,
             "factors": factor_plan,
         }
+        if a.isolate == "gpu":
+            loads = 4 if reps >= 3 else 6
+            plan_doc["placement_check"] = (
+                f"The {a.max_runs}-run limit prevents confirmation. Allow {loads} loads for both orders."
+                if 0 < a.max_runs < loads else
+                f"Up to {loads} loads. Peer must beat one GPU by more than 3% in both orders.")
+        elif "gpu_topology" not in pins and any(
+                f.name == "gpu_topology" and "single" in f.levels and len(f.levels) > 1 for f in factors):
+            plan_doc["placement_check"] = "A multi-GPU lead above 3% can trigger four extra loads within the run limit."
         diagnostics.event("plan", anchor=diagnostics.settings(anchor), trials=planned, reps=reps)
         if a.json:
             print(json.dumps(plan_doc, indent=2))
         else:
             print(f"basalt-optimize (plan only, pass --run to execute)")
+            if plan_doc.get("placement_check"):
+                print(plan_doc["placement_check"])
             src_lbl = f" ({probe.pack.context_source})" if probe.pack.context_source else ""
             prof = probe.profile
             print(f"Hardware profile: vram={prof.vram_tier} ({prof.total_vram_gib:.0f} GiB total, main=GPU{prof.main_gpu}) | ram={prof.ram_tier} ({probe.hardware.ram_total_mib // 1024} GiB) | os={probe.hardware.os_name}")
@@ -910,6 +1018,8 @@ def _execute(ap, a):
     # Without a complete machine and model identity only deduplicate this invocation.
     fingerprint = cache.fingerprint or str(time.time_ns())
     previous = ledger.all_results()
+    legacy_prompts = {t.get("use_case") for t in previous
+                      if t.get("status") == "OK" and ("prompt_target" not in t or t.get("legacy_prompt"))}
     # Keep retries comparable with already scored trials in pre-change ledgers.
     legacy_agents = any(t.get("use_case") == "agents" and t.get("status") == "OK"
                         and t.get("gen_tokens", 256) == 256 for t in previous)
@@ -925,9 +1035,11 @@ def _execute(ap, a):
 
     def context_for(uc: Any) -> dict[str, Any]:
         return {
-            "measurement_version": 3 if uc.name == "agents" and not legacy_agents else 2,
+            "measurement_version": (4 if uc.driver == "server" and uc.name not in legacy_prompts
+                                    else 3 if uc.name == "agents" and not legacy_agents else 2),
             "fingerprint": fingerprint,
             "workload": asdict(uc),
+            "priority": a.workload,
             "model": resolved_model,
             "use_case": uc.name,
             "driver": uc.driver,
@@ -954,23 +1066,33 @@ def _execute(ap, a):
         view = build_result_view(current, uc.objective, use_case=uc.name, probe=probe)
         ledger.record_picks(uc.name, uc.objective, view["picks"])
 
+    def measure(cfg, uc, passes, tid="", contender=0.0):
+        if uc.driver == "server":
+            return run_server_trial(
+                engine_bin, resolved_model, cfg, probe, uc,
+                parallel=a.parallel or None, reps=passes, timeout_s=a.timeout, min_tgs=a.min_tgs,
+                calibrate=uc.name not in legacy_prompts,
+                priority=a.workload if tid else "",
+            )
+        return run_bench_trial(
+            bench_bin, resolved_model, cfg, probe, uc, contender_tps=contender,
+            reps=passes, timeout_s=a.timeout, min_tgs=a.min_tgs, trial_id=tid if a.json else "",
+        )
+
     def execute_cfg(cfg: dict[str, Any], uc: Any, context: dict[str, Any], *,
                     confirm=False, retry_key="") -> dict[str, Any]:
         nonlocal trial_counter
-        if not (a.compare_config or a.isolate):
+        if not (a.compare_config or a.isolate or retry_key):
             cfg = _size_context(cfg, probe, uc, a)
-        cfg = _apply_vision(cfg, probe, a)
+        if not retry_key or confirm:
+            cfg = _apply_vision(cfg, probe, a)
         ckey = retry_key or config_key({"config": cfg, "context": context})
         existing = ledger.get(ckey)
-        if (not a.compare_config and not a.isolate and not confirm and existing is not None and existing.get("status") == "OK"
-                and not existing.get("anomalies")):
-            refresh_picks(uc)
-            return existing
-
-        trial_counter += 1
-        tid = f"t{offset + trial_counter:03d}"
+        reusable = (not a.compare_config and not a.isolate and not confirm and existing is not None
+                    and existing.get("status") == "OK" and not existing.get("anomalies"))
+        tid = f"t{offset + trial_counter + 1:03d}"
         retrying = bool(confirm and (a.retry_flagged or a.retry_trial))
-        res = None if confirm or a.compare_config or a.isolate else cache.get(ckey, uc)
+        res = None if reusable or confirm or a.compare_config or a.isolate else cache.get(ckey, uc)
         retry_reason = ""
         # Record the link and the stopped row before the fit check, so a
         # fit-skipped retry still points back to the interrupted trial.
@@ -998,13 +1120,16 @@ def _execute(ap, a):
             print(retry_reason, file=sys.stderr, flush=True)
 
         fit_verdict = None
-        if fit_cache is not None and not retrying:
+        if fit_cache is not None:
             fv = fit_cache.check(cfg)
             fit_verdict = fv.verdict
-            diagnostics.event("fit", trial=tid, config=diagnostics.settings(cfg), ok=fv.ok,
+            diagnostics.event("fit", trial=existing["trial_id"] if reusable and fv.ok else tid,
+                              config=diagnostics.settings(cfg), ok=fv.ok,
                               verdict=fv.verdict, free_vram_min_mib=fv.free_vram_min_mib,
-                              experts_on_gpu_share=fv.experts_on_gpu_share, host_ram_mib=fv.host_ram_mib)
+                              experts_on_gpu_share=fv.experts_on_gpu_share, host_ram_mib=fv.host_ram_mib,
+                              placements=fv.placements)
             if not fv.ok:
+                trial_counter += 1
                 rec = {
                     "trial_id": tid,
                     "config_key": ckey,
@@ -1024,33 +1149,33 @@ def _execute(ap, a):
                       file=sys.stderr if a.json else sys.stdout, flush=True)
                 return rec
 
+        if reusable:
+            if fit_verdict is not None:
+                existing["fit_verdict"] = fit_verdict
+                if a.workload == "memory":
+                    existing["headroom_mib"] = fv.free_vram_min_mib
+            refresh_picks(uc)
+            return existing
+
+        trial_counter += 1
         retry_field = f" retry={quote(retry_reason, safe='')}" if retry_reason else ""
         ledger.record_pending(tid, ckey, cfg, retry_reason)
         diagnostics.event("trial_start", trial=tid, goal=uc.name, reps=reps, retry=bool(retry_reason),
                           config=diagnostics.settings(cfg))
         if res is not None:
             print(f"Reusing a matching measurement for {tid}.", file=sys.stderr)
-        elif uc.driver == "server":
-            print(f"[{tid}] RUNNING tg=0 pp=0 ctx={cfg.get('max_context') or 0} (0s){retry_field}", file=sys.stderr, flush=True)
-            res = run_server_trial(
-                engine_bin, resolved_model, cfg, probe, uc,
-                parallel=a.parallel or None, reps=reps, timeout_s=a.timeout, min_tgs=a.min_tgs,
-            )
         else:
             print(f"[{tid}] RUNNING tg=0 pp=0 ctx={cfg.get('max_context') or 0} (0s){retry_field}", file=sys.stderr, flush=True)
-            res = run_bench_trial(
-                bench_bin, resolved_model, cfg, probe, uc,
-                contender_tps=max((float(t.get("tg_tps") or 0.0)
-                                   for t in ledger.all_results()
-                                   if t.get("use_case") == uc.name and t.get("status") == "OK"),
-                                  default=0.0),
-                reps=reps, timeout_s=a.timeout, min_tgs=a.min_tgs, trial_id=tid if a.json else "",
-            )
+            contender = max((float(t.get("tg_tps") or 0.0) for t in ledger.all_results()
+                             if t.get("use_case") == uc.name and t.get("status") == "OK"), default=0.0)
+            res = measure(cfg, uc, reps, tid, contender)
         if uc.driver == "bench" and res.get("status") == "OK":
             res["reference"] = comparable_reference(baseline, probe, cfg, res.get("fixtures"))
         if not res.get("cached") and not res.get("anomalies") and not a.isolate:
             cache.put(ckey, uc, res)
         rec = {"trial_id": tid, "config_key": ckey, "config": cfg, "use_case": uc.name, **res}
+        if a.workload == "memory" and fit_cache is not None:
+            rec["headroom_mib"] = fv.free_vram_min_mib
         if fit_verdict:
             rec["fit_verdict"] = fit_verdict
         if retry_reason:
@@ -1074,6 +1199,23 @@ def _execute(ap, a):
     def objective_for(name: str) -> str:
         return "agg_tps" if name in ("agents", "multi-user") else "tg_tps"
 
+    def confirm_finalists(uc, rows):
+        pair = gpu_finalists(rows, probe, uc.objective)
+        if not pair or "gpu_topology" in pins or _host_memory_failed(rows):
+            return
+        base, other = pair
+        controlled = a.isolate == "gpu" and not (a.retry_flagged or a.retry_trial)
+        if base.get("anomalies") or other.get("anomalies"):
+            return
+        if not controlled and other[uc.objective] <= base[uc.objective] * GPU_GAIN:
+            return
+        budget = a.max_runs - trial_counter if a.max_runs else None
+        evidence = _confirm_placement(base, other, uc, probe, measure, fit_cache, reps, budget, controlled)
+        other["gpu_confirmation"] = evidence
+        diagnostics.event("gpu_confirmation", **evidence)
+        view = build_result_view(rows, uc.objective, use_case=uc.name, probe=probe)
+        ledger.record_picks(uc.name, uc.objective, view["picks"])
+
     def finalize(uc_final, final_trials, effects_last, morris_last, ceiling_info, oob_final):
         report_txt = format_terminal_report(
             probe, baseline, final_trials, effects_last, morris_last, oob_final,
@@ -1096,10 +1238,12 @@ def _execute(ap, a):
         elif best and mc_pick and mc_pick["context"] > best["context"]:
             reason = (f"Forge kept {best['context']:,} tokens because the profile at "
                       f"{mc_pick['context']:,} tokens was more than 3% slower.")
+        if best and a.workload in ("chat", "followup", "service", "quality", "memory", "prefill", "throughput", "coding"):
+            best, reason = workload_pick(eligible, uc_final.objective, a.workload, best)
         if a.compare_config and best:
             other = next((t for t in final_trials if t is not best and t["status"] == "OK"), None)
             name = "Saved profile" if best["config"].get("source") == "saved" else "Forge"
-            reason = (f"{name} selected at {best['tg_tps']:.2f} vs {other['tg_tps']:.2f} t/s "
+            reason += (f" {name} selected at {best['tg_tps']:.2f} vs {other['tg_tps']:.2f} t/s "
                       f"at {best['context']} tokens. Requested repetitions per profile: {reps}."
                       if other else f"{name} was the only successful trial. No speed comparison is available.")
             if other and min(best["tg_tps"], other["tg_tps"]) >= 0.97 * max(best["tg_tps"], other["tg_tps"]):
@@ -1135,6 +1279,9 @@ def _execute(ap, a):
                         f"can set the saved limit of {best['context']:,} tokens.")
                 longest = select_picks(final_trials, uc_final.objective)["max_context"]
                 recommendation["pick"] = "max_context" if best is longest else "balanced"
+                if a.workload in ("chat", "followup", "service", "quality", "memory", "prefill", "throughput", "coding"):
+                    recommendation["priority"] = a.workload
+                    recommendation["pick"] = "balanced"
         if recommendation:
             diagnostics.event("selection", **recommendation)
         views = {
@@ -1149,7 +1296,7 @@ def _execute(ap, a):
         write_html_report(html_path, probe, baseline, final_trials, effects_last,
                           metric_key=uc_final.objective, recommendation=recommendation,
                           view=views[uc_final.name], oob=oob_final)
-        outcome = {"trials": all_trials, "ceiling": ceiling_info, "recommendation": recommendation,
+        outcome = {"trials": all_trials, "workload": a.workload, "ceiling": ceiling_info, "recommendation": recommendation,
                    "valid": bool(cfg_path), "config_path": str(cfg_path) if cfg_path else None,
                    "html_path": str(html_path)}
         if not cfg_path:
@@ -1195,6 +1342,12 @@ def _execute(ap, a):
                 if summary_path.is_file():
                     print(summary_path.read_text(encoding="utf-8"))
             return 0
+        # Targeted retries also republish clean results from the original run.
+        for row in previous:
+            if (row.get("use_case") in target_names and row.get("status") == "OK"
+                    and not row.get("anomalies") and row.get("config_key") and row.get("config")):
+                uc = workload(row["use_case"])
+                execute_cfg(dict(row["config"]), uc, context_for(uc), retry_key=row["config_key"])
         for row in targets:
             uc = workload(str(row.get("use_case")))
             execute_cfg(dict(row["config"]), uc, context_for(uc), confirm=True,
@@ -1229,6 +1382,7 @@ def _execute(ap, a):
         saved_morris = _load_morris(previous_summary.get("morris")) if same_case else []
         raw_oob = previous_summary.get("out_of_bounds") if same_case else {}
         saved_oob = raw_oob if isinstance(raw_oob, dict) else {}
+        confirm_finalists(uc_final, final_trials)
         return finalize(uc_final, final_trials, saved_effects, saved_morris, ceiling_info,
                         saved_oob)
 
@@ -1359,6 +1513,8 @@ def _execute(ap, a):
                 all_trials.append(confirm_res)
             cur_factors = narrow_factors(cur_factors, uc_effects, oob)
 
+        if uc_name == uc_names[-1]:
+            confirm_finalists(uc, uc_trials)
         do_ceil = a.probe_ceiling if a.probe_ceiling is not None else (uc.probe_ceiling and not a.no_probe_ceiling)
         if do_ceil and uc.driver == "bench" and not a.isolate and not _host_memory_failed(uc_trials):
             eligible, _ = profile_candidates(uc_trials, probe, metric_key)

@@ -14,10 +14,13 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager, suppress
+from contextvars import copy_context
 from typing import Any
 
 from .factors import UseCaseSpec, config_to_engine_flags, config_to_server_flags, resolve_model_max_context
 from . import diagnostics
+from .engine_metrics import EngineMetrics, stream_timings
 from .probe import ProbeResult, context_limits
 
 MAX_PLAUSIBLE_TG_TPS = 2500.0
@@ -310,6 +313,8 @@ def run_bench_trial(
     # the OS file cache was empty. Keep the all-pass median for selection.
     if 1 in by_rep_tg and len(by_rep_tg) > 1 and not tg_rej:
         rates = {rep: sample["tps"] for rep, sample in zip(by_rep_tg, tg_samples)}
+        if additional:
+            metrics["decode_pass_tps"] = [rates[rep] for rep in sorted(rates)]
         metrics["first_tg_tps"] = round(rates.pop(1), 2)
         metrics["repeat_tg_tps"] = round(statistics.median(rates.values()), 2)
 
@@ -487,12 +492,152 @@ def _batch_diagnostics(rates, spread, replayed, waves=()):
     return warnings, warmup
 
 
+def _remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Trial deadline exceeded")
+    return remaining
+
+
+@contextmanager
+def _response(port, path, deadline, payload=None, session=None):
+    """A socket inactivity timeout alone cannot stop a trickle of SSE keep-alives."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=_remaining(deadline))
+    timer = None
+    try:
+        headers = {"Content-Type": "application/json"}
+        if session:
+            headers["X-Session-Id"] = session
+        conn.request("POST" if payload is not None else "GET", path,
+                     json.dumps(payload) if payload is not None else None, headers)
+        sock = conn.sock  # getresponse may transfer ownership to HTTPResponse
+        def interrupt():
+            if sock is not None:
+                with suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+        timer = threading.Timer(_remaining(deadline), interrupt)
+        timer.daemon = True
+        timer.start()
+        response = conn.getresponse()
+        try:
+            if response.status != 200:
+                if path != "/health" or response.status != 503:
+                    diagnostics.event("http_error", endpoint=path, http_status=response.status)
+                raise RuntimeError(f"HTTP {response.status} from {path}")
+            yield response
+            _remaining(deadline)
+        finally:
+            response.close()
+    except Exception as exc:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Deadline exceeded during {path}") from exc
+        raise
+    finally:
+        if timer is not None:
+            timer.cancel()
+        conn.close()
+
+
+def _read_stream(response, started, deadline, cap, observations=None, output=None):
+    if observations is None:
+        observations = {}
+    first = finish = usage = None
+    for raw in response:
+        _remaining(deadline)
+        line = raw.decode("utf-8").strip()
+        if not line or line.startswith(":"):
+            continue
+        if not line.startswith("data:"):
+            raise ValueError("Invalid server event")
+        data = line[5:].strip()
+        if data == "[DONE]":
+            observations["done"] = True
+            break
+        event = json.loads(data)
+        if not isinstance(event, dict) or event.get("error") is not None:
+            observations["server_error"] = True
+            raise RuntimeError("Server reported a stream error")
+        if "timings" in event:
+            observations["engine_timings"] = stream_timings(event["timings"])
+        if event.get("usage") is not None:
+            if usage is not None or not isinstance(event["usage"], dict):
+                raise ValueError("Invalid or duplicate usage")
+            usage = event["usage"]
+            observations["saw_usage"] = True
+        choices = event.get("choices", [])
+        if not isinstance(choices, list) or len(choices) > 1 or (not choices and not event.get("usage")):
+            raise ValueError("Invalid stream choices")
+        for choice in choices:
+            if not isinstance(choice, dict) or not isinstance(choice.get("delta", {}), dict):
+                raise ValueError("Invalid stream delta")
+            if finish is not None:
+                raise ValueError("Unexpected choice after finish")
+            delta = choice.get("delta") or {}
+            content = delta.get("content") or delta.get("reasoning_content")
+            if content is not None and not isinstance(content, str):
+                raise ValueError("Invalid streamed text")
+            if output is not None and delta.get("content"):
+                output.append(delta["content"])
+            if first is None and content:
+                first = time.monotonic()
+                observations["ttft_s"] = first - started
+            finish = choice.get("finish_reason")
+            if finish is not None:
+                observations["normal_finish"] = finish in ("length", "stop")
+        if usage is not None and finish is None:
+            raise ValueError("Usage before stream finish")
+    else:
+        raise ValueError("Incomplete stream: missing [DONE]")
+    end = time.monotonic()
+    if finish not in ("stop", "length") or first is None:
+        raise ValueError("Expected streamed text and a normal finish reason")
+    if not usage:
+        raise ValueError("Missing token usage")
+    tokens = usage.get("completion_tokens")
+    prompt = usage.get("prompt_tokens")
+    if any(not isinstance(usage.get(k, {}), dict) for k in ("prompt_tokens_details", "completion_tokens_details")):
+        raise ValueError("Invalid usage details")
+    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+    reasoning = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
+    if (type(tokens) is not int or not 1 < tokens <= cap or type(prompt) is not int or prompt <= 0
+            or usage.get("total_tokens", prompt + tokens) != prompt + tokens
+            or type(reasoning) is not int or not 0 <= reasoning <= tokens
+            or (cached is not None and (type(cached) is not int or not 0 <= cached <= prompt))):
+        raise ValueError("Invalid token usage")
+    ttft, wall = first - started, end - started
+    tps, decode_s = decode_rate(tokens, ttft, wall)
+    return dict(ok=True, tokens=tokens, decode_tokens=tokens - 1, prompt_tokens=prompt,
+                cached_tokens=cached, finish=finish, token_source="usage", wall_s=wall,
+                finished_at=end, gen_s=decode_s, ttft_s=ttft, tps=tps, reasoning_tokens=reasoning)
+
+
+def stream_chat(port, model, messages, cap, session, deadline, batch_start=None, *, output=None):
+    payload = dict(model=model, messages=messages, max_tokens=cap, temperature=0.0,
+                   reasoning_effort="none", stream=True, stream_options={"include_usage": True})
+    started = time.monotonic()
+    observations = {}
+    try:
+        with _response(port, "/v1/chat/completions", deadline, payload, session) as response:
+            sample = _read_stream(response, started, deadline, cap, observations, output)
+    except Exception as exc:
+        diagnostics.event("stream_failure", error_type=type(exc).__name__, **observations)
+        raise
+    if observations.get("engine_timings"):
+        sample["engine_timings"] = observations["engine_timings"]
+    if batch_start is not None:
+        sample["start_offset_ms"] = round((started - batch_start) * 1000, 2)
+    return sample
+
+
 def _build_messages(target_tokens: int, reuse_fraction: float, stream_id: int,
-                    wave: int = 0, coding: bool = False, detailed: bool = False) -> list[dict[str, str]]:
+                    wave: int = 0, coding: bool = False, detailed: bool = False,
+                    lengths=None) -> list[dict[str, str]]:
     # ~4 chars per token; put shared prefix in system role so Basalt's prompt-cache-root can reuse it.
     total_chars = max(128, target_tokens * 4)
     shared_chars = int(total_chars * max(0.0, min(0.95, reuse_fraction)))
     unique_chars = max(64, total_chars - shared_chars)
+    if lengths is not None:
+        shared_chars, unique_chars = lengths
     # Change the first user tokens, keeping the shared system prefix reproducible.
     tag = f"{wave:04d}-{stream_id:04d} Stream {stream_id} "
     if coding:
@@ -509,9 +654,39 @@ def _build_messages(target_tokens: int, reuse_fraction: float, stream_id: int,
     room = max(0, unique_chars - len(tag) - len(task) - 2)
     unique_block = tag + "\n" + (sample * (room // len(sample) + 1))[:room] + "\n" + task
     if shared_chars >= 256:
-        shared_block = ("System context block for agentic tool execution and code analysis. " * ((shared_chars // 66) + 1))[:shared_chars]
+        prefix = "System context block for agentic tool execution and code analysis. "
+        shared_block = (prefix * ((shared_chars // len(prefix)) + 1))[:shared_chars]
         return [{"role": "system", "content": shared_block}, {"role": "user", "content": unique_block}]
     return [{"role": "user", "content": unique_block}]
+
+
+def _calibrate(port, model, target, reuse, coding, detailed, deadline):
+    """Measure one rendered conversation before scoring. Keep every later wave the same size."""
+    def post(path, payload):
+        with _response(port, path, deadline, payload) as response:
+            return json.loads(response.read())
+
+    def count(text):
+        tokens = post("/tokenize", {"content": text})["tokens"]
+        if not isinstance(tokens, list) or not tokens:
+            raise ValueError("Missing tokenizer result")
+        return len(tokens)
+
+    messages = _build_messages(target, reuse, 0, 0, coding, detailed)
+    shared = 0
+    if len(messages) == 2:
+        prefix = messages[0]["content"]
+        shared = max(256, min(target * 16, round(len(prefix) * target * reuse / count(prefix))))
+    unique = len(messages[-1]["content"])
+    for _ in range(4):
+        messages = _build_messages(target, reuse, 0, 0, coding, detailed, (shared, unique))
+        prompt = post("/apply-template", dict(model=model, messages=messages, reasoning_effort="none"))["prompt"]
+        measured = count(prompt)
+        if abs(measured - target) <= target * 0.01:
+            return shared, unique
+        density = count(messages[-1]["content"]) / unique
+        unique = max(64, min(target * 16, unique + round((target - measured) / density)))
+    raise ValueError("Prompt calibration did not converge")
 
 
 def run_server_trial(
@@ -522,6 +697,8 @@ def run_server_trial(
     use_case: UseCaseSpec,
     *,
     parallel: int | None = None,
+    calibrate: bool = True,
+    priority: str = "",
     reps: int = 1,
     timeout_s: int = 600,
     min_tgs: float = 0.0,
@@ -545,9 +722,10 @@ def run_server_trial(
         return {"status": "ERROR", "tg_tps": 0.0, "agg_tps": 0.0, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": str(exc)}
     try:
         # Poll /health until loaded
-        deadline = time.monotonic() + min(180, timeout_s)
+        deadline = t0 + timeout_s
+        load_deadline = min(deadline, t0 + 180)
         ready = False
-        while time.monotonic() < deadline:
+        while time.monotonic() < load_deadline:
             if proc.poll() is not None:
                 stderr_f.seek(0)
                 err_txt = stderr_f.read()
@@ -561,128 +739,50 @@ def run_server_trial(
                     "error": failure_detail(err_txt, f"server exited {proc.returncode}"),
                 }
             try:
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
-                conn.request("GET", "/health")
-                resp = conn.getresponse()
-                body = resp.read().decode("utf-8", errors="replace")
-                conn.close()
-                if resp.status == 200 and json.loads(body).get("loaded") is True:
-                    ready = True
-                    break
-            except (OSError, http.client.HTTPException, json.JSONDecodeError, ValueError):
+                with _response(port, "/health", min(load_deadline, time.monotonic() + 2)) as resp:
+                    if json.loads(resp.read()).get("loaded") is True:
+                        ready = True
+                        break
+            except (OSError, http.client.HTTPException, RuntimeError, ValueError):
                 pass
-            time.sleep(0.5)
+            time.sleep(max(0, min(0.5, load_deadline - time.monotonic())))
 
         if not ready:
             return {"status": "TIMEOUT", "tg_tps": 0.0, "agg_tps": 0.0, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": "server /health load timeout"}
 
         # Query served model id
         diagnostics.event("server_ready", load_s=round(time.monotonic() - t0, 3))
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         try:
-            conn.request("GET", "/v1/models")
-            resp = conn.getresponse()
-            body = resp.read().decode("utf-8", errors="replace")
-            if resp.status != 200:
-                raise ValueError(f"HTTP {resp.status} from /v1/models")
-            models_doc = json.loads(body)
-            model_id = models_doc["data"][0]["id"]
-        except (OSError, http.client.HTTPException, json.JSONDecodeError, ValueError, KeyError, IndexError, TypeError) as exc:
+            with _response(port, "/v1/models", min(deadline, time.monotonic() + 10)) as resp:
+                model_id = json.loads(resp.read())["data"][0]["id"]
+        except TimeoutError:
+            raise
+        except (OSError, http.client.HTTPException, RuntimeError, ValueError, KeyError, IndexError, TypeError) as exc:
             return {"status": "ERROR", "tg_tps": 0.0, "agg_tps": 0.0, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": f"model discovery failed: {exc}"}
-        finally:
-            conn.close()
+
+        coding = use_case.fixtures == "coding"
+        detailed = use_case.name == "agents" and use_case.gen_tokens == 128
+        lengths = None
+        if calibrate:
+            try:
+                lengths = _calibrate(port, model_id, use_case.prompt_tokens, use_case.reuse,
+                                     coding, detailed, min(deadline, time.monotonic() + 10))
+            except (OSError, http.client.HTTPException, RuntimeError, ValueError, KeyError, TypeError) as exc:
+                _remaining(deadline)
+                diagnostics.event("calibration_unavailable", error_type=type(exc).__name__)
+        diagnostics.event("prompt_plan", target=use_case.prompt_tokens, calibrated=lengths is not None)
 
         n_streams = parallel or use_case.parallel
         results: list[dict[str, Any]] = [{} for _ in range(n_streams)]
 
         def worker(idx: int, wave: int) -> None:
-            messages = _build_messages(use_case.prompt_tokens, use_case.reuse, idx,
-                                       wave, use_case.fixtures == "coding",
-                                       detailed=use_case.name == "agents" and use_case.gen_tokens == 128)
-            req_body = json.dumps({
-                "model": model_id,
-                "messages": messages,
-                "max_tokens": use_case.gen_tokens,
-                "temperature": 0.0,
-                "reasoning_effort": "none",
-                "stream": True,
-                "stream_options": {"include_usage": True},
-            })
-            c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout_s)
-            st = time.monotonic()
-            ttft = 0.0
-            comp_toks = 0
-            prompt_toks = 0
-            cached_toks = None
-            finish = None
-            reasoning_toks = 0
-            chunks = 0
             try:
-                c.request(
-                    "POST",
-                    "/v1/chat/completions",
-                    req_body,
-                    {"Content-Type": "application/json", "X-Session-Id": f"basalt-opt-stream-{idx}"},
-                )
-                r = c.getresponse()
-                if r.status != 200:
-                    results[idx] = {"ok": False, "error": f"HTTP {r.status}", "http_status": r.status}
-                    return
-                for raw in r:
-                    ln = raw.decode("utf-8", errors="replace").strip()
-                    if not ln.startswith("data:"):
-                        continue
-                    d = ln[5:].strip()
-                    if d == "[DONE]":
-                        break
-                    try:
-                        j = json.loads(d)
-                    except ValueError:
-                        continue
-                    if j.get("usage"):
-                        u = j["usage"]
-                        comp_toks = int(u.get("completion_tokens") or comp_toks)
-                        prompt_toks = int(u.get("prompt_tokens") or prompt_toks)
-                        ptd = u.get("prompt_tokens_details") or {}
-                        if ptd.get("cached_tokens") is not None:
-                            cached_toks = int(ptd["cached_tokens"])
-                        ctd = u.get("completion_tokens_details") or {}
-                        reasoning_toks = int(ctd.get("reasoning_tokens") or reasoning_toks)
-                    for ch in j.get("choices") or []:
-                        if ch.get("finish_reason") in ("length", "stop", "tool_calls", "content_filter"):
-                            finish = ch["finish_reason"]
-                        delta = ch.get("delta") or {}
-                        if delta.get("content") or delta.get("reasoning_content"):
-                            if ttft == 0.0:
-                                ttft = time.monotonic() - st
-                            chunks += 1
-                wall = time.monotonic() - st
-                toks = comp_toks if comp_toks > 0 else chunks
-                decode_tokens = max(toks - 1, 0)
-                if decode_tokens <= 0:
-                    results[idx] = {"ok": False, "error": f"server returned {toks} token(s)"}
-                    return
-                tps, gen_s = decode_rate(toks, ttft, wall)
-                results[idx] = {
-                    "ok": True,
-                    "tokens": toks,
-                    "decode_tokens": decode_tokens,
-                    "prompt_tokens": prompt_toks,
-                    "cached_tokens": cached_toks,
-                    "finish": finish,
-                    "token_source": "usage" if comp_toks else "chunks",
-                    "wall_s": wall,
-                    "finished_at": st + wall,
-                    "start_offset_ms": round((st - w_start) * 1000, 2),
-                    "gen_s": gen_s,
-                    "ttft_s": ttft,
-                    "tps": tps,
-                    "reasoning_tokens": reasoning_toks,
-                }
+                messages = _build_messages(use_case.prompt_tokens, use_case.reuse, idx, wave,
+                                           coding, detailed, lengths)
+                results[idx] = stream_chat(port, model_id, messages, use_case.gen_tokens,
+                                           f"basalt-opt-stream-{idx}", deadline, w_start)
             except Exception as exc:
                 results[idx] = {"ok": False, "error": str(exc), "error_type": type(exc).__name__}
-            finally:
-                c.close()
 
         wave_aggs: list[float] = []
         wave_meds: list[float] = []
@@ -695,19 +795,30 @@ def run_server_trial(
         last_ok_count = 0
         waves = []
         fresh_count = max(1, reps)
+        offered = accepted = 0
+        metrics = EngineMetrics(port, deadline, _response)
+        metrics.sample("baseline", 0)
         # One diagnostic replay after all scored batches. Never rank a replay.
         while len(wave_aggs) <= fresh_count:
             replay = len(wave_aggs) == fresh_count
             wave = fresh_count - 1 if replay else len(wave_aggs)
             results[:] = [{} for _ in range(n_streams)]
-            threads = [threading.Thread(target=worker, args=(i, wave)) for i in range(n_streams)]
+            # Each worker needs its own copy of the active forge.log session.
+            threads = [threading.Thread(target=copy_context().run, args=(worker, i, wave), daemon=True)
+                       for i in range(n_streams)]
             w_start = time.monotonic()
             for th in threads:
                 th.start()
             for th in threads:
-                th.join()
+                th.join(max(0, deadline - time.monotonic()))
+            if time.monotonic() >= deadline or any(r.get("error_type") == "TimeoutError" for r in results):
+                diagnostics.event("batch_timeout", batch=wave + 1, replay=replay)
+                if replay:
+                    break
+                raise TimeoutError(f"Trial deadline exceeded during batch {wave + 1}")
             w_wall = max(0.01, time.monotonic() - w_start)
             phase = "replay" if replay else "cold" if wave == 0 else "warm"
+            engine_stats = metrics.sample(phase, wave + 1)
             ok_streams = [r for r in results if r.get("ok")]
             timing = _stream_timing(ok_streams)
             diagnostics.event("batch", phase=phase, batch=wave + 1, wall_s=w_wall, cap=use_case.gen_tokens,
@@ -757,7 +868,11 @@ def run_server_trial(
                    for r in ok_streams):
                 hit = 100.0 * sum(r["cached_tokens"] for r in ok_streams) / tot_prompt
             finishes = [r["finished_at"] for r in ok_streams]
-            waves.append(dict(phase=phase, **timing,
+            waves.append(dict(phase=phase, **timing, **(engine_stats or {}),
+                              completion_min=min(r["tokens"] for r in ok_streams),
+                              completion_max=max(r["tokens"] for r in ok_streams),
+                              prompt_min=min(r["prompt_tokens"] for r in ok_streams),
+                              prompt_max=max(r["prompt_tokens"] for r in ok_streams),
                               tokens=total_toks, wall_s=round(w_wall, 3),
                               finish_gap_ms=round((max(finishes) - min(finishes)) * 1000, 1),
                               agg_tps=round(total_toks / w_wall, 2),
@@ -767,6 +882,11 @@ def run_server_trial(
             if replay:
                 break
             last_ok_count = len(ok_streams)
+            for stream in ok_streams:
+                values = stream.get("engine_timings", {})
+                if 0 <= values.get("draft_n_accepted", -1) <= values.get("draft_n", -1):
+                    offered += values["draft_n"]
+                    accepted += values["draft_n_accepted"]
             reasoning = sum(int(r.get("reasoning_tokens", 0) or 0) for r in ok_streams)
             wave_aggs.append(total_toks / w_wall)
             wave_samples.append({"tps": total_toks / w_wall, "tokens": float(total_toks), "wall_s": w_wall})
@@ -800,12 +920,32 @@ def run_server_trial(
         ttft_max_ms = round(statistics.median(wave_ttft_maxs), 1)
         cache_hit_pct = round(statistics.median(wave_hits), 1) if wave_hits else None
         warnings, warmup = _batch_diagnostics(wave_aggs, agg_spread, waves[-1]["phase"] == "replay", waves)
+        target = use_case.prompt_tokens
+        if calibrate and any(abs(w[k] - target) > target * 0.05 for w in waves
+                             if w["phase"] != "replay" for k in ("prompt_min", "prompt_max")):
+            warnings.append(f"Actual prompt length differed from the {target:,}-token target by more than 5%.")
 
         if min_tgs > 0 and min_s < min_tgs:
             return {"status": "SLOW", "tg_tps": med_s, "agg_tps": agg_tps, "min_stream_tps": min_s, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": f"min_stream_tps {min_s} < {min_tgs}"}
 
+        extra = {}
+        if offered:
+            extra["acceptance_pct"] = round(100 * accepted / offered, 2)
+        if priority in ("service", "followup", "quality"):
+            from .checks import sustained, quality_checks
+            from types import SimpleNamespace
+            if priority == "quality":
+                extra["answers"] = quality_checks(port, model_id, int(cfg.get("max_context") or 4096),
+                                                  None, trial_deadline=deadline)
+            else:
+                options = SimpleNamespace(duration=5 if priority == "service" else 0,
+                                          conversations=4, ttft_target=2, latency_target=10)
+                extra["service"] = sustained(port, model_id, n_streams, options, metrics,
+                                             trial_deadline=deadline)[0]
+            _remaining(deadline)
         return {
             "status": "OK",
+            **extra,
             "tg_tps": med_s,
             "agg_tps": agg_tps,
             "valid_reps": len(wave_samples),
@@ -820,6 +960,9 @@ def run_server_trial(
             "reasoning_tokens": reasoning,
             "waves": waves,
             "gen_tokens": use_case.gen_tokens,
+            "prompt_target": target,
+            "legacy_prompt": not calibrate,
+            "prompt_calibrated": lengths is not None,
             "fixtures": use_case.fixtures,
             "extra_reps": fresh_count - max(1, reps),
             "pp_tps": 0.0,
@@ -829,6 +972,9 @@ def run_server_trial(
             "elapsed_s": round(time.monotonic() - t0, 2),
             "engine_flags": srv_flags,
         }
+    except TimeoutError as exc:
+        return dict(status="TIMEOUT", tg_tps=0.0, agg_tps=0.0, pp_tps=0.0,
+                    elapsed_s=round(time.monotonic() - t0, 2), error=str(exc))
     finally:
         _kill_pg(proc)
         stderr_f.close()

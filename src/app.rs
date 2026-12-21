@@ -547,7 +547,7 @@ impl Forge {
         }
     }
 
-    pub fn verify_profile(&mut self, cx: &mut Context<Self>) {
+    pub fn verify_profile(&mut self, extended: bool, cx: &mut Context<Self>) {
         if self.s.active_run.is_some() {
             self.notice("Stop the active run before checking a profile.", true);
             return;
@@ -617,6 +617,9 @@ impl Forge {
         self.notice("Checking the saved profile…", false);
         let (tx, rx) = async_channel::unbounded();
         let mut args = verify::verify_args(&script, &root, &config_path);
+        if extended {
+            args.extend(["--sustained".into(), "--quality".into()]);
+        }
         if request.options.advanced_logging {
             args.extend(["--log-dir".into(), request.run_dir.clone()]);
         }
@@ -989,6 +992,17 @@ impl Forge {
                     .and_then(|verify| verify.error.clone());
                 if let Some(error) = error {
                     self.notice(format!("Profile check failed: {error}"), true);
+                } else if self
+                    .s
+                    .verify
+                    .as_ref()
+                    .and_then(|v| v.report.as_ref())
+                    .is_some_and(|r| r.needs_review())
+                {
+                    self.notice(
+                        "Check finished. Review the service targets and answer checks.",
+                        true,
+                    );
                 } else {
                     self.notice("Profile check finished.", false);
                 }

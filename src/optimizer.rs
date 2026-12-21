@@ -374,11 +374,22 @@ fn validate(opts: &FormOptions) -> Result<(Numbers, Pairs, Pairs), String> {
         timeout: parse_u64_field("Timeout", &opts.timeout, 1)?,
     };
     if opts.mode != Mode::Instant {
+        if opts.workload == "memory" && opts.no_fit_prune {
+            return Err(
+                "GPU headroom requires fit checks. Enable fit pruning or choose another workload."
+                    .into(),
+            );
+        }
         if !opts.workload.is_empty()
             && (opts.goal == Goal::All
-                || (opts.workload == "coding" && opts.goal == Goal::MaxContext)
-                || (opts.workload != "coding"
-                    && matches!(opts.goal, Goal::Agents | Goal::MultiUser)))
+                || (matches!(
+                    opts.workload.as_str(),
+                    "coding" | "chat" | "followup" | "service" | "quality"
+                ) && opts.goal == Goal::MaxContext)
+                || (matches!(
+                    opts.workload.as_str(),
+                    "conv" | "prose" | "struct" | "prefill"
+                ) && matches!(opts.goal, Goal::Agents | Goal::MultiUser)))
         {
             return Err("Choose the default benchmark workload for this goal.".into());
         }

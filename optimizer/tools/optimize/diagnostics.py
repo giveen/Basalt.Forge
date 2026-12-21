@@ -18,6 +18,10 @@ _current = ContextVar("forge_log", default=None)
 _fields = "index,memory.used,memory.free,utilization.gpu,utilization.memory,clocks.sm,power.draw,temperature.gpu"
 
 
+def enabled():
+    return _current.get() is not None
+
+
 def event(kind, **data):
     log = _current.get()
     if log:

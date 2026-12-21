@@ -17,11 +17,57 @@ pub struct PromptResult {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct ServiceResult {
+    pub concurrency: u64,
+    pub elapsed_s: f64,
+    pub failure_pct: Option<f64>,
+    pub attempted: u64,
+    pub failed: u64,
+    pub unstarted: u64,
+    pub followups: u64,
+    pub within_targets: u64,
+    pub ttft_target_s: f64,
+    pub latency_target_s: f64,
+    pub goodput_rps: f64,
+    pub aggregate_tps: f64,
+    pub worst_tps: f64,
+    pub median_ttft_ms: Option<f64>,
+    pub median_latency_ms: Option<f64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct QualityResult {
+    pub name: String,
+    pub status: String,
+    pub baseline: Option<String>,
+    pub comparison: Option<String>,
+    pub prompt_tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct VerifyReport {
     #[serde(default)]
     pub model: String,
     #[serde(default)]
     pub prompts: Vec<PromptResult>,
+    #[serde(default)]
+    pub service: Vec<ServiceResult>,
+    #[serde(default)]
+    pub quality: Vec<QualityResult>,
+    #[serde(default)]
+    pub lossy_settings: Vec<String>,
+}
+
+impl VerifyReport {
+    pub fn needs_review(&self) -> bool {
+        self.quality
+            .iter()
+            .any(|q| q.status != "passed" || q.baseline.as_ref().is_some_and(|s| s != "passed"))
+            || self
+                .service
+                .iter()
+                .any(|s| s.failed > 0 || s.unstarted > 0 || s.within_targets < s.attempted)
+    }
 }
 
 #[derive(Deserialize)]
@@ -30,10 +76,8 @@ struct Envelope {
     ok: bool,
     #[serde(default)]
     error: String,
-    #[serde(default)]
-    model: String,
-    #[serde(default)]
-    prompts: Vec<PromptResult>,
+    #[serde(flatten)]
+    report: VerifyReport,
 }
 
 pub fn totals_files(config: &Path, root: &Path) -> Vec<std::path::PathBuf> {
@@ -67,13 +111,10 @@ pub fn verify_args(script: &Path, root: &Path, config: &Path) -> Vec<String> {
 pub fn parse_output(stdout: &str, stderr: &str, code: Option<i32>) -> Result<VerifyReport, String> {
     match serde_json::from_str::<Envelope>(stdout.trim()) {
         Ok(envelope) if envelope.ok => {
-            if envelope.prompts.is_empty() {
+            if envelope.report.prompts.is_empty() {
                 return Err("The profile check returned no prompt results.".into());
             }
-            Ok(VerifyReport {
-                model: envelope.model,
-                prompts: envelope.prompts,
-            })
+            Ok(envelope.report)
         }
         Ok(envelope) => Err(if envelope.error.trim().is_empty() {
             match code {
@@ -138,6 +179,24 @@ mod tests {
                 "/tmp/run folder/basalt_config.json",
             ]
         );
+    }
+
+    #[test]
+    fn extended_check_flags_misses_without_losing_results() {
+        let json = r#"{"ok":true,"prompts":[{"name":"Code"}],
+            "quality":[{"name":"Retrieval","status":"passed","prompt_tokens":7898}],
+            "service":[{"concurrency":2,"elapsed_s":10.5,"attempted":8,"failed":0,"unstarted":0,
+            "followups":4,"within_targets":7,"ttft_target_s":2,"latency_target_s":10,
+            "goodput_rps":3.2,"aggregate_tps":120,"worst_tps":43}]}"#;
+        let mut report = parse_output(json, "", Some(0)).unwrap();
+        assert!(report.needs_review());
+        report.service[0].within_targets = 8;
+        assert!(!report.needs_review());
+        report.quality[0].status = "unavailable".into();
+        assert!(report.needs_review());
+        report.quality[0].status = "passed".into();
+        report.quality[0].baseline = Some("failed".into());
+        assert!(report.needs_review());
     }
 
     #[test]

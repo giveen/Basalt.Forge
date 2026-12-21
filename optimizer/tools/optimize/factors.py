@@ -110,8 +110,9 @@ class FitVerdict:
     verdict: str
     why: str = ""
     free_vram_min_mib: int = 0
-    experts_on_gpu_share: float = 0.0
+    experts_on_gpu_share: float | None = None
     host_ram_mib: int = 0
+    placements: tuple = ()
 
 
 def _flag_supported_for_arch(flag_name: str, probe: ProbeResult) -> bool:
@@ -958,14 +959,25 @@ class FitCache:
         why = str(mem.get("why", ""))
         cards = mem.get("cards") or []
         free_min = min((int(c.get("free", 0) or 0) - int(c.get("used", 0) or 0) for c in cards), default=0) // (1024 * 1024)
-        share_sum = sum(float((c.get("experts") or {}).get("share", 0.0) or 0.0) for c in cards)
+        # Peer slots can duplicate main-card experts. Use the plan's host complement.
+        total = (mem.get("experts") or {}).get("total")
+        host = (mem.get("host") or {}).get("experts")
+        share = None
+        if type(total) is int and total > 0 and type(host) is int and 0 <= host <= total:
+            share = round((total - host) / total, 4)
+        placement = dict(total_experts=total, host_experts=host, cards=[
+            dict(device=c.get("device"), visible=c.get("visible"), role=c.get("role"),
+                 used_bytes=c.get("used"), kv_bytes=(c.get("kv") or {}).get("bytes"),
+                 expert_slots=(c.get("experts") or {}).get("count"),
+                 full_context_slots=(c.get("experts") or {}).get("full")) for c in cards])
         host_mib = int((mem.get("host") or {}).get("total", 0) or 0) // (1024 * 1024)
         return FitVerdict(
             ok=(verdict_str != "no"),
             verdict=verdict_str,
             why=why,
             free_vram_min_mib=free_min,
-            experts_on_gpu_share=round(share_sum, 4),
+            experts_on_gpu_share=share,
+            placements=(placement,),
             host_ram_mib=host_mib,
         )
 
@@ -990,7 +1002,7 @@ class FitCache:
                 verdict="fits" if all(x.verdict == "fits" for x in verdicts) else "unknown",
                 why="",
                 free_vram_min_mib=min(x.free_vram_min_mib for x in verdicts),
-                experts_on_gpu_share=max(x.experts_on_gpu_share for x in verdicts),
+                placements=tuple(plan for x in verdicts for plan in x.placements),
                 host_ram_mib=max(x.host_ram_mib for x in verdicts),
             )
             self._cache[key] = v

@@ -305,6 +305,13 @@ impl Forge {
             ("Prose", "prose"),
             ("Structured output", "struct"),
             ("Coding", "coding"),
+            ("Interactive chat", "chat"),
+            ("Agent follow-ups", "followup"),
+            ("Service targets", "service"),
+            ("Long prefill", "prefill"),
+            ("Throughput", "throughput"),
+            ("GPU headroom", "memory"),
+            ("Quality first", "quality"),
         ];
         options = options
             .child(label("Benchmark workload", 12.5, SOFT))
@@ -317,10 +324,12 @@ impl Forge {
                             key.is_empty()
                                 || form.workload == *key
                                 || (form.goal != Goal::All
-                                    && if *key == "coding" {
-                                        form.goal != Goal::MaxContext
-                                    } else {
-                                        !server
+                                    && match *key {
+                                        "coding" | "chat" | "followup" | "service" | "quality" => {
+                                            form.goal != Goal::MaxContext
+                                        }
+                                        "memory" | "throughput" => true,
+                                        _ => !server,
                                     })
                         })
                         .map(|(i, (name, key))| {
@@ -337,8 +346,28 @@ impl Forge {
                         }),
                 ),
             );
-        if server || form.workload == "coding" {
-            options = options.child(label("Fresh prompts determine speed. The final replay measures cache reuse separately. Coding measures generation speed on a Python task.",12., MUTED).w_full());
+        let hint = match form.workload.as_str() {
+            "chat" => "Prefer a faster first token. Slowest stream speed breaks ties.",
+            "followup" => {
+                "Prefer lower follow-up latency in two-turn conversations. Cache reuse breaks ties."
+            }
+            "service" => {
+                "Prefer more requests per second with first token within 2 s and completion within 10 s."
+            }
+            "prefill" => "Prefer faster prompt processing at the largest shared test depth.",
+            "memory" => "Prefer more estimated free VRAM on the tightest card.",
+            "quality" => {
+                "Run answer checks on each candidate. Most correct answers wins, then speed."
+            }
+            "throughput" => "Prefer the highest measured throughput among eligible settings.",
+            "coding" => "Measure Python generation speed. Forge never executes model output.",
+            _ if server => {
+                "Fresh prompts determine speed. The final replay measures cache reuse separately."
+            }
+            _ => "",
+        };
+        if !hint.is_empty() {
+            options = options.child(label(hint, 12., MUTED).w_full());
         }
         if (!form.full && form.goal != Goal::All) || !form.isolate.is_empty() {
             options = options.child(label("Quick comparison", 12.5, SOFT)).child(
@@ -364,7 +393,9 @@ impl Forge {
                     }),
                 ),
             );
-            if !form.isolate.is_empty() {
+            if form.isolate == "gpu" {
+                options = options.child(label("One GPU, peer, peer, one GPU. Each load uses the same settings and defaults to three passes. Peer must beat one GPU by more than 3% in both orders.", 12., MUTED).w_full());
+            } else if !form.isolate.is_empty() {
                 options = options.child(label("Both trials use the same context and workload. The default is three passes. Clear pins for the setting being compared.",12.,MUTED).w_full());
             }
         }
@@ -1210,6 +1241,13 @@ impl Forge {
                                 "struct" => "Structured output",
                                 "prose" => "Prose",
                                 "coding" => "Coding",
+                                "chat" => "Interactive chat",
+                                "followup" => "Agent follow-ups",
+                                "service" => "Service targets",
+                                "prefill" => "Long prefill",
+                                "throughput" => "Throughput",
+                                "memory" => "GPU headroom",
+                                "quality" => "Quality first",
                                 _ => "Goal default",
                             },
                             FG,
