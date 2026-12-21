@@ -76,13 +76,21 @@ impl Forge {
             fmt_duration(elapsed)
         );
         let header = self.page_header(
-            "Running optimizer",
+            match run.request.mode {
+                Mode::Plan => "Preparing preview",
+                Mode::Instant => "Preparing instant profile",
+                Mode::Run => "Running optimizer",
+            },
             detail,
             Some(
                 action(
                     cx,
                     "run-stop",
-                    danger_button("Stop run"),
+                    danger_button(if run.request.mode == crate::optimizer::Mode::Plan {
+                        "Cancel preview"
+                    } else {
+                        "Stop run"
+                    }),
                     |ui, window, cx| ui.ask_stop(window, cx),
                 )
                 .into_any_element(),
@@ -197,8 +205,9 @@ impl Forge {
             .iter()
             .filter_map(|trial| super::result::retry_link(trial.retry.as_deref()?))
             .collect();
-        let mut trials_panel =
-            panel().child(section_title("Trials", "Latest results appear first."));
+        let mut trials_panel = panel().when(run.request.mode == Mode::Run, |d| {
+            d.child(section_title("Trials", "Latest results appear first."))
+        });
         if let Some(line) = run
             .log
             .last()
@@ -450,9 +459,9 @@ impl Forge {
                 .w_full()
                 .gap(px(14.))
                 .child(header)
-                .child(stats)
                 .when(run.request.mode == Mode::Run, |page| {
-                    page.child(super::throughput::live(&run.live_trials, server))
+                    page.child(stats)
+                        .child(super::throughput::live(&run.live_trials, server))
                 })
                 .child(trials_panel)
                 .child(log_panel),

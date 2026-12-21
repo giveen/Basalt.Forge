@@ -364,7 +364,7 @@ impl Forge {
                 ],
             ))
             .child(label(
-                "Forge also searches <install>/models, a sibling models folder, and the last selected model folder.",
+                "Forge also searches <install>/models and a sibling models folder. Leave this field empty to include the last selected model folder.",
                 12.5,
                 MUTED,
             ));

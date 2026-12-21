@@ -691,7 +691,7 @@ def _run_gpu_plan(engine_bin: str, model_path: Path, extra_args: list[str]) -> d
                 return json.loads(line)
             except json.JSONDecodeError:
                 pass
-    return {"error": text or f"gpu-plan exited with {rc}"}
+    return {"error": text or f"gpu-plan exited with {rc}", "inconclusive": True}
 
 
 def _is_exl3_or_stq_type(tid: int) -> bool:

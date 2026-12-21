@@ -93,7 +93,12 @@ fn setting(key: &str, value: Option<&Value>) -> String {
         "{name} {}",
         value
             .map(|v| setting_value(key, v))
-            .unwrap_or_else(|| "default".into())
+            .unwrap_or_else(|| match key {
+                "vision" => "off",
+                "gpu_share" | "answer_room" => "auto",
+                _ => "default",
+            }
+            .into())
     )
 }
 
@@ -616,6 +621,11 @@ fn speed_comparison(winner: &Value, trials: &[Value], metric: &str) -> Option<St
             t["status"] == "OK"
                 && t["trial_id"] != winner["trial_id"]
                 && t["fixtures"] == winner["fixtures"]
+                && ["ram_experts_mib", "spill_bytes"].iter().all(|k| {
+                    (t[*k].as_f64().unwrap_or_default() > 0.)
+                        == (winner[*k].as_f64().unwrap_or_default() > 0.)
+                })
+                && (t["fit_verdict"] == "ram") == (winner["fit_verdict"] == "ram")
         })
         .map(|t| rate_of(t, metric))
         .fold(0., f64::max);
@@ -974,9 +984,9 @@ fn profile_summary(
             .when_some(speed_comparison(trial, trials, metric), |d, comparison| {
                 d.child(label(comparison, 13., FG))
             })
-            .child(mono(config_brief(trial), 11.5, SOFT).w_full());
+            .child(label(config_brief(trial), 13., SOFT).w_full());
         let mut note = if metric == "agg_tps" {
-            "Total throughput counts all concurrent streams.".to_owned()
+            "Total includes the wait for first tokens across all streams. Per-stream decode starts after the first token, so it can be higher.".to_owned()
         } else {
             "Decode uses a short prompt. Speed can change at longer contexts.".to_owned()
         };
@@ -1007,10 +1017,12 @@ fn profile_summary(
         .when_some(info.memory_note, |d, note| d.child(label(note.to_owned(), 12., MUTED).w_full()))
         .when(!info.anomalies.is_empty(), |d| {
             d.child(label("What lowered confidence", 13., AMBER).font_family("BasaltMedium"))
-                .child(label(if info.anomalies.iter().any(|s| s.contains("varied")) {
-                    "Pause other GPU workloads and repeat the run with more repetitions before relying on this speed."
+                .child(label(if info.anomalies.iter().any(|s| s.contains("Prefill")) {
+                    "Prefill shows the median of accepted passes. Alternating speeds can reflect host memory pressure or file caching. Check free RAM and compare the individual passes."
+                } else if info.anomalies.iter().any(|s| s.contains("varied")) {
+                    "Use Repetitions to check stability on an idle machine. More passes alone cannot remove variability."
                 } else {
-                    "Repeat the test with a representative workload before relying on this result."
+                    "Choose a representative Benchmark workload. Extended check tests service and answers separately."
                 }, 13., FG).w_full())
                 .children(
                     info.anomalies
@@ -1113,6 +1125,26 @@ fn verify_panel(verify: &crate::state::VerifyState) -> Div {
     let Some(report) = &verify.report else {
         return card;
     };
+    if !report.quality.is_empty() {
+        let passed = report
+            .quality
+            .iter()
+            .filter(|q| q.status == "passed")
+            .count();
+        let (verdict, color) = if report.needs_review() {
+            ("Review results", AMBER)
+        } else {
+            ("Extended check passed", GREEN)
+        };
+        card = card.child(label(
+            format!(
+                "{verdict} · {passed}/{} answers passed",
+                report.quality.len()
+            ),
+            14.,
+            color,
+        ));
+    }
     let mut table = col().w_full().gap(px(0.));
     table = table.child(
         row()
@@ -1217,8 +1249,9 @@ fn verify_panel(verify: &crate::state::VerifyState) -> Div {
                 .map(|s| format!(" · baseline {s}"))
                 .unwrap_or_default();
             let size = check
-                .prompt_tokens
-                .map(|v| format!(" · {} prompt tokens", grouped_number(v)))
+                .reason
+                .as_ref()
+                .map(|v| format!(" · {v}"))
                 .unwrap_or_default();
             card = card.child(
                 label(
@@ -1250,11 +1283,11 @@ fn verify_panel(verify: &crate::state::VerifyState) -> Div {
         card = card.child(
             label(
                 format!(
-                    "The server reported {} reasoning tokens, but reasoning was requested off.",
+                    "The server counted {} reasoning tokens. Some templates, including Mistral 5, use minimal reasoning even when asked to turn it off.",
                     grouped_number(reasoning)
                 ),
                 12.,
-                AMBER,
+                MUTED,
             )
             .w_full()
             .min_w_0(),
@@ -1278,6 +1311,9 @@ fn saved_limits(config: &Value) -> String {
         limits.push(format!("Saved context {} tokens", grouped_number(ctx)));
     }
     if let Some(model) = config["models"][0].as_object() {
+        if let Some(gpu) = model.get("gpu").and_then(Value::as_str) {
+            limits.push(format!("GPU {gpu}"));
+        }
         let vision = model.get("vision").and_then(Value::as_str).unwrap_or("off");
         limits.push(format!("Vision {vision}"));
     }
@@ -1326,6 +1362,13 @@ fn start_with_card(root: &str, config_path: &str, cx: &Context<Forge>) -> Div {
         .border_1()
         .border_color(rgba(BORDER_SUBTLE))
         .child(mono(command.clone(), 12., SECOND).w_full().min_w_0())
+        .when(cfg!(windows), |d| {
+            d.child(label(
+                "Keep the leading & to run a quoted path in PowerShell.",
+                12.,
+                MUTED,
+            ))
+        })
         .child(copy_start_button(command, cx))
 }
 
@@ -1616,6 +1659,17 @@ impl Forge {
                 } else {
                     id.clone()
                 };
+                if status == "SKIP_PRED" {
+                    table = table.child(
+                        label(
+                            format!("{ids} · Skipped during planning · {error}"),
+                            12.,
+                            MUTED,
+                        )
+                        .w_full(),
+                    );
+                    continue;
+                }
                 let copied = error.to_string();
                 table = table.child(
                     row()
@@ -1740,6 +1794,7 @@ impl Forge {
         );
         let mut header_actions = row().gap(px(8.));
         if mode == Mode::Plan
+            && res.outcome["blocked"].is_null()
             && res.status == "done"
             && !verifying
             && self.s.active_run.is_none()
@@ -1809,7 +1864,7 @@ impl Forge {
                         "Verify profile"
                     },
                 ),
-                |ui, _, cx| ui.verify_profile(false, cx),
+                |ui, window, cx| ui.ask_verify(false, window, cx),
             ));
         } else if actions.verifying {
             header_actions = header_actions.child(disabled_button("Verifying profile…"));
@@ -1835,7 +1890,7 @@ impl Forge {
             match res.status.as_str() {
                 "done" => GREEN,
                 "failed" => RED,
-                "cancelled" | "interrupted" => AMBER,
+                "cancelled" | "interrupted" | "blocked" => AMBER,
                 _ => MUTED,
             }
         };
@@ -1921,7 +1976,7 @@ impl Forge {
                 )
                 .when(actions.verify, |d| d.child(action(
                     cx, "result-extended", secondary_button("Extended check"),
-                    |ui, _, cx| ui.verify_profile(true, cx),
+                    |ui, window, cx| ui.ask_verify(true, window, cx),
                 ).tooltip(|_, cx| cx.new(|_| super::runs::PathTooltip {
                     text: "Test sustained conversations and fixed answers. Vision profiles include an image. Results clear when you open another run.".into(),
                 }).into())))
@@ -1950,7 +2005,7 @@ impl Forge {
                     .child(action(
                         cx,
                         "open-forge-log",
-                        secondary_button("Open forge.log"),
+                        secondary_button("Open diagnostics (JSON Lines)"),
                         move |ui, _, cx| ui.open_path(&log, cx),
                     ))
                     .child(label(
@@ -2085,6 +2140,13 @@ impl Forge {
                                 .w_full()
                                 .min_w_0(),
                         );
+                        if cfg!(windows) {
+                            profile = profile.child(label(
+                                "Keep the leading & to run a quoted path in PowerShell.",
+                                12.,
+                                MUTED,
+                            ));
+                        }
                         if !res.config.is_null() {
                             profile = profile.child(config_json_block(
                                 &res.config,
@@ -2120,9 +2182,26 @@ impl Forge {
                             .any(|t| t["status"] == "OK" && t["waves"].is_null())
                     })
                 {
-                    facts.push(fact_card("Community reference",
-                        "No comparable benchmark was available.",
-                        vec!["Forge checks the workload, hardware, model quantization, KV and GPU mode before showing a speed.".into()]));
+                    let kv = res.config["models"][0]["kv"].as_str().unwrap_or("default");
+                    let other_kv = groups
+                        .last()
+                        .and_then(|(_, rows)| {
+                            rows.iter().find_map(|row| row["reference"]["kv"].as_str())
+                        })
+                        .filter(|v| *v != kv);
+                    let explanation = match other_kv {
+                        Some(other) => format!(
+                            "A trial matched a reference with {other} KV. The saved profile uses {kv} KV."
+                        ),
+                        None => format!(
+                            "Preview uses the starting configuration. The saved profile uses {kv} KV. The workload, hardware, quantization and GPU mode must also match."
+                        ),
+                    };
+                    facts.push(fact_card(
+                        "Community reference",
+                        "No benchmark matched the saved profile.",
+                        vec![explanation],
+                    ));
                 }
                 let ceiling = if res.summary.get("ceiling").is_some_and(|v| v.is_object()) {
                     &res.summary["ceiling"]
@@ -2192,6 +2271,17 @@ impl Forge {
                         .unwrap_or_else(|| legacy_trial_notes(trial))
                         .into_iter()
                         .filter(|note| failure.is_empty() || note.text != failure)
+                        .filter(|note| {
+                            !trial["waves"].is_array()
+                                || ![
+                                    "First batch ·",
+                                    "Warm, fresh input ·",
+                                    "Replay (unscored) ·",
+                                    "Fresh follow-up ·",
+                                ]
+                                .iter()
+                                .any(|prefix| note.text.starts_with(prefix))
+                        })
                         .collect();
                     body = body.child(
                         panel()
@@ -2208,7 +2298,43 @@ impl Forge {
                                     }
                                 },
                             ))
-                            .when(!failure.is_empty(), |d| {
+                            .when_some(trial["waves"].as_array(), |d, waves| {
+                                let cells = |values: [String; 5]| {
+                                    row().gap(px(6.)).children(
+                                        values.into_iter().map(|s| label(s, 12., SOFT).flex_1()),
+                                    )
+                                };
+                                d.child(cells(
+                                    [
+                                        "Batch",
+                                        "Total t/s",
+                                        "Per stream t/s",
+                                        "First token (ms)",
+                                        "Cache hit (%)",
+                                    ]
+                                    .map(String::from),
+                                ))
+                                .children(
+                                    waves.iter().enumerate().map(|(i, w)| {
+                                        cells([
+                                            format!(
+                                                "{} · {}",
+                                                i + 1,
+                                                if w["phase"] == "replay" {
+                                                    "Replay (unscored)"
+                                                } else {
+                                                    w["phase"].as_str().unwrap_or("Fresh")
+                                                }
+                                            ),
+                                            compact_value(&w["agg_tps"]),
+                                            compact_value(&w["tg_tps"]),
+                                            compact_value(&w["ttft_ms"]),
+                                            compact_value(&w["cache_hit_pct"]),
+                                        ])
+                                    }),
+                                )
+                            })
+                            .when(!failure.is_empty() && trial["status"] != "SKIP_PRED", |d| {
                                 let text = failure.clone();
                                 d.child(label(failure, 12., AMBER)).child(action(
                                     cx,
@@ -2234,7 +2360,12 @@ impl Forge {
                 let doc = &res.outcome;
                 let mut plan =
                     panel().child(section_title("What Forge will test", preview_scope(doc)));
-                if doc.is_object() {
+                if doc["blocked"].is_string() {
+                    plan = panel().child(section_title(
+                        "No trials planned",
+                        "Return to Optimize to check the settings.",
+                    ));
+                } else if doc.is_object() {
                     let rows = col()
                         .w_full()
                         .child(summary_line(
@@ -2268,6 +2399,15 @@ impl Forge {
                             },
                         )
                         .child(plan_field(doc, "gpu_topology", "GPU mode", "GPU modes"))
+                        .when_some(
+                            doc["single_gpu"].as_u64().filter(|_| {
+                                doc["anchor"]["gpu_topology"] == "single"
+                                    || doc["candidates"].as_array().is_some_and(|rows| {
+                                        rows.iter().any(|c| c["gpu_topology"] == "single")
+                                    })
+                            }),
+                            |d, id| d.child(summary_line("One card", format!("GPU {id}"))),
+                        )
                         .child(plan_field(doc, "kv", "KV format", "KV formats"))
                         .child(plan_field(
                             doc,
@@ -2300,9 +2440,12 @@ impl Forge {
                             rows.child(summary_line("GPU comparison", text.to_owned()))
                         })
                         .when_some(reference_text(&doc["reference"]), |rows, text| {
-                            rows.child(summary_line("Starting profile reference", text))
+                            rows.child(summary_line(
+                                "Starting reference (may differ from saved KV)",
+                                text,
+                            ))
                         });
-                    plan = plan.child(rows).child(self.settings_disclosure(cx));
+                    plan = plan.child(rows).child(label("Context is an estimate. Forge checks available memory again before benchmarking, so the tested limit can change.",12.,MUTED).w_full()).child(self.settings_disclosure(cx));
                     if let Some(candidates) = doc["candidates"].as_array().filter(|c| !c.is_empty())
                     {
                         let changes = differences(&candidates.iter().collect::<Vec<_>>());
@@ -2701,7 +2844,7 @@ mod tests {
             super::differences(&[&a, &b]),
             [
                 "GPU share 4:1 · Draft window 8",
-                "GPU share default · Draft window off"
+                "GPU share auto · Draft window off"
             ]
         );
         assert_eq!(super::grouped_number(1048576), "1,048,576");
@@ -2781,6 +2924,15 @@ mod tests {
             super::speed_comparison(&new, &groups[0].1, "agg_tps").unwrap(),
             "The saved profile was 5.0% faster than the next fastest profile."
         );
+    }
+
+    #[test]
+    fn speed_comparison_excludes_different_residency() {
+        let winner = json!({"trial_id":"a","status":"OK","agg_tps":217});
+        let spilled = json!({"trial_id":"b","status":"OK","agg_tps":41,"ram_experts_mib":2048});
+        assert!(super::speed_comparison(&winner, &[spilled], "agg_tps").is_none());
+        assert_eq!(super::setting("vision", None), "Vision off");
+        assert_eq!(super::setting("gpu_share", None), "GPU share auto");
     }
 
     #[test]

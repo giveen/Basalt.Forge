@@ -1,6 +1,7 @@
 """Opt-in saved-profile checks. Keep generated content local to each conversation."""
 import http.client
 import json
+import re
 import statistics
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -124,7 +125,25 @@ def _retrieval(port, model, context, deadline):
     raise ValueError("Unable to size retrieval prompt")
 
 
-def _evaluate(name, message):
+_EXPECTED = {"Retrieval": "734195", "Image colors": "red blue", "Arithmetic": "37",
+             "Ordering": "mira", "Code reading": "30", "Conversation update": "lime 27",
+             "Sampled calculation": "121"}
+
+
+def _plain_answer(content):
+    text = content.strip().lower()
+    fenced = re.fullmatch(r"```(?:\w+)?\s*\n(.*?)\n?```", text, re.S)
+    if fenced:
+        text = fenced[1].strip()
+    # Accept presentation markup without extracting numbers from explanations.
+    for marker in ("**", "__", "`", "*", "_"):
+        text = text.removesuffix(".").strip()
+        if text.startswith(marker) and text.endswith(marker):
+            text = text[len(marker):-len(marker)].strip()
+    return text.removesuffix(".")
+
+
+def _evaluate(name, message, *, strict=False):
     if name == "Tool arguments":
         calls = message["tool_calls"]
         if len(calls) != 1 or calls[0]["function"]["name"] != "lookup_bin":
@@ -133,14 +152,12 @@ def _evaluate(name, message):
     elif name == "Structured output":
         data = json.loads(message["content"])
     else:
-        expected = {"Retrieval": "734195", "Image colors": "red blue", "Arithmetic": "37",
-                    "Ordering": "mira", "Code reading": "30", "Conversation update": "lime 27",
-                    "Sampled calculation": "121"}
-        return message["content"].strip().lower() == expected[name]
+        answer = message["content"]
+        return (answer.strip().lower() if strict else _plain_answer(answer)) == _EXPECTED[name]
     return data == {"bin": 42, "zone": "east"} and type(data["bin"]) is int
 
 
-def quality_checks(port, model, context, image, *, trial_deadline=None):
+def quality_checks(port, model, context, image, *, trial_deadline=None, strict=False):
     schema = dict(type="object", properties={"bin": {"type": "integer"}, "zone": {"type": "string"}},
                   required=["bin", "zone"], additionalProperties=False)
     cases = [
@@ -189,9 +206,24 @@ def quality_checks(port, model, context, image, *, trial_deadline=None):
             result["prompt_tokens"] = prompt_tokens
             result["status"] = "failed"
             finish = "tool_calls" if name == "Tool arguments" else "stop"
-            if choice["finish_reason"] == finish and _evaluate(name, choice["message"]):
+            if choice["finish_reason"] == "length":
+                result["reason"] = "Cut off at the token limit"
+            elif choice["finish_reason"] != finish:
+                result["reason"] = "Unexpected response format"
+            elif _evaluate(name, choice["message"], strict=strict):
                 result["status"] = "passed"
+            elif strict and name in _EXPECTED:
+                result["reason"] = "Did not match the original run’s exact answer"
+            else:
+                expected = _EXPECTED.get(name)
+                if expected and expected.isdigit() and not re.fullmatch(
+                        r"[+-]?\d+(?:\.\d+)?", _plain_answer(choice["message"]["content"])):
+                    result["reason"] = "Expected only a number"
+                else:
+                    result["reason"] = "Wrong value"
         except _CHECK_ERRORS as exc:
+            if result["status"] == "failed":
+                result["reason"] = "Invalid response format"
             result["error_type"] = type(exc).__name__
         checks.append(result)
         diagnostics.event("quality", **result)

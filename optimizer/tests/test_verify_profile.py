@@ -14,6 +14,16 @@ from tools.optimize import checks
 
 
 class VerifyTests(unittest.TestCase):
+    def test_timeout_does_not_end_gpu_sampling(self):
+        from subprocess import TimeoutExpired
+        from unittest.mock import Mock
+        log = Mock()
+        log.stop.is_set.side_effect = [False, False, True]
+        with patch.object(checks.diagnostics.subprocess, "check_output",
+                          side_effect=[TimeoutExpired("nvidia-smi", 2), "0, 1, 2, 3, 4, 5, 6, 7"]):
+            checks.diagnostics._Log.sample(log, [0])
+        self.assertEqual([c.args[0] for c in log.write.call_args_list], ["gpu_unavailable", "gpu"])
+
     def test_baseline_preserves_source_and_grades_only_matched_fixtures(self):
         document = {"models": [{"kv": "int8", "route-tail-skip": 6}], "engine": {"route-prior": .1}}
         report = dict(model="same", quality=[dict(name="a", status="failed", prompt_tokens=80),
@@ -34,6 +44,11 @@ class VerifyTests(unittest.TestCase):
         self.assertEqual(report["quality"][1]["baseline"], "unavailable")
 
     def test_expected_reasoning_answers_are_exact(self):
+        for response in ("**37**.", "__37__", "`37`", "```text\n37\n```"):
+            self.assertTrue(checks._evaluate("Arithmetic", dict(content=response)))
+            self.assertFalse(checks._evaluate("Arithmetic", dict(content=response), strict=True))
+        for response in ("-37", "37.5", "37 or 38", "37 jars"):
+            self.assertFalse(checks._evaluate("Arithmetic", dict(content=response)))
         for name, text in [("Ordering", "Mira"), ("Arithmetic", "37"), ("Code reading", "30"),
                            ("Conversation update", "lime 27"), ("Sampled calculation", "121")]:
             self.assertTrue(checks._evaluate(name, dict(content=text)))

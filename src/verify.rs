@@ -41,7 +41,7 @@ pub struct QualityResult {
     pub status: String,
     pub baseline: Option<String>,
     pub comparison: Option<String>,
-    pub prompt_tokens: Option<u64>,
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

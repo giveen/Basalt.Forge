@@ -11,6 +11,8 @@ Basalt Forge is a Linux and Windows desktop app for tuning [Basalt](https://gith
 
 [SHA-256 checksums](https://github.com/giveen/Basalt.Forge/releases/latest/download/SHA256SUMS.txt)
 
+**Windows downloads** are unsigned for this release. In a Windows 11 test with the v0.3.0 executable, Edge warned about an uncommon download and showed an unknown publisher. Defender scanned the file on first launch. Prompts can vary. Keep protections enabled. Download the executable and checksum file from the same [release](https://github.com/giveen/Basalt.Forge/releases/latest), then run `Get-FileHash .\basalt-forge.exe -Algorithm SHA256` in PowerShell and compare the full hash with the Windows entry. A match checks file integrity. It does not identify the publisher. If the hashes differ, do not run the file.
+
 Forge includes the optimizer. You’ll need an existing Basalt installation, Python with NumPy, and a `.basalt` model pack. Live benchmarks also require `bin/basalt-bench`.
 
 ## Create your first profile
@@ -33,6 +35,8 @@ With **Quick** or **Full**, select **Preview plan** to see the proposed trials w
 [More screenshots](docs/screenshots) · [Comparing performance](docs/benchmarking.md) · [Build from source](#build-from-source)
 
 ## Read and manage results
+
+When you request Peer, Split or **One GPU vs peer**, Forge checks placement in a preview first if it has no placement data for this pack. Choose **Run this plan** to benchmark a supported configuration. The reverse order requires stable results and a resident one-GPU configuration.
 
 - **Decode** measures how fast the model generates tokens. **Prefill** measures how fast it processes input. Compare rates at matching prompt lengths and workloads.
 - **Saved context** is the serving limit. Resident and startup estimates describe what may fit in memory. Check measured trials for speed at longer contexts.

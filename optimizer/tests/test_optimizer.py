@@ -417,6 +417,10 @@ class QuickComparisonTests(unittest.TestCase):
         self.assertIn("GPU 0 had 16.00 GiB free", note)
         self.assertIn("GPU 1 had 7.00 GiB free", note)
         self.assertIn("before applying", note)
+        p.mode_plans["peer"]["memory"]["cards"] = [{"device": 0, "visible": 1, "free": 15 << 30}]
+        note = cli.describe_selection(row, p, baseline, "")["memory_note"]
+        self.assertIn("GPU 1 had 15.00 GiB free", note)
+        self.assertNotIn("GPU 0", note)
         row["config"]["gpu_topology"] = "split"
         self.assertIsNone(cli.describe_selection(row, p, baseline, "")["memory_note"])
 
@@ -424,9 +428,14 @@ class QuickComparisonTests(unittest.TestCase):
         best = dict(trial_id="t001", config={"kv": "fp16"}, context=16384,
                     ram_experts_mib=107843, spill_bytes=0)
         result = cli.describe_selection(best, make_probe(), BaselineSummary("model", 0), "")
+        self.assertEqual(result["confidence"], "Medium")
+        self.assertFalse(result["anomalies"])
+        self.assertIn("105.3 GiB", result["memory_note"])
+        self.assertNotIn("disk", result["memory_note"])
+        best["anomalies"] = ["Prefill varied"]
+        result = cli.describe_selection(best, make_probe(), BaselineSummary("model", 0), "")
         self.assertEqual(result["confidence"], "Low")
-        self.assertIn("105.3 GiB", result["anomalies"][0])
-        self.assertNotIn("disk", result["anomalies"][0])
+        self.assertEqual(result["anomalies"], ["Prefill varied"])
 
     def test_replay_recorded_quick_placements_and_targets(self):
         # Sanitized subset of actual probe, baseline and summary JSON at 62b8f75.
@@ -444,7 +453,7 @@ class QuickComparisonTests(unittest.TestCase):
                 recommendation = cli.describe_selection(trial, p, BaselineSummary(model, 0), "")
                 self.assertEqual(recommendation["startup_context"], 1048576)
                 self.assertLess(recommendation["resident_context"], 1048576)
-                self.assertIn("system RAM", recommendation["anomalies"][0])
+                self.assertIn("system RAM", recommendation["memory_note"])
                 anchor = dict(trial["config"], max_context=16384)
                 peer = dict(trial["config"], gpu_topology="peer")
                 self.assertEqual(probe.context_limits(p, peer)["fits"], record["plans"]["peer"]["fits"])
@@ -989,6 +998,38 @@ class QuickComparisonTests(unittest.TestCase):
             row = next(r for r in written if r["event"] == event)
             self.assertIn("Re-measuring t000 as t001", row["retry_reason"])
             self.assertIn("40%", row["retry_reason"])
+
+    def test_unsupported_peer_preview_is_actionable_without_trials(self):
+        machine = make_probe()
+        machine.valid_modes = []
+        with patch.object(cli, "probe_system", return_value=machine), contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cli.main(["test.basalt", "--json", "--plan-only", "--quick", "--use-case",
+                                       "single", "--isolate", "gpu"]), 0)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["planned_configs"], 0)
+        self.assertIn("peer", result["blocked"])
+        self.assertFalse(result["placement_support"]["peer"])
+        self.assertFalse(result["valid"])
+        self.assertNotIn("anchor", result)
+        with patch.object(probe, "_run_cmd", return_value=(124, "", "timed out")):
+            machine.mode_plans["peer"] = probe._run_gpu_plan("basalt", Path("test.basalt"), [])
+        with patch.object(cli, "probe_system", return_value=machine), contextlib.redirect_stdout(io.StringIO()) as output:
+            cli.main(["test.basalt", "--json", "--plan-only", "--quick", "--use-case", "single", "--isolate", "gpu"])
+        result = json.loads(output.getvalue())
+        self.assertNotIn("peer", result["placement_support"])
+        self.assertIn("Retry", result["blocked"])
+
+    def test_comparison_device_pin_matches_visible_card(self):
+        machine = make_probe()
+        cfg = dict(gpu_topology="single", kv="int8", max_context=4096)
+        doc = cli.config_to_basalt_config(cfg, "test.basalt", machine)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "profile.json"
+            path.write_text(json.dumps(doc))
+            device = int(doc["models"][0]["gpu"])
+            cli._comparison_candidate(path, "test.basalt", cfg, machine, {"gpu_device": device})
+            with self.assertRaisesRegex(ValueError, "gpu_device"):
+                cli._comparison_candidate(path, "test.basalt", cfg, machine, {"gpu_device": device + 1})
 
     def test_saved_profile_comparison_matches_preview_and_preserves_input(self):
         with tempfile.TemporaryDirectory() as tmp:

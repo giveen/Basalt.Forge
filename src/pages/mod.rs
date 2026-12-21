@@ -164,7 +164,19 @@ impl Forge {
                 s.page == Page::Optimize,
             ))
             .when(s.active_run.is_some(), |d| {
-                d.child(item("run", "play", "Current run", s.page == Page::Run))
+                d.child(item(
+                    "run",
+                    "play",
+                    if s.active_run
+                        .as_ref()
+                        .is_some_and(|r| r.request.mode == crate::optimizer::Mode::Plan)
+                    {
+                        "Preview"
+                    } else {
+                        "Current run"
+                    },
+                    s.page == Page::Run,
+                ))
             })
             .child(item(
                 "runs",
@@ -278,7 +290,19 @@ impl Forge {
                                         .rounded(px(3.))
                                         .bg(rgb(AMBER)),
                                 )
-                                .child(label("Current run", 11., MUTED).flex_1().truncate()),
+                                .child(
+                                    label(
+                                        if run.request.mode == crate::optimizer::Mode::Plan {
+                                            "Preview"
+                                        } else {
+                                            "Current run"
+                                        },
+                                        11.,
+                                        MUTED,
+                                    )
+                                    .flex_1()
+                                    .truncate(),
+                                ),
                         )
                         .child(
                             label(short_model(&model), 11.5, FG)
@@ -288,12 +312,16 @@ impl Forge {
                         )
                         .child(
                             mono(
-                                format!(
-                                    "{} trial{} · {}",
-                                    run.live_trials.len(),
-                                    if run.live_trials.len() == 1 { "" } else { "s" },
+                                if run.request.mode != crate::optimizer::Mode::Run {
                                     run::fmt_duration(elapsed)
-                                ),
+                                } else {
+                                    format!(
+                                        "{} trial{} · {}",
+                                        run.live_trials.len(),
+                                        if run.live_trials.len() == 1 { "" } else { "s" },
+                                        run::fmt_duration(elapsed)
+                                    )
+                                },
                                 10.5,
                                 SOFT,
                             )
@@ -380,7 +408,10 @@ impl Forge {
             Some(Modal::DeleteRun { id, warning }) => {
                 self.delete_run_view(id, warning.as_deref(), cx)
             }
-            Some(Modal::Confirm(PickPurpose::ConfirmRun)) => self.confirm_run_view(cx),
+            Some(Modal::Confirm(PickPurpose::ConfirmRun)) => self.confirm_run_view(None, cx),
+            Some(Modal::Confirm(PickPurpose::ConfirmVerify(extended))) => {
+                self.confirm_run_view(Some(*extended), cx)
+            }
             Some(Modal::Confirm(PickPurpose::ConfirmStop)) => self.confirm_stop_view(cx),
             Some(Modal::Confirm(PickPurpose::StopAndClose)) => self.stop_and_close_view(cx),
             Some(Modal::Confirm(
@@ -427,17 +458,22 @@ impl Forge {
         }
     }
 
-    fn confirm_run_view(&self, cx: &Context<Self>) -> Div {
+    fn confirm_run_view(&self, verify: Option<bool>, cx: &Context<Self>) -> Div {
         let model = self
             .selected_model()
             .map(|m| m.name)
             .unwrap_or_else(|| "No model".into());
         let form = &self.s.form;
+        let action_name = match verify {
+            Some(true) => "Extended check",
+            Some(false) => "Verify profile",
+            None => "Run optimizer",
+        };
         let body = col()
             .w_full()
             .gap(px(10.))
-            .child(label("Run the optimizer?", 18., FG).font_family("BasaltSemibold"))
-            .child(label(
+            .child(label(format!("{action_name}?"), 18., FG).font_family("BasaltSemibold"))
+            .when(verify.is_none(), |d| d.child(label(
                 format!(
                     "{model} · {} · {} · {}",
                     form.goal.label(),
@@ -446,7 +482,7 @@ impl Forge {
                 ),
                 14.,
                 SOFT,
-            ))
+            )))
             .child(
                 col()
                     .w_full()
@@ -456,9 +492,9 @@ impl Forge {
                     .bg(rgba(0xe3b05e14))
                     .border_1()
                     .border_color(rgba(0xe3b05e4d))
-                    .child(label("Live runs use the GPU heavily", 13.5, AMBER).font_family("BasaltMedium"))
+                    .child(label("This uses the GPU heavily", 13.5, AMBER).font_family("BasaltMedium"))
                     .child(label(
-                        "Close any running Basalt server or benchmark before you continue. Forge will load the model and benchmark it on your GPU.",
+                    if verify.is_some() { "Forge will load the saved profile on a temporary local server and send test requests. Close other GPU workloads first." } else if form.isolate=="gpu" { "Forge checks peer support for this pack before benchmarking. Both orders require a resident one-GPU trial and stable measurements." } else { "Close any running Basalt server or benchmark before you continue. Forge will load the model and benchmark it on your GPU." },
                         13.,
                         SOFT,
                     )),
@@ -477,7 +513,7 @@ impl Forge {
             .child(action(
                 cx,
                 "confirm-run-start",
-                primary_button("Run optimizer"),
+                primary_button(action_name),
                 |ui, window, cx| ui.confirm_modal(window, cx),
             ));
         modal_layer(

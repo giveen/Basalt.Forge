@@ -333,6 +333,14 @@ fn limit_ram(doc: &mut Value, root: &Path, membership: &str) {
     }
 }
 
+pub fn gpu_label(gpu: &Value) -> String {
+    let name = gpu["name"].as_str().unwrap_or("GPU");
+    match gpu["board"].as_str() {
+        Some(board) => format!("{name} · {board}"),
+        None => name.into(),
+    }
+}
+
 // Doctor reports the visible adapters. Only attach telemetry to a matching
 // adapter, since CUDA visibility can reorder devices.
 fn attach_gpu_readings(doc: &mut Value, rows: &str) {
@@ -341,7 +349,7 @@ fn attach_gpu_readings(doc: &mut Value, rows: &str) {
     };
     for line in rows.lines() {
         let cols: Vec<_> = line.split(',').map(str::trim).collect();
-        let [idx, name, free, generation, width] = cols.as_slice() else {
+        let [idx, name, free, generation, width, extra @ ..] = cols.as_slice() else {
             continue;
         };
         let Ok(index) = idx.parse::<u64>() else {
@@ -364,7 +372,26 @@ fn attach_gpu_readings(doc: &mut Value, rows: &str) {
             gpu["free_vram_mib"] = mib.into();
         }
         if let (Ok(g), Ok(w)) = (generation.parse::<u32>(), width.parse::<u32>()) {
-            gpu["pcie"] = format!("Gen {g} ×{w}").into();
+            gpu["pcie"] = format!("Gen {g} ×{w} at scan").into();
+        }
+        if let [generation, width, bus, id] = extra {
+            if let (Ok(g), Ok(w)) = (generation.parse::<u32>(), width.parse::<u32>()) {
+                gpu["pcie_max"] = format!("Gen {g} ×{w}").into();
+            }
+            if bus.contains(':') {
+                let maker = match u32::from_str_radix(id.trim_start_matches("0x"), 16)
+                    .ok()
+                    .map(|n| n & 0xffff)
+                {
+                    Some(0x1043) => "ASUS ",
+                    Some(0x1458) => "Gigabyte ",
+                    Some(0x1462) => "MSI ",
+                    Some(0x10de) => "NVIDIA ",
+                    Some(0x19da) => "Zotac ",
+                    _ => "",
+                };
+                gpu["board"] = format!("{maker}PCI {}", bus.trim_start_matches("00000000:")).into();
+            }
         }
     }
 }
@@ -411,11 +438,14 @@ fn peer_reads(gpus: &[Value], matrix: &str) -> (Option<bool>, Vec<String>) {
         else {
             continue;
         };
-        if !ids.contains(&from) {
+        let Some(source) = ids.iter().position(|&id| id == from) else {
             continue;
-        }
+        };
         for (to, status) in row.enumerate() {
-            if to as u64 == from || !ids.contains(&(to as u64)) {
+            let Some(target) = ids.iter().position(|&id| id == to as u64) else {
+                continue;
+            };
+            if source == target {
                 continue;
             }
             let description = match status {
@@ -427,14 +457,14 @@ fn peer_reads(gpus: &[Value], matrix: &str) -> (Option<bool>, Vec<String>) {
                 _ => continue,
             };
             statuses.push(status);
-            pairs.push(format!("GPU {from} → GPU {to}   {description}"));
+            pairs.push(format!("GPU {source} → GPU {target}   {description}"));
         }
     }
     if gpus.len() > 1 && pairs.len() == gpus.len() * (gpus.len() - 1) {
         if statuses.iter().all(|s| *s == "OK") {
             return (Some(true), vec![]);
         }
-        if statuses.iter().all(|s| *s == "NS") {
+        if statuses.iter().all(|s| *s != "OK") {
             return (Some(false), vec![]);
         }
     }
@@ -457,7 +487,23 @@ fn hardware_snapshot(mut doc: Value) -> Value {
             doc["cpu_name"] = name.into();
         }
         #[cfg(windows)]
-        if let Ok(cpu) = std::env::var("PROCESSOR_IDENTIFIER") {
+        if let Some(cpu) = smi_read(
+            &PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+                .join("System32/reg.exe"),
+            &[
+                "query",
+                r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+                "/v",
+                "ProcessorNameString",
+            ],
+        )
+        .and_then(|s| {
+            s.split_once("REG_SZ")
+                .map(|(_, name)| name.trim().to_owned())
+        })
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("PROCESSOR_IDENTIFIER").ok())
+        {
             doc["cpu_name"] = cpu.into();
         }
     }
@@ -473,7 +519,7 @@ fn hardware_snapshot(mut doc: Value) -> Value {
         if let Some(csv) = smi_read(
             &smi,
             &[
-                "--query-gpu=index,name,memory.free,pcie.link.gen.current,pcie.link.width.current",
+                "--query-gpu=index,name,memory.free,pcie.link.gen.current,pcie.link.width.current,pcie.link.gen.max,pcie.link.width.max,pci.bus_id,pci.sub_device_id",
                 "--format=csv,noheader,nounits",
             ],
         ) {
@@ -796,7 +842,13 @@ pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
                 let (status, detail) = if port_only {
                     (
                         CheckStatus::Warn,
-                        format!("{summary} · {messages} · Forge can select another port."),
+                        format!(
+                            "{summary} · {} · Forge can select another port.",
+                            messages
+                                .split(": stop what holds it")
+                                .next()
+                                .unwrap_or(&messages)
+                        ),
                     )
                 } else if !out.status.success() || doc["ok"] != true || !failures.is_empty() {
                     let reason = if !messages.is_empty() {
@@ -884,10 +936,12 @@ mod tests {
         let mut doc = serde_json::json!({"gpus":[{"index":1,"name":"RTX 5090"},{"index":0,"name":"RTX 5060 Ti"}]});
         attach_gpu_readings(
             &mut doc,
-            "0, NVIDIA GeForce RTX 5060 Ti, 6354, 2, 4\n1, Other, 123, 4, 8\n2, RTX 5090, 77, 3, 4",
+            "0, NVIDIA GeForce RTX 5060 Ti, 6354, 2, 4, 4, 8, 00000000:08:00.0, 0x12341043\n1, Other, 123, 4, 8\n2, RTX 5090, 77, 3, 4",
         );
         assert_eq!(doc["gpus"][1]["free_vram_mib"], 6354);
-        assert_eq!(doc["gpus"][1]["pcie"], "Gen 2 ×4");
+        assert_eq!(doc["gpus"][1]["pcie"], "Gen 2 ×4 at scan");
+        assert_eq!(doc["gpus"][1]["pcie_max"], "Gen 4 ×8");
+        assert_eq!(doc["gpus"][1]["board"], "ASUS PCI 08:00.0");
         assert!(doc["gpus"][0]["free_vram_mib"].is_null());
         let (uniform, pairs) = peer_reads(
             doc["gpus"].as_array().unwrap(),
@@ -896,7 +950,7 @@ mod tests {
         assert_eq!(uniform, None);
         assert_eq!(
             pairs,
-            ["GPU 0 → GPU 1   unsupported", "GPU 1 → GPU 0   supported"]
+            ["GPU 1 → GPU 0   unsupported", "GPU 0 → GPU 1   supported"]
         );
     }
     #[test]
@@ -914,6 +968,10 @@ mod tests {
             (Some(true), vec![])
         );
         assert_eq!(peer_reads(&gpus, "GPU0 X NS\nGPU1 U X").0, None);
+        assert_eq!(
+            peer_reads(&gpus, "GPU0 X GNS\nGPU1 CNS X"),
+            (Some(false), vec![])
+        );
         assert_eq!(peer_reads(&gpus, "").0, None);
     }
     use std::fs;

@@ -355,13 +355,17 @@ impl Forge {
         options = options.child(label("Quick comparison", 12.5, SOFT)).child(
             row().flex_wrap().gap(px(6.)).children(
                 [
-                    ("Default", ""),
+                    ("No comparison", ""),
                     ("One GPU vs peer", "gpu"),
                     ("Drafting on vs off", "spec"),
                 ]
                 .into_iter()
                 .enumerate()
-                .filter(|(_, (_, key))| *key != "gpu" || self.has_multiple_gpus())
+                .filter(|(_, (_, key))| {
+                    *key != "gpu"
+                        || (self.has_multiple_gpus()
+                            && self.placement_supported("peer") != Some(false))
+                })
                 .map(|(i, (name, key))| {
                     choice_chip(
                         cx,
@@ -376,8 +380,17 @@ impl Forge {
                 }),
             ),
         );
-        if form.isolate == "gpu" {
-            options = options.child(label("One GPU, peer, peer, one GPU. Each load uses the same settings and defaults to three passes. Peer must beat one GPU by more than 3% in both orders.", 12., MUTED).w_full());
+        if form.isolate == "gpu" && self.placement_supported("peer") == Some(false) {
+            options = options.child(
+                label(
+                    "Peer mode is unavailable for this pack. Select No comparison to continue.",
+                    12.,
+                    AMBER,
+                )
+                .w_full(),
+            );
+        } else if form.isolate == "gpu" {
+            options = options.child(label("Requires Auto GPU mode and peer support for this pack. Forge reverses the order only if one GPU fits and both trials are stable. Each load uses the same settings and defaults to three passes. Peer must beat one GPU by more than 3% in both orders.", 12., MUTED).w_full());
         } else if !form.isolate.is_empty() {
             options = options.child(label("Both trials use the same context and workload. The default is three passes. Clear pins for the setting being compared.",12.,MUTED).w_full());
         }
@@ -431,7 +444,9 @@ impl Forge {
                 .into_iter()
                 .enumerate()
                 .filter(|(_, (_, mode))| {
-                    *mode != "pool" || matches!(form.goal, Goal::Agents | Goal::MultiUser)
+                    (*mode != "pool" || matches!(form.goal, Goal::Agents | Goal::MultiUser))
+                        && (!matches!(*mode, "peer" | "split")
+                            || self.placement_supported(mode) != Some(false))
                 })
                 .map(|(i, (name, mode))| {
                     choice_chip(
@@ -449,6 +464,11 @@ impl Forge {
                 }),
         );
         let mut options = col().gap(px(6.)).child(modes);
+        if self.placement_supported("peer") == Some(false)
+            || self.placement_supported("split") == Some(false)
+        {
+            options=options.child(label("Basalt ruled out some GPU modes for this pack. Rescan Hardware to check again.",12.,MUTED).w_full());
+        }
         if selected == "single"
             && let Some(cards) = self
                 .s
@@ -459,7 +479,7 @@ impl Forge {
             let device = gpu_device(&form.pins);
             options = options
                 .child(label(
-                    "Choose a card or leave One card selected for automatic placement.",
+                    "Optional. Select a GPU below to pin it. Select One card again for automatic selection.",
                     12.,
                     MUTED,
                 ))
@@ -468,11 +488,12 @@ impl Forge {
                         .flex_wrap()
                         .gap(px(6.))
                         .children(cards.iter().enumerate().map(|(index, gpu)| {
-                            let name = gpu["name"].as_str().unwrap_or("GPU");
+                            let name = crate::install::gpu_label(gpu);
+                            let mark = if device == Some(index) { "✓ " } else { "" };
                             choice_chip(
                                 cx,
                                 ("device", index),
-                                format!("GPU {index} · {name}"),
+                                format!("{mark}GPU {index} · {name}"),
                                 device == Some(index),
                                 move |ui, cx| {
                                     let pins = with_gpu_mode(&ui.s.form.pins, "single");
@@ -581,7 +602,7 @@ impl Forge {
             if !s.settings.models_dir.is_empty() {
                 model_panel = model_panel.child(
                     mono(
-                        format!("Extra models folder: {}", s.settings.models_dir),
+                        format!("Models folder: {}", s.settings.models_dir),
                         11.,
                         MUTED,
                     )
@@ -1183,6 +1204,7 @@ impl Forge {
         let primary_label = match form.mode {
             Mode::Instant => "Generate instant profile",
             Mode::Plan => "Preview plan",
+            Mode::Run if self.needs_placement_preview(form) => "Check GPU placement",
             Mode::Run => "Run optimizer",
         };
         let start_icon = icon(match form.mode {
@@ -1347,7 +1369,7 @@ impl Forge {
             })
             .child(summary_row("Depth", depth, FG, false))
             .child(summary_row(
-                "GPU placement",
+                "GPU mode",
                 gpu_device(&form.pins)
                     .map(|id| format!("GPU {id} only"))
                     .unwrap_or_else(|| {
@@ -1377,7 +1399,11 @@ impl Forge {
             summary = summary.child(spec_badge("Logging enabled"));
         }
         if form.allow_lossy {
-            summary = summary.child(label("Lossy settings allowed", 12., AMBER));
+            summary = summary.child(label(
+                "Lossy settings allowed. Quick may skip them. Pin a value to test it.",
+                12.,
+                AMBER,
+            ));
         }
         if form.no_fit_prune {
             summary = summary.child(label("Fit pruning disabled", 12., AMBER));

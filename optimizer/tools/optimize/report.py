@@ -376,32 +376,38 @@ def describe_selection(best, probe, baseline, reason):
     resident, startup = limits.get("fits"), limits.get("starts")
     plan = mode_plan(probe, cfg.get("gpu_topology", "single"))
     cards = (plan.get("memory") or {}).get("cards") or []
-    readings = [f"GPU {card['device']} had {card['free'] / (1 << 30):.2f} GiB free"
-                for card in cards if "device" in card and isinstance(card.get("free"), int)]
+    readings = []
+    for card in cards:
+        device = card.get("visible", card.get("smi", card.get("device")))
+        if isinstance(device, int) and isinstance(card.get("free"), int):
+            readings.append(f"GPU {device} had {card['free'] / (1 << 30):.2f} GiB free")
     memory_note = None
     if readings:
         memory_note = (", ".join(readings) + " when Basalt estimated capacity. "
                        "Other GPU activity can change these estimates between runs.")
         if probe.pack.has_vision:
-            memory_note += " Forge requests this estimate before applying the profile’s Vision setting."
+            memory_note += " Forge requests this estimate before applying Vision. Off, Dynamic and saved profiles use the same plan for the same GPU layout and KV format."
     issues = list(best.get("anomalies", []))
+    placement = []
     if best.get("spill_bytes"):
-        issues.append("Experts already use disk at startup. Disk speed and file caching can change the result.")
+        placement.append("Experts already use disk at startup. Disk speed and file caching can change the result.")
     elif best.get("ram_experts_mib"):
-        issues.append(f"Basalt placed {best['ram_experts_mib'] / 1024:.1f} GiB of experts in system RAM at startup. "
+        placement.append(f"Basalt placed {best['ram_experts_mib'] / 1024:.1f} GiB of experts in system RAM at startup. "
                       "Memory bandwidth and longer conversations can affect speed.")
     elif resident == 0 and (plan.get("memory") or {}).get("verdict") == "ram":
-        issues.append("Basalt expects experts to stream from system RAM even at short contexts. "
+        placement.append("Basalt expects experts to stream from system RAM even at short contexts. "
                       "Memory bandwidth and other workloads can affect speed.")
     elif resident is not None and selected > resident:
-        issues.append("The selected context may move experts into system RAM as it fills.")
+        placement.append("The selected context may move experts into system RAM as it fills.")
     if startup is not None and selected > startup:
-        issues.append("The measured configuration exceeds the default topology's startup estimate.")
+        placement.append("The measured configuration exceeds the default topology's startup estimate.")
     if best.get("community_target_met"):
-        reason = "Native context reached at least 85% of matching community conversation and 16K prefill speeds."
+        reason = "Native context reached at least 85% of matching community conversation and 16K prefill speeds. " + reason
     confidence = "Medium"
     if best.get("warmup_note"):
         reason += " " + best["warmup_note"]
+    if placement:
+        memory_note = " ".join(filter(None, [memory_note, *placement]))
     if issues:
         confidence = "Low"
     elif not best.get("warmup_note") and (best.get("valid_reps", 0) >= 3 or (
@@ -415,9 +421,12 @@ def describe_selection(best, probe, baseline, reason):
     if best.get("repeat_tg_tps"):
         reason += (f" First pass {best['first_tg_tps']:.2f} t/s, "
                    f"repeat median {best['repeat_tg_tps']:.2f} t/s.")
-    if best.get("spill_bytes"):
-        reason += f" Basalt placed {best['spill_bytes'] / 1024**3:.1f} GiB of experts on disk. Disk reads may limit speed."
     topology = cfg.get("gpu_topology", "single")
+    if topology in ("peer", "split"):
+        single = context_limits(probe, dict(cfg, gpu_topology="single")).get("fits")
+        if single is not None and resident is not None and single < selected <= resident:
+            reason = (f"At {selected:,} tokens Basalt estimates that experts fit across cards "
+                      f"but exceed one card’s resident limit of {single:,} tokens. " + reason)
     if best.get("use_case") == "multi-user":
         reason += f" Context is per conversation ({selected:,} tokens). Concurrent requests share memory."
     spec = f" · spec={cfg['spec']}" if "spec" in cfg else ""
