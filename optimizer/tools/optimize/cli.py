@@ -501,6 +501,8 @@ def _comparison_candidate(path, model, anchor, probe, pins):
     if reserve:
         cfg["ram_reserve_mib"] = reserve
     for key, value in pins.items():
+        if key == "gpu_device" and entry.get("gpu") == str(value) and cfg["gpu_topology"] == "single":
+            continue
         if cfg.get(key) != value:
             raise ValueError(f"Comparison profile conflicts with pin {key}.")
     first = dict(anchor)
@@ -553,7 +555,8 @@ def _quick_plan(anchor, design, probe, uc, baseline, args):
             if "gpu_topology" in pins or "gpu_share" in pins:
                 raise ValueError("Clear GPU mode and GPU share pins before comparing cards.")
             if "peer" not in probe.valid_modes or len(probe.hardware.gpus) < 2:
-                raise ValueError("A peer comparison needs two compatible GPUs.")
+                raise ValueError("Basalt cannot use peer mode for this pack on the detected cards. "
+                                 "Choose One card or turn off Quick comparison.")
             single = dict(anchor, gpu_topology="single")
             single.pop("gpu_share", None)
             peer = dict(single, gpu_topology="peer")
@@ -908,6 +911,14 @@ def _execute(ap, a):
 
     if not do_run:
         uc = workload(uc_names[0])
+        requested = "peer" if a.isolate == "gpu" else pins.get("gpu_topology")
+        if a.json and requested in ("peer", "split") and requested not in probe.valid_modes:
+            print(json.dumps(dict(mode="plan-only", model=probe.pack.model, quant=probe.pack.quant,
+                                  use_case=uc.name, anchor={}, planned_configs=0,
+                                  available_placements=probe.valid_modes,
+                                  blocked=f"Basalt cannot use {requested} with this pack on the detected GPUs. "
+                                          "Choose Auto GPU mode and No comparison.")))
+            return 0
         try:
             factors = build_factor_space(
                 probe, baseline, uc,
@@ -960,6 +971,7 @@ def _execute(ap, a):
             "model": probe.pack.model or probe.pack.arch,
             "quant": probe.pack.quant,
             "valid_modes": probe.valid_modes,
+            "single_gpu": probe.profile.main_gpu,
             "baseline_matches": len(baseline.top_matches),
             "reference": comparable_reference(baseline, probe, anchor, uc.fixtures) if uc.driver == "bench" else None,
             "use_case": uc.name,
@@ -972,12 +984,14 @@ def _execute(ap, a):
             "candidates": preview_candidates,
             "factors": factor_plan,
         }
+        if device is None:
+            plan_doc["available_placements"] = probe.valid_modes
         if a.isolate == "gpu":
             loads = 4 if reps >= 3 else 6
             plan_doc["placement_check"] = (
                 f"The {a.max_runs}-run limit prevents confirmation. Allow {loads} loads for both orders."
                 if 0 < a.max_runs < loads else
-                f"Up to {loads} loads. Peer must beat one GPU by more than 3% in both orders.")
+                f"Up to {loads} loads if one GPU fits and both measurements are stable. Peer must beat one GPU by more than 3% in both orders.")
         elif "gpu_topology" not in pins and any(
                 f.name == "gpu_topology" and "single" in f.levels and len(f.levels) > 1 for f in factors):
             plan_doc["placement_check"] = "A multi-GPU lead above 3% can trigger four extra loads within the run limit."
@@ -1276,6 +1290,20 @@ def _execute(ap, a):
             else:
                 reason += " Only one configuration passed. No speed comparison is available."
         if best:
+            if len(probe.hardware.gpus) > 1:
+                attempted = [t for t in final_trials if (t.get("config") or {}).get("gpu_topology", "single") != "single"]
+                if not attempted:
+                    reason += (" No second GPU was tested." if probe.valid_modes else
+                               " Basalt found no supported multi-GPU placement for this pack.")
+                elif not any(t["status"] == "OK" for t in attempted):
+                    reason += " No multi-GPU trial completed successfully."
+                elif a.isolate == "gpu" and not gpu_note:
+                    if any(t["status"] == "OK" and t["config"].get("gpu_topology") == "single" for t in final_trials):
+                        reason += " Only one order ran because one-GPU residency was not confirmed."
+                    else:
+                        reason += " One GPU did not complete the workload, so the reverse order was skipped."
+                elif not gpu_note:
+                    reason += " Forge measured multi-GPU placement."
             if gpu_note:
                 reason += " " + gpu_note
             cfg_path = _publish_config(engine_bin, a.config_out or (out_dir / "basalt_config.json"),

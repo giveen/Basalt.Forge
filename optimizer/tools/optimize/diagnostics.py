@@ -71,7 +71,8 @@ class _Log:
                             "memory_pct", "sm_mhz", "watts", "temp_c"), values)))
             except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
                 self.write("gpu_unavailable", error_type=type(exc).__name__)
-                break
+                if not isinstance(exc, subprocess.TimeoutExpired):
+                    break
             self.stop.wait(2)
 
 

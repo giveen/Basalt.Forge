@@ -127,6 +127,7 @@ mod tests {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickPurpose {
     ConfirmRun,
+    ConfirmVerify(bool),
     ConfirmStop,
     DiscardSettings(Page),
     DiscardAndClose,
@@ -265,6 +266,7 @@ pub struct ForgeState {
     pub scanning: bool,
     pub setup_options: bool,
     pub models_serial: u64,
+    pub placement: Option<(String, Vec<String>)>,
     pub models_root: String,
     pub models_scroll: ScrollHandle,
     pub form: FormOptions,
@@ -338,6 +340,7 @@ impl Default for ForgeState {
             scanning: false,
             setup_options: false,
             models_serial: 0,
+            placement: None,
             models_root: String::new(),
             models_scroll: ScrollHandle::new(),
             form: FormOptions::default(),

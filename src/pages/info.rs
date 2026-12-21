@@ -91,12 +91,8 @@ fn multi_gpu_summary(gpus: &[serde_json::Value]) -> (String, String) {
     let names = gpus
         .iter()
         .map(|gpu| {
-            let name = gpu["name"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("GPU");
-            name.strip_prefix("NVIDIA GeForce ").unwrap_or(name)
+            let name = crate::install::gpu_label(gpu);
+            name.trim().trim_start_matches("NVIDIA GeForce ").to_owned()
         })
         .collect::<Vec<_>>()
         .join(" + ");
@@ -219,7 +215,7 @@ impl Forge {
             let hw = &report.hardware;
             let gpus = hw["gpus"].as_array().map(Vec::as_slice).unwrap_or_default();
             for (i, gpu) in gpus.iter().enumerate() {
-                let name = gpu["name"].as_str().unwrap_or("GPU");
+                let name = crate::install::gpu_label(gpu);
                 let id = gpu["index"].as_u64().unwrap_or(i as u64);
                 let mut card = panel().child(section_title(format!("GPU {id}   {name}"), ""));
                 if let Some(total) = gpu["vram_mib"].as_u64().filter(|n| *n != 0) {
@@ -245,6 +241,9 @@ impl Forge {
                 let mut specs = row().flex_wrap().gap(px(6.));
                 if let Some(arch) = gpu["arch"].as_str().filter(|a| !a.is_empty()) {
                     specs = specs.child(spec_badge(format!("Architecture {arch}")));
+                }
+                if let Some(link) = gpu["pcie_max"].as_str() {
+                    specs = specs.child(spec_badge(format!("PCIe max {link}")));
                 }
                 if let Some(link) = gpu["pcie"].as_str() {
                     specs = specs.child(spec_badge(format!("PCIe {link}")));

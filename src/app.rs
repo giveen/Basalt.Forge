@@ -79,6 +79,18 @@ enum RunResume<'a> {
     RetryTrial(&'a str),
 }
 
+fn requested_placement(form: &FormOptions) -> Option<&str> {
+    if form.isolate == "gpu" {
+        return Some("peer");
+    }
+    form.pins
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find_map(|(k, v)| {
+            (k.trim() == "gpu_topology" && matches!(v.trim(), "peer" | "split")).then_some(v.trim())
+        })
+}
+
 pub struct Forge {
     pub s: ForgeState,
     pub inputs: HashMap<&'static str, Entity<Input>>,
@@ -587,6 +599,12 @@ impl Forge {
         verify_is_current(control_id, open_id)
     }
 
+    pub fn ask_verify(&mut self, extended: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.s.modal = Some(Modal::Confirm(PickPurpose::ConfirmVerify(extended)));
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
     pub fn verify_profile(&mut self, extended: bool, cx: &mut Context<Self>) {
         if self.s.active_run.is_some() {
             self.notice("Stop the active run before checking a profile.", true);
@@ -898,6 +916,7 @@ impl Forge {
                         let valid = report.valid;
                         let root_string = report.root.to_string_lossy().into_owned();
                         self.s.report = Some(report);
+                        self.s.placement = None;
                         if valid {
                             self.s.settings.root = root_string.clone();
                             self.set_input("install-path", &root_string, cx);
@@ -1064,6 +1083,20 @@ impl Forge {
         let parsed = serde_json::from_str::<Value>(stdout.trim()).unwrap_or(Value::Null);
         if !cancelled
             && code == Some(0)
+            && active.request.mode == Mode::Plan
+            && active.request.root == self.s.settings.root
+            && let Some(modes) = parsed["available_placements"].as_array()
+        {
+            self.s.placement = Some((
+                active.request.model.clone(),
+                modes
+                    .iter()
+                    .filter_map(|m| m.as_str().map(str::to_owned))
+                    .collect(),
+            ));
+        }
+        if !cancelled
+            && code == Some(0)
             && parsed["retry_unchanged"] == true
             && let Some(previous) = active.before_retry
         {
@@ -1111,7 +1144,9 @@ impl Forge {
                 "The optimizer stopped before it finished.".to_string()
             };
             let reason = parsed["error"].as_str().unwrap_or(&tail);
-            if !reason.is_empty() {
+            if let Some((_, detail)) = reason.rsplit_once("basalt-optimize: error: ") {
+                message = detail.to_owned();
+            } else if !reason.is_empty() {
                 message = format!("{message} {reason}");
             }
             ("failed", message)
@@ -1205,10 +1240,26 @@ impl Forge {
             .is_none_or(|g| g.len() != 1)
     }
 
+    pub fn placement_supported(&self, mode: &str) -> Option<bool> {
+        let (model, modes) = self.s.placement.as_ref()?;
+        (model == &self.s.settings.model_path).then(|| modes.iter().any(|m| m == mode))
+    }
+
+    pub fn needs_placement_preview(&self, form: &FormOptions) -> bool {
+        requested_placement(form).is_some_and(|mode| self.placement_supported(mode).is_none())
+    }
+
     pub fn run_options(&self, text_only: bool) -> Result<FormOptions, String> {
         let mut f = self.s.form.for_run(self.has_multiple_gpus(), text_only);
         f.reserve_memory(&self.s.reserves)?;
         optimizer::validate_options(&f)?;
+        if let Some(mode) = requested_placement(&f)
+            && self.placement_supported(mode) == Some(false)
+        {
+            return Err(format!(
+                "Basalt cannot use {mode} for this pack. Select Auto GPU mode and No comparison, or rescan Hardware."
+            ));
+        }
         Ok(f)
     }
 
@@ -1242,9 +1293,16 @@ impl Forge {
             self.notice("Choose a .basalt model pack first.", true);
             return;
         };
-        if let Err(e) = self.run_options(selected.has_vision == Some(false)) {
-            self.notice(e, true);
-            return;
+        match self.run_options(selected.has_vision == Some(false)) {
+            Err(e) => {
+                self.notice(e, true);
+                return;
+            }
+            Ok(form) if form.mode == Mode::Run && self.needs_placement_preview(&form) => {
+                self.preview(window, cx);
+                return;
+            }
+            _ => {}
         }
         if self.s.form.mode == Mode::Run && !self.s.report.as_ref().is_some_and(|r| r.live_ready) {
             self.notice(
@@ -1448,6 +1506,9 @@ impl Forge {
             Some(Modal::Confirm(PickPurpose::DiscardSettings(page))) => {
                 self.revert_settings(cx);
                 self.navigate(page, window, cx);
+            }
+            Some(Modal::Confirm(PickPurpose::ConfirmVerify(extended))) => {
+                self.verify_profile(extended, cx)
             }
             Some(Modal::Confirm(PickPurpose::ConfirmRun)) => {
                 self.start_run(window, cx);

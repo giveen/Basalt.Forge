@@ -1,6 +1,7 @@
 """Opt-in saved-profile checks. Keep generated content local to each conversation."""
 import http.client
 import json
+import re
 import statistics
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -124,6 +125,24 @@ def _retrieval(port, model, context, deadline):
     raise ValueError("Unable to size retrieval prompt")
 
 
+_EXPECTED = {"Retrieval": "734195", "Image colors": "red blue", "Arithmetic": "37",
+             "Ordering": "mira", "Code reading": "30", "Conversation update": "lime 27",
+             "Sampled calculation": "121"}
+
+
+def _plain_answer(content):
+    text = content.strip().lower()
+    fenced = re.fullmatch(r"```(?:\w+)?\s*\n(.*?)\n?```", text, re.S)
+    if fenced:
+        text = fenced[1].strip()
+    # Accept presentation markup without extracting numbers from explanations.
+    for marker in ("**", "__", "`", "*", "_"):
+        text = text.removesuffix(".").strip()
+        if text.startswith(marker) and text.endswith(marker):
+            text = text[len(marker):-len(marker)].strip()
+    return text.removesuffix(".")
+
+
 def _evaluate(name, message):
     if name == "Tool arguments":
         calls = message["tool_calls"]
@@ -133,10 +152,7 @@ def _evaluate(name, message):
     elif name == "Structured output":
         data = json.loads(message["content"])
     else:
-        expected = {"Retrieval": "734195", "Image colors": "red blue", "Arithmetic": "37",
-                    "Ordering": "mira", "Code reading": "30", "Conversation update": "lime 27",
-                    "Sampled calculation": "121"}
-        return message["content"].strip().lower() == expected[name]
+        return _plain_answer(message["content"]) == _EXPECTED[name]
     return data == {"bin": 42, "zone": "east"} and type(data["bin"]) is int
 
 
@@ -189,9 +205,22 @@ def quality_checks(port, model, context, image, *, trial_deadline=None):
             result["prompt_tokens"] = prompt_tokens
             result["status"] = "failed"
             finish = "tool_calls" if name == "Tool arguments" else "stop"
-            if choice["finish_reason"] == finish and _evaluate(name, choice["message"]):
+            if choice["finish_reason"] == "length":
+                result["reason"] = "Cut off at the token limit"
+            elif choice["finish_reason"] != finish:
+                result["reason"] = "Unexpected response format"
+            elif _evaluate(name, choice["message"]):
                 result["status"] = "passed"
+            else:
+                expected = _EXPECTED.get(name)
+                if expected and expected.isdigit() and not re.fullmatch(
+                        r"[+-]?\d+(?:\.\d+)?", _plain_answer(choice["message"]["content"])):
+                    result["reason"] = "Expected only a number"
+                else:
+                    result["reason"] = "Wrong value"
         except _CHECK_ERRORS as exc:
+            if result["status"] == "failed":
+                result["reason"] = "Invalid response format"
             result["error_type"] = type(exc).__name__
         checks.append(result)
         diagnostics.event("quality", **result)

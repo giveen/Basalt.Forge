@@ -84,3 +84,30 @@ Forge adds up to two passes when the range exceeds 15% of the median across mult
 Full search checks up to two individual settings after each sweep, starting from the measured balanced pick. A faster result becomes the starting point for the next check. These checks keep GPU placement and context fixed. Explicitly requesting **Confirm** instead tests the combined prediction.
 
 CLI examples include `--quick --use-case single --workload conv --isolate gpu`, `--quick --use-case single --workload struct --isolate spec` and `--quick --use-case agents --workload coding`.
+
+## Forge 0.3.3 validation
+
+These Linux checks used Basalt v0.10.0, Qwen4-35B-A3B-Unbound v1.4 NVFP4 and driver 620.73.04. They illustrate how to interpret the results on this hardware.
+
+### First and later batches
+
+Two independent peer loads on a 32 GB RTX 5090 and an 8 GB RTX 5060 Ti used four streams, int8 KV, DFlash2 with draft window 8, 65,536 context and 4,091 input tokens per stream. Each stream produced 128 tokens. Forge added two passes to the five requested. The table excludes replay.
+
+| Load | First batch (t/s) | Later median (t/s) | Overall spread | Later spread |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 549.6 | 672.9 | 22.0% | 5.4% |
+| 2 | 554.3 | 672.3 | 20.2% | 9.0% |
+
+Prompt reuse rose from 56.6% to 75.5%. Mean queue wait fell from 237–239 ms to 136–161 ms. Decoding overlapped on all streams for at least 323 ms per fresh batch. Later batches reported zero preemptions. Both cards were active in the sampled telemetry. Forge reported Medium confidence and kept the first batch in the score.
+
+The [two 16 GB RTX 5060 Ti retests](https://github.com/giveen/Basalt.Forge/issues/50) reported 4.3% and 3.8% later spread on v0.2.8. The bundled optimizer was identical in v0.2.9. Neither set reproduced later spread above 15%. The earlier workload differed, so these results cannot isolate the original cause.
+
+### Vision and resident context
+
+With the 5090 pinned, single stream, int8 KV, 16,384 serving context and a 512 MiB profile reserve, the sequence Off, Dynamic, Off, Dynamic and comparison against the saved Dynamic profile gave the same result five times. The engine plan saw 33,166,196,736 free bytes, reserved 544 MiB in its default plan and reported zero bytes for vision. Its int8 resident limit and Forge’s displayed estimate were both 902,144 tokens. Forge requests this plan before applying profile overrides. The estimate can change with available memory. These runs cannot establish what changed in the original report.
+
+### Answer checks with experts in RAM
+
+On the 5090 with int8 KV, Dynamic vision, a 16,384-token context, draft window 8 and a 16,384 MiB VRAM reserve, Extended check compared `route-tail-skip=7` against a temporary copy with that setting removed. Both loads reported 6,886 GPU slots for 10,240 experts and 9,679,405,056 bytes of experts in RAM at the initial sample. The sampled calculation used seed 42 and temperature 0.6. The other checks used temperature zero.
+
+Both passed structured output, tool arguments, retrieval, arithmetic, ordering, conversation update, sampled calculation and image colors. Both failed the integer-only code-reading format. The saved file’s SHA-256 stayed unchanged. There was no observed fixture regression or improvement. The metrics establish nonresident experts but do not count individual skipped routes or demonstrate numerical parity.
