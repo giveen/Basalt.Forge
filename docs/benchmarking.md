@@ -2,9 +2,9 @@
 
 Multi-user estimates a context window per conversation. Forge divides the startup token estimate for the selected GPUs and KV format by the larger of requested streams and configured server slots, then applies the model limit and your context cap. Without a usable estimate it starts at up to 16K. The shared pool can fill unevenly. This estimate cannot guarantee that every stream will reach the limit together. Pin `max_context` to test a specific window.
 
-Open **Advanced options** to choose a benchmark workload. Conversation, prose and structured output use Basalt's decode fixtures. Coding uses the local server to generate a Python bug fix and regression tests. It measures generation speed only. Forge never executes the generated code. Server goals support their default conversation workload and coding.
+Open **Customize optimization → Performance** to choose a benchmark workload. Conversation, prose and structured output use Basalt's decode fixtures. Coding uses the local server to generate a Python bug fix and regression tests. It measures generation speed only. Forge never executes the generated code. The available workloads depend on the goal.
 
-For a controlled Quick run, choose **One GPU vs peer** or **Drafting on vs off**. Clear pins for the setting under test. Both profiles use the same context, workload and KV format. Forge runs three passes per profile by default, bypasses saved measurements and shows the measured change in throughput. A profile that fails to fit cannot establish a speedup.
+For a controlled Quick run, open **Customize optimization → Comparison** and choose **One GPU vs peer** or **Drafting on vs off**. Clear pins for the setting under test. Both profiles use the same context, workload and KV format. Forge runs three passes per profile by default, bypasses saved measurements and shows the measured change in throughput. A profile that fails to fit cannot establish a speedup.
 
 ### How Forge confirms a second GPU helps
 
@@ -46,7 +46,7 @@ For a saved profile with `route-tail-skip`, `route-prior` or `relaxed-drafting`,
 
 ### Choosing an optimization workload
 
-Use **Advanced options → Benchmark workload** or pass `--workload` during Preview and Run. The workload pick ranks eligible measured candidates after GPU placement checks. The original speed and context remain visible. Search design and GPU confirmation still use the goal’s throughput metric.
+Use **Customize optimization → Performance → Benchmark workload** or pass `--workload` during Preview and Run. The workload pick ranks eligible measured candidates after GPU placement checks. The original speed and context remain visible. Search design and GPU confirmation still use the goal’s throughput metric.
 
 | Workload | Selection rule |
 |---|---|
@@ -65,7 +65,7 @@ For CLI use, add `--sustained`, `--quality` or both to `python3 optimizer/verify
 
 ### Reporting a profiling problem
 
-Select **Advanced options → Advanced logging** before reproducing the issue. Open **forge.log** on the result page or find it in the run folder, including after a stopped run. Resume and Verify append to that run's log. For the CLI, use `--advanced-logging` with `--out` or `--resume`.
+Select **Expert settings → Diagnostics & reuse → Advanced logging** before reproducing the issue. Open **forge.log** on the result page or find it in the run folder, including after a stopped run. Resume and Verify append to that run's log. For the CLI, use `--advanced-logging` with `--out` or `--resume`.
 
 Each line is a JSON event with a UTC timestamp. The file includes hardware and model details, memory estimates, trial settings, per-pass or per-stream measurements, cache reuse, finish reasons, selection and failure information. During profiling, Forge samples visible GPUs about every two seconds when NVIDIA telemetry is available. Samples can miss short peaks. Logging is off by default.
 

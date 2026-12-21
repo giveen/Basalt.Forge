@@ -721,6 +721,8 @@ def probe_system(
     bench_bin: str,
     device_bin: str,
     repo_root: str | Path,
+    *,
+    gpu_device: int | None = None,
 ) -> ProbeResult:
     model_p = Path(model_path).resolve()
     root_p = Path(repo_root).resolve()
@@ -734,6 +736,13 @@ def probe_system(
         flag_specs = _load_flag_specs(root_p)
         pack = _probe_pack(model_p)
         hw = hardware.result()
+    if gpu_device is not None:
+        # Retain the engine's visible index for both --gpu and the saved profile.
+        # Masking CUDA devices here would renumber the selected GPU to zero.
+        selected = [gpu for gpu in hw.gpus if gpu.index == gpu_device]
+        if len(selected) != 1:
+            raise ValueError(f"GPU {gpu_device} is unavailable. Rescan hardware and select a visible GPU.")
+        hw.gpus = selected
     profile = classify_hardware(hw)
 
     primary_plan = _run_gpu_plan(engine_bin, model_p, ["--gpu", str(profile.main_gpu)])

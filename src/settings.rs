@@ -47,9 +47,64 @@ pub struct WindowPlacement {
     pub height: f32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Depth {
+    Instant,
+    #[default]
+    Quick,
+    Full,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Reserves {
+    pub ram: String,
+    pub vram: String,
+}
+
+impl Reserves {
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, value) in [("RAM", &self.ram), ("VRAM", &self.vram)] {
+            if !value.trim().is_empty() && value.trim().parse::<u32>().is_err() {
+                return Err(format!(
+                    "Enter a whole number of MiB for {name} reserve or leave it blank."
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub depth: Depth,
+    pub logging: bool,
+    pub reuse: bool,
+    pub reserves: Reserves,
+}
+
+impl Preferences {
+    pub fn form(&self) -> crate::optimizer::FormOptions {
+        use crate::optimizer::{FormOptions, Mode};
+        FormOptions {
+            mode: if self.depth == Depth::Instant {
+                Mode::Instant
+            } else {
+                Mode::Run
+            },
+            full: self.depth == Depth::Full,
+            advanced_logging: self.logging,
+            reuse_measurements: self.reuse,
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Settings {
+    pub defaults: Preferences,
     pub root: String,
     pub python: String,
     pub models_dir: String,
@@ -101,7 +156,8 @@ impl Settings {
     }
 
     pub fn form_matches(&self, other: &Settings) -> bool {
-        crate::paths::same_path(Path::new(&self.root), Path::new(&other.root))
+        self.defaults == other.defaults
+            && crate::paths::same_path(Path::new(&self.root), Path::new(&other.root))
             && crate::paths::same_path(Path::new(&self.python), Path::new(&other.python))
             && crate::paths::same_path(Path::new(&self.models_dir), Path::new(&other.models_dir))
             && crate::paths::same_path(Path::new(&self.runs_dir), Path::new(&other.runs_dir))
@@ -643,6 +699,10 @@ mod tests {
         let temp = Temp::new("json");
         let path = temp.path().join("settings.json");
         let settings = Settings {
+            defaults: Preferences {
+                logging: true,
+                ..Default::default()
+            },
             root: "/tmp/install".into(),
             python: "".into(),
             models_dir: "/tmp/models-dir".into(),
@@ -659,12 +719,31 @@ mod tests {
         write_json_atomic(&path, &settings).unwrap();
         let loaded: Settings = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(loaded.root, settings.root);
+        assert_eq!(loaded.defaults, settings.defaults);
         assert_eq!(loaded.python, settings.python);
         assert_eq!(loaded.models_dir, settings.models_dir);
         assert_eq!(loaded.runs_dir, settings.runs_dir);
         assert_eq!(loaded.model_path, settings.model_path);
         assert_eq!(loaded.last_model_dir, settings.last_model_dir);
         assert_eq!(loaded.window, settings.window);
+    }
+
+    #[test]
+    fn old_settings_keep_quick_and_new_defaults_participate_in_dirty_checks() {
+        let original: Settings = serde_json::from_str(r#"{"root":"engine"}"#).unwrap();
+        assert_eq!(
+            original.defaults.form(),
+            crate::optimizer::FormOptions::default()
+        );
+        let mut changed = original.clone();
+        changed.defaults.depth = Depth::Full;
+        assert!(!original.form_matches(&changed));
+        assert!(changed.defaults.form().full);
+        changed.defaults.depth = Depth::Instant;
+        assert_eq!(
+            changed.defaults.form().mode,
+            crate::optimizer::Mode::Instant
+        );
     }
 
     #[test]
@@ -848,6 +927,7 @@ mod tests {
         let data = temp.path().join("data");
         let path = data.join("settings.json");
         let mut settings = Settings {
+            defaults: Default::default(),
             root: "/tmp/install".into(),
             python: String::new(),
             models_dir: "/tmp/models-dir".into(),

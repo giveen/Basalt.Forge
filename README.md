@@ -11,21 +11,25 @@ Forge is a GUI with the optimizer built in. It uses the selected Basalt install 
 | I want to... | Use this |
 | --- | --- |
 | Set up Forge for the first time | [Getting started](#getting-started) and [Choose the Basalt install](#1-choose-the-basalt-install) |
-| Get a fitting config without GPU benchmarks | **Instant profile** |
-| Inspect the planned search before using the GPU | **Preview plan** |
+| Get a fitting config without GPU benchmarks | **Instant** |
+| Inspect a Quick or Full search without benchmarking | **Preview plan** |
 | Benchmark profiles and save the best one | **Run optimizer** |
 | Compare Forge with a saved profile | [Reading the recommendation](#reading-the-recommendation) |
 | Review warnings and re-measure an unstable trial | **Rerun unstable trials** or **Rerun trial** |
 | Find an old profile, report or stopped run | **Profiles & runs** |
+| Check available memory, drivers and placement options | **Hardware** |
+| Look up a setting or troubleshoot a run offline | **Guide & info** |
 
-Forge does not use the GPU for setup, plan previews or instant profiles. A live optimizer run asks for confirmation first.
+Setup, plan previews and instant profiles check the hardware without running a model benchmark. A live optimizer run asks for confirmation first.
 
 ## Getting started
 
 1. Open a successful [CI run](https://github.com/giveen/Basalt.Forge/actions/workflows/ci.yml) and download the artifact for your platform. Extract the ZIP.
 2. On Windows, open `basalt-forge.exe`. On Linux, allow execution in file properties or run `chmod +x Basalt-Forge-x86_64.AppImage`, then open the AppImage.
 3. Select the folder containing your existing Basalt installation and check it. Forge uses its Python environment and engine. Choose a models folder if your packs are stored elsewhere.
-4. Pick a model and goal. Use **Preview plan** to inspect the search before using the GPU, or **Run optimizer** to benchmark. Your active configuration stays unchanged.
+4. Choose a model, goal and optimization depth. Start with **Auto** and **Quick**. Select **Preview plan** to inspect the search or **Run optimizer** to benchmark. Forge leaves your active configuration unchanged.
+
+Use **Change model** to reopen the pack browser. **Help** beside a group opens the related offline guide topic. **Back** returns to the previous page with your selections intact.
 
 If Linux blocks FUSE mounts, use the portable Linux artifact or run `./Basalt-Forge-x86_64.AppImage --appimage-extract-and-run`.
 
@@ -37,7 +41,7 @@ Opening Forge again requests focus for the existing window. Only one copy can ru
 
 ## Screenshots
 
-The screenshots use a demo Basalt install and demo data. The result screenshots show how Forge presents a saved profile, trial warnings and selected-trial notes.
+The five sidebar tabs show a local setup with test runs. The first-run and result examples use demo data.
 
 ### First run: Connect Basalt
 
@@ -47,9 +51,9 @@ The screenshots use a demo Basalt install and demo data. The result screenshots 
 
 ![Optimize a profile screen](docs/screenshots/02-optimize.png)
 
-### Advanced options
+### Customize optimization and expert settings
 
-![Advanced options](docs/screenshots/03-advanced.png)
+![Optional controls in Optimize](docs/screenshots/03-advanced.png)
 
 ### Settings and install checks
 
@@ -58,6 +62,14 @@ The screenshots use a demo Basalt install and demo data. The result screenshots 
 ### Profiles & runs
 
 ![Profiles and runs screen](docs/screenshots/05-runs.png)
+
+### Hardware
+
+![Hardware and GPU memory](docs/screenshots/11-hardware.png)
+
+### Guide & info
+
+![Searchable offline guide](docs/screenshots/12-guide.png)
 
 ### Optimized profile result
 
@@ -203,9 +215,11 @@ The goal sets `--use-case`:
 - **Multi-user**: server with 8 light streams.
 - **All three**: single, context, and agents.
 
-### 4. Choose the mode
+### 4. Choose the optimization depth
 
-- **Instant profile**: runs the built-in optimizer with `--basalt-root <root> --model <pack> --json --instant-config <run>/basalt_config.json --use-case <goal>` plus any advanced flags. It probes the machine and writes a fitting config without benchmark runs.
+Choose **Instant**, **Quick** or **Full**. Preview is a separate action for Quick and Full. Returning to Optimize keeps the previously selected depth.
+
+- **Instant**: runs the built-in optimizer with `--basalt-root <root> --model <pack> --json --instant-config <run>/basalt_config.json --use-case <goal>` plus any advanced flags. It probes the machine and writes a fitting config without benchmark runs.
 - **Preview plan**: runs the built-in optimizer with `--basalt-root <root> --model <pack> --json --plan-only --use-case <goal> --quick` (or `--full`) plus advanced flags. It shows the factors and planned trial set without GPU runs.
 - **Run optimizer**: runs the built-in optimizer with `--basalt-root <root> --model <pack> --json --run --out <run> --config-out <run>/basalt_config.json --html <run>/report.html --use-case <goal> --quick` (or `--full`) plus advanced flags. It benchmarks a designed set of configs and saves the best profile.
 
@@ -229,9 +243,9 @@ The live charts show decode and prefill in tokens per second on separate scales.
 
 ### Reading the recommendation
 
-To compare your own profile, choose **Quick** with **Auto** or **Single stream**. In **Advanced options**, enter the absolute path to a trusted single-model Basalt v2 JSON file under **Compare with a saved profile**. Preview shows both candidates. Forge checks the pack and GPU placement and rejects settings it cannot reproduce. It uses the model and engine settings from the file and creates its own local server settings.
+To compare your own profile, choose **Quick** with **Auto** or **Single stream**. In **Customize optimization → Comparison**, enter the absolute path to a trusted single-model Basalt v2 JSON file under **Compare with a saved profile**. Preview shows both candidates. Forge checks the pack and GPU placement and rejects settings it cannot reproduce. It uses the model and engine settings from the file and creates its own local server settings.
 
-Forge measures its first candidate and the saved settings with the same context, seed, conversation workload and prefill depths. Both use the larger RAM reserve. Set **Max context cap** if you want a smaller limit. These measurements bypass cache reuse and community early stopping. A RAM failure stops the comparison. Forge writes the winning settings to the run folder. A single run can vary with disk and memory pressure. Increase **Repetitions** to repeat the workload within each model load.
+Forge measures its first candidate and the saved settings with the same context, seed, conversation workload and prefill depths. Both use the larger RAM reserve. Set **Maximum context** if you want a smaller limit. These measurements bypass cache reuse and community early stopping. A RAM failure stops the comparison. Forge writes the winning settings to the run folder. A single run can vary with disk and memory pressure. Increase **Repetitions** to repeat the workload within each model load.
 
 The optimizer CLI accepts `--quick --use-case single --compare-config /path/to/profile.json`. The reported disk size describes expert placement at startup. It does not measure how many bytes were read during decoding.
 
@@ -247,7 +261,7 @@ Spread is the fastest rate minus the slowest, divided by the median. Forge round
 
 ### Reusing measurements
 
-In **Advanced options**, enable **Reuse matching measurements from earlier runs** to share successful measurements between live runs in the same runs folder. The CLI equivalent is `--reuse-measurements`. Reuse is off by default. Each lookup requires a current fit check. Skipping fit pruning disables reuse. Confirmation trials always run fresh.
+In **Expert settings → Diagnostics & reuse**, enable **Reuse matching measurements** to share successful measurements between live runs in the same runs folder. The CLI equivalent is `--reuse-measurements`. Reuse is off by default. Each lookup requires a current fit check. Skipping fit pruning disables reuse. Confirmation trials always run fresh.
 
 Forge keeps up to 256 entries for 30 minutes in `.forge-cache` under the runs folder. Keys include engine and benchmark binaries, model part metadata and headers, hardware, driver, benchmark fixtures, workload and settings. Missing or changed identities prevent reuse. Delete that folder to clear saved measurements. The cache does not capture competing machine load, so leave it off when comparing performance.
 
@@ -255,15 +269,23 @@ Forge validates a staged profile with `basalt config check` before replacing a s
 
 For Auto and Single stream, default Quick measures conversation and prefill. Select Full, Exhaustive sweep or an explicit repetition count to include prose and long structured generation. An explicit context below 10,240 tokens also omits structured generation to leave room for its prompt. The HTML report lists the fixtures. Compare throughput only across matching workloads.
 
-### 5. Advanced options
+### 5. Customize optimization and expert settings
+
+**Customize optimization** groups performance targets, concurrency, hardware and memory, model features and comparisons. The available controls follow the selected goal, pack and depth. A hidden preference becomes available again when you return to a compatible configuration.
+
+**Expert settings** groups search limits, safety, pins, logging and measurement reuse. **Reset to defaults** restores the saved depth and preferences and clears other overrides. It keeps the current pack and goal.
+
+**Settings → Optimization defaults** stores the depth, logging, measurement reuse and RAM and VRAM reserves for new profiles. Leave a reserve blank for automatic selection. An explicit value in MiB becomes a pin. To specify the same setting in an expert pin or factor instead, clear the reserve field. Saved profiles and resumed runs keep their original settings.
+
+**Hardware** shows the latest Basalt check. Where available, NVIDIA telemetry adds free VRAM, link speed and direct peer read support. These readings are a snapshot. Rescan to refresh. Placement and residency estimates from the last opened run are shown separately.
 
 **Saved profile port** applies to Instant and Optimize. Leave it blank to save 8080 when it is free, or a random free loopback port when it is not. The result page shows the saved port. Enter a port from 1 to 65535 to require it (`--serve-port N`). If that port is busy, Forge preserves the previous profile. A port can become occupied after saving. In that case append `--port N` to the Basalt start command. Trial and verification servers always use temporary ports.
 
-Open **Advanced options** to set:
+The optional controls include the following settings.
 
-- **GPU mode** selects Auto, One card, Peer, Split or Pool (server goals only). This updates the `gpu_topology` pin. Unsupported modes give an error before benchmarking.
+- **GPU mode** selects Auto, One card, Peer, Split or Pool (server goals only). This updates the `gpu_topology` pin. Unsupported modes give an error before benchmarking. On a multi-GPU system, select **One card** and choose the visible GPU. Selecting **One card** again lets Forge pick the card. The CLI equivalent for the second visible card is `--pin gpu_topology=single --pin gpu_device=1`. The selected index is used for planning and saved in the profile.
 
-- **Max context cap**, **Parallel streams**, and **KV format**. A specific format such as int8 is fixed; Auto, Near lossless, and Any allow Forge to choose.
+- **Maximum context**, **Parallel streams**, and **KV format**. A specific format such as int8 is fixed; Auto, Near lossless, and Any allow Forge to choose.
 - **Target decode rate**, **Target prefill rate**, and **Target context**
 - **Minimum stream rate** and **Minimum decode rate**
 - **Iterate passes**, **Repetitions**, **Levels**, **Maximum runs**, and **Timeout (seconds)**
@@ -272,7 +294,7 @@ Open **Advanced options** to set:
 - Checkboxes: **Morris screening**, **Confirm optimum**, **Exhaustive sweep**, **Include experimental**, **Allow lossy settings**, and **Skip fit pruning**
 - **Pins (one NAME=VALUE per line)** and **Factor overrides (one NAME=v1,v2 per line)**
 
-**Target decode rate**, **Target prefill rate**, **Target context**, **Minimum stream rate**, **Minimum decode rate**, **Iterate passes**, **Repetitions**, **Levels**, **Maximum runs**, and **Timeout (seconds)** apply to **Preview plan** and **Run optimizer**. **Instant profile** uses **Max context cap**, **Parallel streams**, **KV precision floor**, the checkboxes, pins, and factor overrides.
+**Target decode rate**, **Target prefill rate**, **Target context**, **Minimum stream rate**, **Minimum decode rate**, **Iterate passes**, **Repetitions**, **Levels**, **Maximum runs**, and **Timeout (seconds)** apply to **Preview plan** and **Run optimizer**. **Instant** uses the goal, context, applicable streams, KV, vision, saved port, safety settings, pins and logging. It skips the search and all benchmark measurements.
 
 The **Run summary** shows **Install**, **Model**, **Goal**, **Mode**, **Depth**, and **Machine**. Select the main button to start: **Generate instant profile**, **Preview plan**, or **Run optimizer**.
 

@@ -24,6 +24,7 @@ pub struct InstallReport {
     pub optimizer: PathBuf,
     pub python: String,
     pub doctor_summary: String,
+    pub hardware: Value,
     pub ram_total_mib: u64,
     pub ram_available_mib: u64,
     pub checks: Vec<CheckItem>,
@@ -332,6 +333,151 @@ fn limit_ram(doc: &mut Value, root: &Path, membership: &str) {
     }
 }
 
+// Doctor reports the visible adapters. Only attach telemetry to a matching
+// adapter, since CUDA visibility can reorder devices.
+fn attach_gpu_readings(doc: &mut Value, rows: &str) {
+    let Some(gpus) = doc["gpus"].as_array_mut() else {
+        return;
+    };
+    for line in rows.lines() {
+        let cols: Vec<_> = line.split(',').map(str::trim).collect();
+        let [idx, name, free, generation, width] = cols.as_slice() else {
+            continue;
+        };
+        let Ok(index) = idx.parse::<u64>() else {
+            continue;
+        };
+        let normalize = |s: &str| {
+            s.trim_start_matches("NVIDIA ")
+                .trim_start_matches("GeForce ")
+                .to_lowercase()
+        };
+        let Some(gpu) = gpus.iter_mut().find(|g| {
+            g["index"].as_u64() == Some(index)
+                && g["name"]
+                    .as_str()
+                    .is_some_and(|n| normalize(n) == normalize(name))
+        }) else {
+            continue;
+        };
+        if let Ok(mib) = free.parse::<u64>() {
+            gpu["free_vram_mib"] = mib.into();
+        }
+        if let (Ok(g), Ok(w)) = (generation.parse::<u32>(), width.parse::<u32>()) {
+            gpu["pcie"] = format!("Gen {g} ×{w}").into();
+        }
+    }
+}
+
+// Hardware telemetry is optional. A stuck driver must not block install checks.
+fn smi_read(smi: &Path, args: &[&str]) -> Option<String> {
+    use std::process::Stdio;
+    let mut cmd = Command::new(smi);
+    configure_command(&mut cmd);
+    let mut child = cmd
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    for _ in 0..60 {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                return String::from_utf8(child.wait_with_output().ok()?.stdout).ok();
+            }
+            Ok(Some(_)) => return None,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+fn peer_reads(gpus: &[Value], matrix: &str) -> Vec<String> {
+    let ids: Vec<_> = gpus
+        .iter()
+        .filter_map(|gpu| gpu["index"].as_u64())
+        .collect();
+    let mut pairs = Vec::new();
+    for line in matrix.lines() {
+        let mut row = line.split_whitespace();
+        let Some(from) = row
+            .next()
+            .and_then(|s| s.strip_prefix("GPU"))
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if !ids.contains(&from) {
+            continue;
+        }
+        for (to, status) in row.enumerate() {
+            if to as u64 == from || !ids.contains(&(to as u64)) {
+                continue;
+            }
+            let status = match status {
+                "OK" => "supported",
+                "NS" => "unsupported",
+                "CNS" => "unsupported by chipset",
+                "GNS" => "unsupported by GPU",
+                "TNS" => "unsupported by topology",
+                _ => continue,
+            };
+            pairs.push(format!("GPU {from} → GPU {to}   {status}"));
+        }
+    }
+    pairs
+}
+
+fn hardware_snapshot(mut doc: Value) -> Value {
+    if !doc.is_object() {
+        return doc;
+    }
+    if doc["cpu_name"].is_null() && doc["cpu"]["name"].is_null() {
+        #[cfg(target_os = "linux")]
+        if let Ok(cpu) = std::fs::read_to_string("/proc/cpuinfo")
+            && let Some(name) = cpu
+                .lines()
+                .filter_map(|l| l.split_once(':'))
+                .find(|(k, _)| k.trim() == "model name")
+                .map(|(_, v)| v.trim())
+        {
+            doc["cpu_name"] = name.into();
+        }
+        #[cfg(windows)]
+        if let Ok(cpu) = std::env::var("PROCESSOR_IDENTIFIER") {
+            doc["cpu_name"] = cpu.into();
+        }
+    }
+    if doc["gpus"].as_array().is_none_or(Vec::is_empty) {
+        return doc;
+    }
+    #[cfg(windows)]
+    let smi = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+        .join("System32/nvidia-smi.exe");
+    #[cfg(not(windows))]
+    let smi = PathBuf::from("/usr/bin/nvidia-smi");
+    if smi.is_file() {
+        if let Some(csv) = smi_read(
+            &smi,
+            &[
+                "--query-gpu=index,name,memory.free,pcie.link.gen.current,pcie.link.width.current",
+                "--format=csv,noheader,nounits",
+            ],
+        ) {
+            attach_gpu_readings(&mut doc, &csv);
+        }
+        if let Some(gpus) = doc["gpus"].as_array().filter(|g| g.len() > 1)
+            && let Some(matrix) = smi_read(&smi, &["topo", "-p2p", "r"])
+        {
+            doc["peer_reads"] = peer_reads(gpus, &matrix).into();
+        }
+    }
+    doc
+}
+
 fn describe_doctor(doc: &Value) -> String {
     let mut parts = Vec::new();
     if let Some(gpus) = doc["gpus"].as_array() {
@@ -622,6 +768,7 @@ pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
                 report.ram_total_mib = doc["ram"]["total_mib"].as_u64().unwrap_or(0);
                 report.ram_available_mib = doc["ram"]["available_mib"].as_u64().unwrap_or(0);
                 report.doctor_summary = summary.clone();
+                report.hardware = hardware_snapshot(doc.clone());
                 let failures: Vec<_> = doc["checks"]
                     .as_array()
                     .into_iter()
@@ -720,6 +867,25 @@ pub fn check_resume_paths(root: &Path, model: &Path, python_override: &str) -> R
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    #[test]
+    fn telemetry_attaches_to_matching_cards_only() {
+        let mut doc = serde_json::json!({"gpus":[{"index":1,"name":"RTX 5090"},{"index":0,"name":"RTX 5060 Ti"}]});
+        attach_gpu_readings(
+            &mut doc,
+            "0, NVIDIA GeForce RTX 5060 Ti, 6354, 2, 4\n1, Other, 123, 4, 8\n2, RTX 5090, 77, 3, 4",
+        );
+        assert_eq!(doc["gpus"][1]["free_vram_mib"], 6354);
+        assert_eq!(doc["gpus"][1]["pcie"], "Gen 2 ×4");
+        assert!(doc["gpus"][0]["free_vram_mib"].is_null());
+        let pairs = peer_reads(
+            doc["gpus"].as_array().unwrap(),
+            " GPU0 X NS OK\n GPU1 OK X NS\n GPU2 OK OK X\nLegend:",
+        );
+        assert_eq!(
+            pairs,
+            ["GPU 0 → GPU 1   unsupported", "GPU 1 → GPU 0   supported"]
+        );
+    }
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};

@@ -139,7 +139,7 @@ impl Forge {
         };
         let header = self.page_header(
             "Settings",
-            "Install checks, Python, models and the output folder.".into(),
+            "Installation, folders and defaults for new profiles.".into(),
             Some(
                 row()
                     .gap(px(8.))
@@ -402,6 +402,63 @@ impl Forge {
                 ],
             ));
 
+        use super::optimize::{checkbox_row, choice_chip, field_pair};
+        use crate::settings::Depth;
+        let defaults = &self.s.settings.defaults;
+        let depths = [
+            (Depth::Instant, "Instant"),
+            (Depth::Quick, "Quick"),
+            (Depth::Full, "Full"),
+        ];
+        let preferences = panel()
+            .gap(px(10.))
+            .child(section_title(
+                "Optimization defaults",
+                "Override these for individual runs in Optimize.",
+            ))
+            .child(
+                row()
+                    .gap(px(8.))
+                    .children(depths.into_iter().map(|(depth, name)| {
+                        choice_chip(
+                            cx,
+                            name,
+                            name.into(),
+                            defaults.depth == depth,
+                            move |ui, _| ui.s.settings.defaults.depth = depth,
+                        )
+                    })),
+            )
+            .child(field_pair(
+                "RAM reserve (MiB)",
+                "default-ram",
+                "VRAM reserve (MiB)",
+                "default-vram",
+                self,
+            ))
+            .child(label("Leave blank for automatic reserves.", 12., MUTED))
+            .child(checkbox_row(
+                cx,
+                8,
+                "Reuse matching measurements",
+                defaults.reuse,
+                |ui, _| ui.s.settings.defaults.reuse = !ui.s.settings.defaults.reuse,
+            ))
+            .child(checkbox_row(
+                cx,
+                9,
+                "Advanced logging",
+                defaults.logging,
+                |ui, _| ui.s.settings.defaults.logging = !ui.s.settings.defaults.logging,
+            ))
+            .child(
+                label(
+                    "Review forge.log in the run folder before sharing.",
+                    12.,
+                    SOFT,
+                )
+                .w_full(),
+            );
         let about_panel = panel()
             .gap(px(10.))
             .child(section_title("About", concat!("Basalt Forge ", env!("CARGO_PKG_VERSION"))))
@@ -426,6 +483,7 @@ impl Forge {
                 .w_full()
                 .gap(px(10.))
                 .child(header)
+                .child(preferences)
                 .child(install_panel)
                 .child(models_panel)
                 .child(runs_panel)
