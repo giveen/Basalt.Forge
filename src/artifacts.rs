@@ -241,20 +241,25 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
                 "interrupted".into()
             }
         });
-    if rejected && status == "done" {
+    if outcome["mode"] == "placement-blocked" && outcome["blocked"].is_string() && rejected {
+        status = "blocked".into();
+    } else if rejected && status == "done" {
         status = "failed".into();
     }
     let error = record
         .as_ref()
         .and_then(|r| {
-            if matches!(r.status.as_str(), "failed" | "cancelled" | "interrupted")
-                && !r.detail.trim().is_empty()
+            if matches!(
+                r.status.as_str(),
+                "failed" | "cancelled" | "interrupted" | "blocked"
+            ) && !r.detail.trim().is_empty()
             {
                 Some(r.detail.clone())
             } else {
                 None
             }
         })
+        .or_else(|| outcome["blocked"].as_str().map(str::to_owned))
         .or_else(|| rejected.then(|| "The generated profile failed validation.".into()));
 
     let ledger = crate::optimizer::ledger_results(
@@ -332,6 +337,17 @@ mod tests {
             python_override: String::new(),
             created: "2026-01-01T00:00:00+00:00".into(),
         }
+    }
+
+    #[test]
+    fn blocked_plan_preserves_placement_reason_without_history() {
+        let temp = Temp::new("blocked");
+        let doc = json!({"mode":"placement-blocked","valid":false,"blocked":"Peer unavailable","planned_configs":0});
+        save_result_json(temp.path(), &doc).unwrap();
+        let result = load_result(temp.path(), None);
+        assert_eq!(result.status, "blocked");
+        assert_eq!(result.error.as_deref(), Some("Peer unavailable"));
+        assert!(result.config_path.is_none());
     }
 
     #[test]

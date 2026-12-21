@@ -1225,7 +1225,7 @@ impl Forge {
             );
         }
         if load {
-            self.s.show_log = updated.status != "done";
+            self.s.show_log = !matches!(updated.status.as_str(), "done" | "blocked");
             self.reset_verify();
             let run_dir = PathBuf::from(&updated.dir);
             self.s.result = Some(artifacts::load_result(&run_dir, Some(updated)));
@@ -1744,7 +1744,7 @@ impl Forge {
         };
         let dir = record.dir.clone();
         let result = artifacts::load_result(Path::new(&dir), Some(record));
-        self.s.show_log = result.status != "done";
+        self.s.show_log = !matches!(result.status.as_str(), "done" | "blocked");
         self.s.show_settings_detail = false;
         self.s.selected_trial = None;
         if self

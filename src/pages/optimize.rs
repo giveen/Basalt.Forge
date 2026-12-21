@@ -380,7 +380,16 @@ impl Forge {
                 }),
             ),
         );
-        if form.isolate == "gpu" {
+        if form.isolate == "gpu" && self.placement_supported("peer") == Some(false) {
+            options = options.child(
+                label(
+                    "Peer mode is unavailable for this pack. Select No comparison to continue.",
+                    12.,
+                    AMBER,
+                )
+                .w_full(),
+            );
+        } else if form.isolate == "gpu" {
             options = options.child(label("Requires Auto GPU mode and peer support for this pack. Forge reverses the order only if one GPU fits and both trials are stable. Each load uses the same settings and defaults to three passes. Peer must beat one GPU by more than 3% in both orders.", 12., MUTED).w_full());
         } else if !form.isolate.is_empty() {
             options = options.child(label("Both trials use the same context and workload. The default is three passes. Clear pins for the setting being compared.",12.,MUTED).w_full());
