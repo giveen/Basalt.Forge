@@ -395,12 +395,13 @@ fn smi_read(smi: &Path, args: &[&str]) -> Option<String> {
     None
 }
 
-fn peer_reads(gpus: &[Value], matrix: &str) -> Vec<String> {
+fn peer_reads(gpus: &[Value], matrix: &str) -> (Option<bool>, Vec<String>) {
     let ids: Vec<_> = gpus
         .iter()
         .filter_map(|gpu| gpu["index"].as_u64())
         .collect();
     let mut pairs = Vec::new();
+    let mut statuses = Vec::new();
     for line in matrix.lines() {
         let mut row = line.split_whitespace();
         let Some(from) = row
@@ -417,7 +418,7 @@ fn peer_reads(gpus: &[Value], matrix: &str) -> Vec<String> {
             if to as u64 == from || !ids.contains(&(to as u64)) {
                 continue;
             }
-            let status = match status {
+            let description = match status {
                 "OK" => "supported",
                 "NS" => "unsupported",
                 "CNS" => "unsupported by chipset",
@@ -425,10 +426,19 @@ fn peer_reads(gpus: &[Value], matrix: &str) -> Vec<String> {
                 "TNS" => "unsupported by topology",
                 _ => continue,
             };
-            pairs.push(format!("GPU {from} → GPU {to}   {status}"));
+            statuses.push(status);
+            pairs.push(format!("GPU {from} → GPU {to}   {description}"));
         }
     }
-    pairs
+    if gpus.len() > 1 && pairs.len() == gpus.len() * (gpus.len() - 1) {
+        if statuses.iter().all(|s| *s == "OK") {
+            return (Some(true), vec![]);
+        }
+        if statuses.iter().all(|s| *s == "NS") {
+            return (Some(false), vec![]);
+        }
+    }
+    (None, pairs)
 }
 
 fn hardware_snapshot(mut doc: Value) -> Value {
@@ -472,7 +482,9 @@ fn hardware_snapshot(mut doc: Value) -> Value {
         if let Some(gpus) = doc["gpus"].as_array().filter(|g| g.len() > 1)
             && let Some(matrix) = smi_read(&smi, &["topo", "-p2p", "r"])
         {
-            doc["peer_reads"] = peer_reads(gpus, &matrix).into();
+            let (uniform, pairs) = peer_reads(gpus, &matrix);
+            doc["uniform_peer_reads"] = uniform.into();
+            doc["peer_reads"] = pairs.into();
         }
     }
     doc
@@ -877,14 +889,32 @@ mod tests {
         assert_eq!(doc["gpus"][1]["free_vram_mib"], 6354);
         assert_eq!(doc["gpus"][1]["pcie"], "Gen 2 ×4");
         assert!(doc["gpus"][0]["free_vram_mib"].is_null());
-        let pairs = peer_reads(
+        let (uniform, pairs) = peer_reads(
             doc["gpus"].as_array().unwrap(),
             " GPU0 X NS OK\n GPU1 OK X NS\n GPU2 OK OK X\nLegend:",
         );
+        assert_eq!(uniform, None);
         assert_eq!(
             pairs,
             ["GPU 0 → GPU 1   unsupported", "GPU 1 → GPU 0   supported"]
         );
+    }
+    #[test]
+    fn multi_gpu_peer_reads_require_complete_results() {
+        let gpus = [
+            serde_json::json!({"index":0}),
+            serde_json::json!({"index":1}),
+        ];
+        assert_eq!(
+            peer_reads(&gpus, "GPU0 X NS\nGPU1 NS X"),
+            (Some(false), vec![])
+        );
+        assert_eq!(
+            peer_reads(&gpus, "GPU0 X OK\nGPU1 OK X"),
+            (Some(true), vec![])
+        );
+        assert_eq!(peer_reads(&gpus, "GPU0 X NS\nGPU1 U X").0, None);
+        assert_eq!(peer_reads(&gpus, "").0, None);
     }
     use std::fs;
     use std::os::unix::fs::PermissionsExt;

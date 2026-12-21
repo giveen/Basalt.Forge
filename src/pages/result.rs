@@ -475,6 +475,27 @@ fn context_value(tokens: Option<u64>) -> String {
         .unwrap_or_else(|| "Not measured".to_string())
 }
 
+fn context_details(info: &Recommendation<'_>, saved_context: Option<u64>) -> String {
+    let mut limits = Vec::new();
+    if saved_context != Some(info.selected_context) {
+        limits.push(format!(
+            "Selected context {}",
+            context_value(Some(info.selected_context))
+        ));
+    }
+    if let Some(tokens) = info.resident_context {
+        limits.push(if tokens == 0 {
+            "Experts stream at any length".into()
+        } else {
+            format!("Resident estimate {}", context_value(Some(tokens)))
+        });
+    }
+    if let Some(tokens) = info.startup_context {
+        limits.push(format!("Startup estimate {}", context_value(Some(tokens))));
+    }
+    limits.join("   ·   ")
+}
+
 fn grouped_picks<'a>(
     picks: &'a crate::optimizer::Picks,
     saved: Option<&str>,
@@ -915,17 +936,10 @@ fn profile_summary(
                     .all(|t| context_of(t) == context_of(first))
             })
         });
-    let mut header = row().w_full().gap(px(8.)).child(
-        section_title(
-            if saved {
-                "Why this profile"
-            } else {
-                "Trial picks"
-            },
-            "",
-        )
-        .flex_1(),
-    );
+    let mut header = row()
+        .w_full()
+        .gap(px(8.))
+        .child(section_title(if saved { "Performance" } else { "Trial picks" }, "").flex_1());
     if let Some(info) = &info {
         let color = match info.confidence {
             "High" => GREEN,
@@ -984,29 +998,12 @@ fn profile_summary(
         card = card.child(label(note, 12., MUTED));
     }
     if let Some(info) = info {
-        card = card.child(label(info.reason.replace(" Select the trial for first-batch, warm and replay measurements.", ""), 14., FG).w_full())
-        .child(
-            row().w_full().flex_wrap().gap(px(8.)).children(
-                [
-                    ("Saved context", Some(info.selected_context)),
-                    ("Resident estimate", info.resident_context),
-                    ("Startup estimate", info.startup_context),
-                ]
-                .into_iter()
-                .map(|(name, tokens)| {
-                    col()
-                        .flex_1()
-                        .min_w(px(158.))
-                        .gap(px(3.))
-                        .p(px(10.))
-                        .rounded(px(7.))
-                        .bg(rgb(WELL))
-                        .child(label(name, 12., SOFT))
-                        .child(mono(if name == "Resident estimate" && tokens == Some(0) { "Experts stream at any length".into() } else { context_value(tokens) }, 13., FG))
-                }),
-            ),
-        )
-        .child(label("The saved context sets the serving limit. Resident estimates what fits without spilling to RAM. Startup estimates what may load. Neither estimate guarantees speed at that length.", 12., MUTED))
+        let saved_context = saved
+            .then(|| res.config["models"][0]["max-context"].as_u64())
+            .flatten();
+        let limits = context_details(&info, saved_context);
+        card = card.child(label(info.reason.replace(" Select the trial for first-batch, warm and replay measurements.", ""), 13., FG).w_full())
+        .when(!limits.is_empty(), |d| d.child(label(limits, 12., SOFT).w_full()))
         .when_some(info.memory_note, |d, note| d.child(label(note.to_owned(), 12., MUTED).w_full()))
         .when(!info.anomalies.is_empty(), |d| {
             d.child(label("What lowered confidence", 13., AMBER).font_family("BasaltMedium"))
@@ -1303,6 +1300,19 @@ fn start_command(bin: &str, path: &str) -> String {
     }
 }
 
+fn copy_start_button(command: String, cx: &Context<Forge>) -> Stateful<Div> {
+    action(
+        cx,
+        "copy-start",
+        secondary_button(if cfg!(windows) {
+            "Copy PowerShell command"
+        } else {
+            "Copy command"
+        }),
+        move |ui, _, cx| ui.copy_text(command.clone(), "Command copied.", cx),
+    )
+}
+
 fn start_with_card(root: &str, config_path: &str, cx: &Context<Forge>) -> Div {
     let bin = crate::install::bin_path(std::path::Path::new(root), "basalt");
     let command = start_command(&bin.to_string_lossy(), config_path);
@@ -1316,16 +1326,7 @@ fn start_with_card(root: &str, config_path: &str, cx: &Context<Forge>) -> Div {
         .border_1()
         .border_color(rgba(BORDER_SUBTLE))
         .child(mono(command.clone(), 12., SECOND).w_full().min_w_0())
-        .child(action(
-            cx,
-            "copy-start",
-            secondary_button(if cfg!(windows) {
-                "Copy PowerShell command"
-            } else {
-                "Copy command"
-            }),
-            move |ui, _, cx| ui.copy_text(command.clone(), "Command copied.", cx),
-        ))
+        .child(copy_start_button(command, cx))
 }
 
 impl Forge {
@@ -1889,12 +1890,6 @@ impl Forge {
                             .gap(px(4.))
                         .when(verifying, |d| d.child(row().child(status_badge("Verifying", AMBER))))
                         .when(!verifying && res.status == "done", |d| d.child(row().child(status_badge("Completed", status_color))))
-                        .when(actions.verify, |d| d.child(
-                            row().gap(px(10.)).w_full().child(action(
-                                cx, "result-extended", secondary_button("Extended check"),
-                                |ui, _, cx| ui.verify_profile(true, cx),
-                            )).child(label("Test sustained conversations and fixed answers. Vision profiles include an image. Check results disappear when you open another run.", 12., MUTED).flex_1().min_w_0())
-                        ))
                         .when(mode == Mode::Run && matches!(res.status.as_str(), "cancelled" | "interrupted"), |d| {
                             d.child(label("Resume can reuse matching results. Forge repeats trials flagged for unstable measurements.", 12., SOFT))
                         })
@@ -1914,6 +1909,12 @@ impl Forge {
                                 ))
                             }),
                 )
+                .when(actions.verify, |d| d.child(action(
+                    cx, "result-extended", secondary_button("Extended check"),
+                    |ui, _, cx| ui.verify_profile(true, cx),
+                ).tooltip(|_, cx| cx.new(|_| super::runs::PathTooltip {
+                    text: "Test sustained conversations and fixed answers. Vision profiles include an image. Results clear when you open another run.".into(),
+                }).into())))
                 .when_some(res.report_path.clone(), |d, report| d.child(action(cx, "result-report", secondary_button("Open report"), move |ui, _, cx| ui.open_path(&report,cx)))),
         );
 
@@ -2017,108 +2018,83 @@ impl Forge {
                         );
                     }
                 }
+                let mut profile = panel();
+                let folder_button = (!run_folder.is_empty()).then(|| {
+                    let folder = run_folder.clone();
+                    action(
+                        cx,
+                        "config-open-folder",
+                        secondary_button("Open run folder"),
+                        move |ui, _, cx| ui.open_path(std::path::Path::new(&folder), cx),
+                    )
+                });
+                if let Some(path) = profile_path {
+                    let path_text = path.to_string_lossy().into_owned();
+                    let command = res.request.as_ref().map(|request| {
+                        let bin =
+                            crate::install::bin_path(std::path::Path::new(&request.root), "basalt");
+                        start_command(&bin.to_string_lossy(), &path_text)
+                    });
+                    let mut files = row().w_full().flex_wrap().gap(px(8.));
+                    profile =
+                        profile.child(section_title("Saved profile", saved_limits(&res.config)));
+                    if let Some(command) = &command {
+                        files = files.child(copy_start_button(command.clone(), cx));
+                    }
+                    let copy_path = path_text.clone();
+                    files = files.child(action(
+                        cx,
+                        "config-copy-path",
+                        secondary_button("Copy config path"),
+                        move |ui, _, cx| ui.copy_text(copy_path.clone(), "Config path copied.", cx),
+                    ));
+                    if !res.config.is_null() {
+                        let json_text = json_pretty(&res.config);
+                        files = files.child(action(
+                            cx,
+                            "config-copy-json",
+                            secondary_button("Copy config JSON"),
+                            move |ui, _, cx| {
+                                ui.copy_text(json_text.clone(), "Config JSON copied.", cx)
+                            },
+                        ));
+                    } else {
+                        profile = profile.child(label(
+                            "Could not read the saved configuration.",
+                            13.,
+                            AMBER,
+                        ));
+                    }
+                    files = files
+                        .children(folder_button)
+                        .child(self.settings_disclosure(cx));
+                    profile = profile.child(files);
+                    if self.s.show_settings_detail {
+                        profile = profile.child(
+                            mono(command.unwrap_or(path_text), 12., SECOND)
+                                .w_full()
+                                .min_w_0(),
+                        );
+                        if !res.config.is_null() {
+                            profile = profile.child(config_json_block(
+                                &res.config,
+                                240.,
+                                "saved-config-json",
+                            ));
+                        }
+                    }
+                } else {
+                    profile = profile
+                        .child(section_title("Run files", "No profile was saved."))
+                        .children(folder_button);
+                }
+                body = body.child(profile);
                 if let Some(summary) = summary {
                     body = body.child(summary);
                 }
 
-                // Saved profile
-                let mut profile = panel().child(section_title(
-                    if profile_path.is_some() {
-                        "Saved profile"
-                    } else {
-                        "Run files"
-                    },
-                    if profile_path.is_some() {
-                        "Start Basalt with this profile. Your current Basalt configuration stays unchanged."
-                    } else {
-                        "No profile was saved."
-                    },
-                ));
-                if let Some(path) = profile_path {
-                    profile = profile.child(label(saved_limits(&res.config), 13., FG));
-                    profile = profile.child(
-                        mono(path.to_string_lossy().into_owned(), 11.5, SOFT)
-                            .w_full()
-                            .min_w_0(),
-                    );
-                    if let Some(root) = res.request.as_ref().map(|r| &r.root) {
-                        profile = profile.child(start_with_card(root, &path.to_string_lossy(), cx));
-                    }
-                    let has_config = !res.config.is_null();
-                    if has_config {
-                        profile = profile
-                            .child(self.settings_disclosure(cx))
-                            .when(self.s.show_settings_detail, |d| {
-                                d.child(config_json_block(&res.config, 240., "saved-config-json"))
-                            });
-                    } else {
-                        profile = profile.child(label(
-                            "Forge did not save a profile for this run. Check the output or the trials table.",
-                            13.,
-                            MUTED,
-                        ));
-                    }
-                    let path_text = path.to_string_lossy().into_owned();
-                    let json_text = if has_config {
-                        json_pretty(&res.config)
-                    } else {
-                        String::new()
-                    };
-                    let mut actions = row().w_full().flex_wrap().gap(px(8.));
-                    actions = actions
-                        .child(action(
-                            cx,
-                            "config-copy-path",
-                            secondary_button("Copy config path"),
-                            move |ui, _, cx| {
-                                ui.copy_text(path_text.clone(), "Config path copied.", cx)
-                            },
-                        ))
-                        .when(has_config, |d| {
-                            d.child(action(
-                                cx,
-                                "config-copy-json",
-                                secondary_button("Copy config JSON"),
-                                move |ui, _, cx| {
-                                    ui.copy_text(json_text.clone(), "Config JSON copied.", cx)
-                                },
-                            ))
-                        })
-                        .when(!run_folder.is_empty(), |d| {
-                            let folder = run_folder.clone();
-                            d.child(action(
-                                cx,
-                                "config-open-folder",
-                                secondary_button("Open run folder"),
-                                move |ui, _, cx| ui.open_path(std::path::Path::new(&folder), cx),
-                            ))
-                        });
-                    profile = profile.child(actions);
-                } else {
-                    let mut actions = row().w_full().flex_wrap().gap(px(8.));
-                    actions = actions.when(!run_folder.is_empty(), |d| {
-                        let folder = run_folder.clone();
-                        d.child(action(
-                            cx,
-                            "missing-open-folder",
-                            secondary_button("Open run folder"),
-                            move |ui, _, cx| ui.open_path(std::path::Path::new(&folder), cx),
-                        ))
-                    });
-                    profile = profile.child(actions);
-                }
-                body = body.child(profile);
-
                 // Key facts in a responsive grid
                 let mut facts: Vec<Div> = Vec::new();
-                let hw_lines = hardware_lines(&res.probe);
-                if !hw_lines.is_empty() {
-                    facts.push(fact_card(
-                        "Hardware and model",
-                        "The model limit can exceed what fits on this machine.",
-                        hw_lines,
-                    ));
-                }
                 if show_decode_reference(&goal)
                     && let Some(reference) =
                         reference_text(&res.outcome["recommendation"]["reference"])
@@ -2159,15 +2135,6 @@ impl Forge {
                                 if at_max { " (model maximum)" } else { "" },
                             if recommended == ceiling_ctx { String::new() } else { format!(" · with headroom {} tokens",grouped_number(recommended)) },
                                 tg
-                            )],
-                        ));
-                    } else {
-                        facts.push(fact_card(
-                            "Context limit",
-                            "No separate ceiling probe ran.",
-                            vec![format!(
-                                "{} tokens is the configured limit. This separate check did not measure fit or speed there; see the trial rows for measured results.",
-                                crate::pages::run::fmt_ctx(ceiling_ctx)
                             )],
                         ));
                     }
@@ -3096,6 +3063,17 @@ mod tests {
         assert_eq!(context_value(info.resident_context), "Not measured");
         assert_eq!(context_value(info.startup_context), "65,536 tokens");
         assert_eq!(info.selected_context, 32768);
+        assert_eq!(
+            super::context_details(&info, Some(32768)),
+            "Startup estimate 65,536 tokens"
+        );
+        let mut info = info;
+        info.startup_context = None;
+        assert!(super::context_details(&info, Some(32768)).is_empty());
+        assert_eq!(
+            super::context_details(&info, None),
+            "Selected context 32,768 tokens"
+        );
 
         res.outcome = res.summary.clone();
         res.outcome["recommendation"]["cached"] = json!(false);
