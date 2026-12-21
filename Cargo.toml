@@ -1,6 +1,6 @@
 [package]
 name = "basalt-forge"
-version = "0.2.8"
+version = "0.2.9"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -25,7 +25,8 @@ unicode-linebreak = "0.1"
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-x11rb = "0.13"
+ash = "0.38"
+x11rb = { version = "0.13", features = ["allow-unsafe-code"] }
 resvg = { version = "0.45", default-features = false }
 
 [target.'cfg(windows)'.dependencies]

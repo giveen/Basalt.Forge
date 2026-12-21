@@ -141,13 +141,23 @@ pub(crate) fn resolve_window_placement(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn should_use_x11(display: Option<&str>) -> bool {
-    display.is_some_and(|value| !value.is_empty())
+fn should_use_x11(display: Option<&str>, native_retry: bool) -> bool {
+    !native_retry && display.is_some_and(|value| !value.is_empty())
 }
 
 #[cfg(target_os = "linux")]
-fn prefer_x11_for_window_position() -> bool {
-    let x11 = should_use_x11(std::env::var("DISPLAY").ok().as_deref());
+const NATIVE_RETRY: &str = "--forge-native-wayland";
+
+#[cfg(target_os = "linux")]
+const GPU_RETRY: &str = "--forge-x11-device";
+
+#[cfg(target_os = "linux")]
+fn prefer_x11_for_window_position() -> (bool, Option<std::ffi::OsString>) {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").filter(|s| !s.is_empty());
+    let x11 = should_use_x11(
+        std::env::var("DISPLAY").ok().as_deref(),
+        wayland.is_some() && std::env::args_os().any(|arg| arg == NATIVE_RETRY),
+    );
     if x11 {
         // SAFETY: called once before the app starts threads. Native Wayland
         // does not let clients place windows, so use XWayland for placement.
@@ -155,12 +165,12 @@ fn prefer_x11_for_window_position() -> bool {
             std::env::remove_var("WAYLAND_DISPLAY");
         }
     }
-    x11
+    (x11, wayland.filter(|_| x11))
 }
 
 pub(crate) fn run() {
     #[cfg(target_os = "linux")]
-    let x11_positioning = prefer_x11_for_window_position();
+    let (x11_positioning, wayland_fallback) = prefer_x11_for_window_position();
     Application::new()
         .with_assets(Assets)
         .run(move |cx: &mut App| {
@@ -203,7 +213,7 @@ pub(crate) fn run() {
                 point(px(placement.x), px(placement.y)),
                 size(px(placement.width), px(placement.height)),
             );
-            cx.open_window(
+            let opened = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(WINDOW_MIN_WIDTH), px(WINDOW_MIN_HEIGHT))),
@@ -242,8 +252,37 @@ pub(crate) fn run() {
                     });
                     view
                 },
-            )
-            .expect("Could not open Basalt Forge");
+            );
+            #[cfg(target_os = "linux")]
+            if let (Err(error), Some(display)) = (&opened, wayland_fallback) {
+                use std::os::unix::process::CommandExt;
+                // GPUI chooses its device and backend at startup. Preserve
+                // desktop-managed borders if another GPU can present to X11.
+                let exe = std::env::current_exe().expect("Locate Basalt Forge for display retry");
+                let mut restart = std::process::Command::new(exe);
+                restart
+                    .args(std::env::args_os().skip(1))
+                    .env("WAYLAND_DISPLAY", display);
+                let retried = std::env::args_os().any(|arg| arg == GPU_RETRY);
+                if !retried
+                    && std::env::var_os("ZED_DEVICE_ID").is_none()
+                    && let Some(id) = crate::x11_position::presentation_device()
+                {
+                    eprintln!("X11 window failed ({error:#}), retrying with display GPU {id:#x}");
+                    restart
+                        .arg(GPU_RETRY)
+                        .env("ZED_DEVICE_ID", format!("{id:#x}"));
+                } else {
+                    eprintln!("X11 window failed ({error:#}), retrying on Wayland");
+                    if retried {
+                        restart.env_remove("ZED_DEVICE_ID");
+                    }
+                    restart.arg(NATIVE_RETRY);
+                }
+                let error = restart.exec();
+                panic!("Could not restart Basalt Forge: {error}");
+            }
+            opened.expect("Could not open Basalt Forge");
             #[cfg(target_os = "linux")]
             if x11_positioning {
                 crate::x11_position::reposition_after_map(
@@ -2033,7 +2072,109 @@ impl Render for Forge {
         if self.s.modal.is_some() {
             root = root.child(self.modal_view(window, cx));
         }
+        #[cfg(target_os = "linux")]
+        if matches!(window.window_decorations(), Decorations::Client { .. })
+            && !window.is_fullscreen()
+            && !window.is_maximized()
+        {
+            // GNOME leaves the frame to the client on native Wayland.
+            // Keep the middle transparent to clicks, including over modals.
+            for (edge, cursor, bounds) in resize_handles(window.viewport_size()) {
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(bounds.origin.x)
+                        .top(bounds.origin.y)
+                        .w(bounds.size.width)
+                        .h(bounds.size.height)
+                        .occlude()
+                        .cursor(cursor)
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            window.start_window_resize(edge);
+                        }),
+                );
+            }
+        }
         root
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resize_handles(viewport: Size<Pixels>) -> [(ResizeEdge, CursorStyle, Bounds<Pixels>); 8] {
+    use CursorStyle::*;
+    use ResizeEdge::*;
+    let (w, h) = (viewport.width, viewport.height);
+    let (zero, grip, corner) = (px(0.), px(6.), px(14.));
+    let horizontal = (w - corner * 2.).max(zero);
+    let vertical = (h - corner * 2.).max(zero);
+    let rect = |x, y, width, height| Bounds::new(point(x, y), size(width, height));
+    [
+        (Top, ResizeUpDown, rect(corner, zero, horizontal, grip)),
+        (
+            Bottom,
+            ResizeUpDown,
+            rect(corner, h - grip, horizontal, grip),
+        ),
+        (Left, ResizeLeftRight, rect(zero, corner, grip, vertical)),
+        (
+            Right,
+            ResizeLeftRight,
+            rect(w - grip, corner, grip, vertical),
+        ),
+        (
+            TopLeft,
+            ResizeUpLeftDownRight,
+            rect(zero, zero, corner, corner),
+        ),
+        (
+            TopRight,
+            ResizeUpRightDownLeft,
+            rect(w - corner, zero, corner, corner),
+        ),
+        (
+            BottomLeft,
+            ResizeUpRightDownLeft,
+            rect(zero, h - corner, corner, corner),
+        ),
+        (
+            BottomRight,
+            ResizeUpLeftDownRight,
+            rect(w - corner, h - corner, corner, corner),
+        ),
+    ]
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod resize_tests {
+    use super::resize_handles;
+    use gpui::{ResizeEdge, point, px, size};
+    #[test]
+    fn resize_handles_follow_the_window_and_leave_the_content_alone() {
+        use ResizeEdge::*;
+        for (w, h) in [(960., 640.), (1650., 920.)] {
+            let handles = resize_handles(size(px(w), px(h)));
+            let hit = |x, y| {
+                handles
+                    .iter()
+                    .find(|(_, _, b)| b.contains(&point(px(x), px(y))))
+                    .map(|h| h.0)
+            };
+            for (x, y, edge) in [
+                (1., 1., TopLeft),
+                (w - 1., 1., TopRight),
+                (1., h - 1., BottomLeft),
+                (w - 1., h - 1., BottomRight),
+                (w / 2., 1., Top),
+                (w / 2., h - 1., Bottom),
+                (1., h / 2., Left),
+                (w - 1., h / 2., Right),
+            ] {
+                assert_eq!(hit(x, y), Some(edge));
+            }
+            assert_eq!(hit(w / 2., h / 2.), None);
+            assert_eq!(hit(w - 7., h / 2.), None);
+        }
     }
 }
 
@@ -2241,10 +2382,11 @@ mod tests {
 
     #[test]
     fn window_positioning_uses_x11_when_display_is_available() {
-        assert!(should_use_x11(Some(":0")));
-        assert!(should_use_x11(Some("localhost:10.0")));
-        assert!(!should_use_x11(Some("")));
-        assert!(!should_use_x11(None));
+        assert!(should_use_x11(Some(":0"), false));
+        assert!(should_use_x11(Some("localhost:10.0"), false));
+        assert!(!should_use_x11(Some(""), false));
+        assert!(!should_use_x11(None, false));
+        assert!(!should_use_x11(Some(":0"), true));
     }
 
     #[test]
