@@ -2054,7 +2054,109 @@ impl Render for Forge {
         if self.s.modal.is_some() {
             root = root.child(self.modal_view(window, cx));
         }
+        #[cfg(target_os = "linux")]
+        if matches!(window.window_decorations(), Decorations::Client { .. })
+            && !window.is_fullscreen()
+            && !window.is_maximized()
+        {
+            // GNOME leaves the frame to the client on native Wayland.
+            // Keep the middle transparent to clicks, including over modals.
+            for (edge, cursor, bounds) in resize_handles(window.viewport_size()) {
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(bounds.origin.x)
+                        .top(bounds.origin.y)
+                        .w(bounds.size.width)
+                        .h(bounds.size.height)
+                        .occlude()
+                        .cursor(cursor)
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            window.start_window_resize(edge);
+                        }),
+                );
+            }
+        }
         root
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resize_handles(viewport: Size<Pixels>) -> [(ResizeEdge, CursorStyle, Bounds<Pixels>); 8] {
+    use CursorStyle::*;
+    use ResizeEdge::*;
+    let (w, h) = (viewport.width, viewport.height);
+    let (zero, grip, corner) = (px(0.), px(6.), px(14.));
+    let horizontal = (w - corner * 2.).max(zero);
+    let vertical = (h - corner * 2.).max(zero);
+    let rect = |x, y, width, height| Bounds::new(point(x, y), size(width, height));
+    [
+        (Top, ResizeUpDown, rect(corner, zero, horizontal, grip)),
+        (
+            Bottom,
+            ResizeUpDown,
+            rect(corner, h - grip, horizontal, grip),
+        ),
+        (Left, ResizeLeftRight, rect(zero, corner, grip, vertical)),
+        (
+            Right,
+            ResizeLeftRight,
+            rect(w - grip, corner, grip, vertical),
+        ),
+        (
+            TopLeft,
+            ResizeUpLeftDownRight,
+            rect(zero, zero, corner, corner),
+        ),
+        (
+            TopRight,
+            ResizeUpRightDownLeft,
+            rect(w - corner, zero, corner, corner),
+        ),
+        (
+            BottomLeft,
+            ResizeUpRightDownLeft,
+            rect(zero, h - corner, corner, corner),
+        ),
+        (
+            BottomRight,
+            ResizeUpLeftDownRight,
+            rect(w - corner, h - corner, corner, corner),
+        ),
+    ]
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod resize_tests {
+    use super::resize_handles;
+    use gpui::{ResizeEdge, point, px, size};
+    #[test]
+    fn resize_handles_follow_the_window_and_leave_the_content_alone() {
+        use ResizeEdge::*;
+        for (w, h) in [(960., 640.), (1650., 920.)] {
+            let handles = resize_handles(size(px(w), px(h)));
+            let hit = |x, y| {
+                handles
+                    .iter()
+                    .find(|(_, _, b)| b.contains(&point(px(x), px(y))))
+                    .map(|h| h.0)
+            };
+            for (x, y, edge) in [
+                (1., 1., TopLeft),
+                (w - 1., 1., TopRight),
+                (1., h - 1., BottomLeft),
+                (w - 1., h - 1., BottomRight),
+                (w / 2., 1., Top),
+                (w / 2., h - 1., Bottom),
+                (1., h / 2., Left),
+                (w - 1., h / 2., Right),
+            ] {
+                assert_eq!(hit(x, y), Some(edge));
+            }
+            assert_eq!(hit(w / 2., h / 2.), None);
+            assert_eq!(hit(w - 7., h / 2.), None);
+        }
     }
 }
 
