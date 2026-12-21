@@ -61,6 +61,14 @@ jobs:
               if ($app.MainWindowTitle -eq 'Basalt Forge' -and $app.Responding) { break }
             }
             if ($i -eq 60) { throw "Forge did not open a responsive window" }
+            # GPUI registers the executable's icon on the window class (GCLP_HICON).
+            Add-Type -Namespace Forge -Name WindowIcons -MemberDefinition @'
+          [System.Runtime.InteropServices.DllImport("user32.dll", ExactSpelling = true)]
+          public static extern System.IntPtr GetClassLongPtrW(System.IntPtr hwnd, int index);
+          '@
+            if ([Forge.WindowIcons]::GetClassLongPtrW($app.MainWindowHandle, -14) -eq [IntPtr]::Zero) {
+              throw "Forge opened without a window class icon"
+            }
           } finally {
             if (!$app.HasExited) { Stop-Process -Id $app.Id }
           }

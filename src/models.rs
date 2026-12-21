@@ -8,6 +8,8 @@ use std::time::UNIX_EPOCH;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelPack {
     #[serde(default)]
+    pub has_vision: Option<bool>,
+    #[serde(default)]
     pub description: String,
     pub path: String,
     pub name: String,
@@ -22,7 +24,7 @@ pub fn display_name(name: &str) -> &str {
     SUFFIX.find(name).map_or(name, |m| &name[..m.start()])
 }
 
-fn pack_description(name: &str, catalog: &[serde_json::Value]) -> String {
+fn pack_description(name: &str, catalog: &[serde_json::Value], vision: Option<bool>) -> String {
     let lower = display_name(name).to_ascii_lowercase();
     let Some(entry) = catalog
         .iter()
@@ -58,7 +60,9 @@ fn pack_description(name: &str, catalog: &[serde_json::Value]) -> String {
             crate::settings::grouped_number(ctx)
         ));
     }
-    if let Some(inputs) = entry["input"].as_array() {
+    if let Some(supported) = vision {
+        parts.push(if supported { "text, image" } else { "text" }.to_string());
+    } else if let Some(inputs) = entry["input"].as_array() {
         let kinds = inputs.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>();
         if !kinds.is_empty() {
             parts.push(kinds.join(", "));
@@ -67,7 +71,7 @@ fn pack_description(name: &str, catalog: &[serde_json::Value]) -> String {
     parts.join(" · ")
 }
 
-pub fn discover(root: &Path, extra_dirs: &[String]) -> Vec<ModelPack> {
+pub fn describe(root: &Path, packs: &mut [ModelPack]) {
     let metadata = fs::read(root.join("docs/models/models.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
@@ -76,6 +80,12 @@ pub fn discover(root: &Path, extra_dirs: &[String]) -> Vec<ModelPack> {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
+    for pack in packs {
+        pack.description = pack_description(&pack.name, catalog, pack.has_vision);
+    }
+}
+
+pub fn discover(root: &Path, extra_dirs: &[String]) -> Vec<ModelPack> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     dirs.push(root.join("models"));
     if let Some(parent) = root.parent() {
@@ -145,7 +155,8 @@ pub fn discover(root: &Path, extra_dirs: &[String]) -> Vec<ModelPack> {
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
                 found.push(ModelPack {
-                    description: pack_description(&name, catalog),
+                    has_vision: None,
+                    description: String::new(),
                     path: path.to_string_lossy().into_owned(),
                     name,
                     dir: folder.to_string_lossy().into_owned(),
@@ -177,14 +188,19 @@ mod tests {
         let name = "qwen4-35B-A3B-MXFP8-0123456789abcdef.basalt";
         assert_eq!(display_name(name), "qwen4-35B-A3B-MXFP8");
         assert_eq!(
-            pack_description(name, &catalog),
+            pack_description(name, &catalog, None),
             "Mixture of experts · 1,048,576 token limit · text, image"
         );
-        assert!(pack_description("Qwen4-35B-A3B2.basalt", &catalog).is_empty());
+        assert_eq!(
+            pack_description(name, &catalog, Some(false)),
+            "Mixture of experts · 1,048,576 token limit · text"
+        );
+        assert!(pack_description("Qwen4-35B-A3B2.basalt", &catalog, None).is_empty());
         assert_eq!(
             pack_description(
                 "example.basalt",
-                &[serde_json::json!({"id":"example", "description":"Fast\n chat model"})]
+                &[serde_json::json!({"id":"example", "description":"Fast\n chat model"})],
+                None
             ),
             "Fast chat model"
         );

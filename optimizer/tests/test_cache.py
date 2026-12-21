@@ -59,8 +59,12 @@ class MeasurementCacheTests(unittest.TestCase):
             patch.object(cli, "run_bench_trial", return_value=self.result) as bench,
         ):
             fit.return_value.ok = True
+            fit.return_value.verdict = "fits"
             self.assertFalse(run("first")[1]["recommendation"]["cached"])
-            self.assertTrue(run("second")[1]["recommendation"]["cached"])
+            fit.return_value.verdict = "ram"
+            _, second = run("second")
+            self.assertTrue(second["recommendation"]["cached"])
+            self.assertEqual(second["trials"][0]["fit_verdict"], "ram")
             bench.assert_called_once()
             fit.return_value.ok = False
             fit.return_value.why = "no free memory"

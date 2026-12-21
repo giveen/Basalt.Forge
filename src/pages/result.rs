@@ -458,6 +458,7 @@ struct Recommendation<'a> {
     anomalies: Vec<&'a str>,
     cached: bool,
     resident_context: Option<u64>,
+    memory_note: Option<&'a str>,
     startup_context: Option<u64>,
     selected_context: u64,
 }
@@ -1006,6 +1007,7 @@ fn profile_summary(
             ),
         )
         .child(label("The saved context sets the serving limit. Resident estimates what fits without spilling to RAM. Startup estimates what may load. Neither estimate guarantees speed at that length.", 12., MUTED))
+        .when_some(info.memory_note, |d, note| d.child(label(note.to_owned(), 12., MUTED).w_full()))
         .when(!info.anomalies.is_empty(), |d| {
             d.child(label("What lowered confidence", 13., AMBER).font_family("BasaltMedium"))
                 .child(label(if info.anomalies.iter().any(|s| s.contains("varied")) {
@@ -1084,7 +1086,7 @@ fn profile_summary(
 fn verify_panel(verify: &crate::state::VerifyState) -> Div {
     let mut card = panel().child(section_title(
         "Profile check",
-        "Forge tests code, prose and chat with reasoning off. Vision profiles also receive an image. These checks measure response speed and do not grade answers.",
+        "Forge tests code, prose and chat with reasoning off. Vision profiles also receive an image. A model may accept more draft tokens for predictable code than for prose, making code faster. These checks measure speed, not answer quality.",
     ));
     if verify.running {
         return card.child(
@@ -1337,6 +1339,9 @@ impl Forge {
         ));
         let changes = differences(&trials.iter().map(|t| &t["config"]).collect::<Vec<_>>());
         let replaced = replacements(&trials);
+        let show_ttft = trials
+            .iter()
+            .any(|t| ttft_ms_of(t).is_some_and(|ms| ms > 0.));
         if trials.is_empty() {
             return group.child(label("No trials were recorded for this goal.", 13., MUTED));
         }
@@ -1369,7 +1374,9 @@ impl Forge {
                     MUTED,
                     false,
                 ))
-                .child(row_cell("TTFT".into(), 92., MUTED, false))
+                .when(show_ttft, |d| {
+                    d.child(row_cell("TTFT".into(), 92., MUTED, false))
+                })
                 .child(row_cell("Context".into(), 86., MUTED, false))
                 .child(row_cell("Time".into(), 68., MUTED, false)),
         );
@@ -1425,12 +1432,14 @@ impl Forge {
                     SOFT,
                     true,
                 ))
-                .child(row_cell(
-                    crate::pages::run::fmt_ttft(ttft_ms_of(trial)),
-                    92.,
-                    SOFT,
-                    true,
-                ))
+                .when(show_ttft, |d| {
+                    d.child(row_cell(
+                        crate::pages::run::fmt_ttft(ttft_ms_of(trial)),
+                        92.,
+                        SOFT,
+                        true,
+                    ))
+                })
                 .child(row_cell(crate::pages::run::fmt_ctx(ctx), 86., SOFT, true))
                 .child(row_cell(format!("{elapsed:.0}s"), 68., MUTED, true));
             let uc_clone = use_case.clone();
@@ -1847,6 +1856,25 @@ impl Forge {
             .unwrap_or_default();
 
         let mut body = col().w_full().gap(px(14.)).child(header).child(banner);
+        let log = std::path::Path::new(&run_folder).join("forge.log");
+        if !run_folder.is_empty() && log.is_file() {
+            body = body.child(
+                row()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .child(action(
+                        cx,
+                        "open-forge-log",
+                        secondary_button("Open forge.log"),
+                        move |ui, _, cx| ui.open_path(&log, cx),
+                    ))
+                    .child(label(
+                        "Review hardware and model details before sharing this log.",
+                        12.,
+                        MUTED,
+                    )),
+            );
+        }
         if let Some(verify) = &self.s.verify {
             body = body.child(verify_panel(verify));
         }

@@ -4,6 +4,40 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Record launches and stops even when Python never starts or is killed.
+pub fn log_process(request: &RunRequest, event: &str, code: Option<i32>) {
+    if !request.options.advanced_logging {
+        return;
+    }
+    let log = Path::new(&request.run_dir).join("forge.log");
+    let mut options = fs::OpenOptions::new();
+    options.append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match log.symlink_metadata() {
+        Ok(meta) if meta.is_file() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            options.create_new(true);
+        }
+        _ => return,
+    }
+    let entry = serde_json::json!({
+        "event": event, "utc": chrono::Utc::now().to_rfc3339(), "forge": env!("CARGO_PKG_VERSION"),
+        "platform": std::env::consts::OS, "arch": std::env::consts::ARCH,
+        "mode": request.mode, "goal": request.goal, "code": code
+    });
+    use std::io::Write;
+    if let Err(err) = options
+        .open(log)
+        .and_then(|mut file| writeln!(file, "{entry}"))
+    {
+        eprintln!("Could not record Forge process status: {err}");
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ResultData {
     pub record: Option<RunRecord>,
@@ -238,6 +272,26 @@ mod tests {
             assert!(loaded.error.is_some());
         }
         assert!(config.exists());
+    }
+
+    #[test]
+    fn process_log_is_opt_in_and_omits_request_paths() {
+        let temp = Temp::new("process-log");
+        let mut req = request(temp.path(), temp.path(), Path::new("private.basalt"));
+        let path = temp.path().join("forge.log");
+        log_process(&req, "launch", None);
+        assert!(!path.exists());
+        req.options.advanced_logging = true;
+        log_process(&req, "launch", None);
+        log_process(&req, "cancelled", None);
+        let data = fs::read_to_string(path).unwrap();
+        assert!(!data.contains("private.basalt"));
+        let events: Vec<Value> = data
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events[0]["event"], "launch");
+        assert_eq!(events[1]["event"], "cancelled");
     }
 
     #[test]

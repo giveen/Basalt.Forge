@@ -376,6 +376,7 @@ pub fn checked_run_folder(record: &RunRecord) -> Result<&Path> {
                     Some(
                         "forge-request.json"
                             | "forge-output.log"
+                            | "forge.log"
                             | "forge-result.json"
                             | "basalt_config.json"
                             | "baseline.json"

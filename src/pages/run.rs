@@ -90,6 +90,10 @@ impl Forge {
         );
 
         let trial_count = run.live_trials.len();
+        let show_ttft = run
+            .live_trials
+            .iter()
+            .any(|t| t.ttft_ms.is_some_and(|ms| ms > 0.));
         let server = crate::optimizer::metric_key(&run.request.goal) == "agg_tps";
         let mut best_tg = 0.0_f64;
         let mut best_pp = 0.0_f64;
@@ -230,7 +234,9 @@ impl Forge {
                             .w(px(110.)),
                     )
                     .child(label(if server { "Total" } else { "Prefill" }, 11.5, MUTED).w(px(110.)))
-                    .child(label("TTFT", 11.5, MUTED).w(px(90.)))
+                    .when(show_ttft, |d| {
+                        d.child(label("TTFT", 11.5, MUTED).w(px(90.)))
+                    })
                     .child(label("Context", 11.5, MUTED).w(px(96.)))
                     .child(label("Time", 11.5, MUTED).flex_1()),
             );
@@ -288,7 +294,9 @@ impl Forge {
                             )
                             .w(px(110.)),
                         )
-                        .child(mono(fmt_ttft(trial.ttft_ms), 12., SOFT).w(px(90.)))
+                        .when(show_ttft, |d| {
+                            d.child(mono(fmt_ttft(trial.ttft_ms), 12., SOFT).w(px(90.)))
+                        })
                         .child(mono(fmt_ctx(trial.ctx), 12., SOFT).w(px(96.)))
                         .child(
                             mono(

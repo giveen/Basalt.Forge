@@ -237,7 +237,9 @@ The optimizer CLI accepts `--quick --use-case single --compare-config /path/to/p
 
 **Saved context** sets the serving limit in `basalt_config.json`. **Resident estimate** shows how many tokens may fit while keeping routed experts on the GPUs. **Startup estimate** shows how much context may load if some experts move to system RAM. These estimates depend on GPU placement and KV format. They do not measure sustained speed at maximum context.
 
-**Longest tested** compares successful benchmark trials. A single trial can also win Fastest and Balanced. Forge shows that trial once. For a longer serving context, choose the Max context goal and check the saved limit after benchmarking.
+**GPU mode → Auto** starts with one GPU when Basalt reports that the model fits. When both placements succeed and the model fits on one card, Forge requires more than 3% higher throughput with no instability warnings on either trial before recommending extra GPUs. It compares total throughput for concurrent workloads and decode speed for single-stream workloads. Explicit GPU pins and capacity fallbacks still work. Choose **One GPU vs peer** to measure the difference at matching settings.
+
+**Fastest** and **Longest tested** show the measured leaders even when the single-GPU preference changes the Balanced pick or saved profile. A single trial can win several categories. Forge shows that trial once. For a longer serving context, choose the Max context goal and check the saved limit after benchmarking.
 
 Confidence is a heuristic. Clean measurements start at Medium. Three valid repetitions or a successful early stop with corroborating community data can raise it to High. A warning lowers it to Low. Forge flags missing or inconsistent measurements, throughput spread above 15%, large GPU clock changes and possible RAM spill. The result page and HTML report share the same pick cards, labels, trial warnings and retry reasons. The optimizer selects the picks and saves them to `summary.json` and the trial ledger. For an older run with no saved view, Forge rebuilds the display picks and notes from its saved trials.
 
