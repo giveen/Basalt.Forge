@@ -748,7 +748,17 @@ def _execute(ap, a):
         if a.config_out and Path(a.config_out).resolve() == Path(a.compare_config).resolve():
             ap.error("Choose a different output path to preserve the comparison profile.")
     factor_overrides = _parse_kv_pairs(a.factor)
-    probe = probe_system(model_path, engine_bin, bench_bin, device_bin, repo_root)
+    device = pins.pop("gpu_device", None)
+    if device is not None:
+        if type(device) is not int or device < 0 or len(_parse_kv_pairs(a.pin)["gpu_device"]) != 1:
+            ap.error("Select a single visible GPU index.")
+        if (pins.get("gpu_topology") != "single" or "gpu_share" in pins
+                or "gpu_topology" in factor_overrides or a.isolate == "gpu"):
+            ap.error("A GPU device pin requires One card without GPU comparisons or placement overrides.")
+    try:
+        probe = probe_system(model_path, engine_bin, bench_bin, device_bin, repo_root, gpu_device=device)
+    except ValueError as exc:
+        ap.error(str(exc))
     diagnostics.hardware(probe)
     baseline = match_baseline(probe, community_dir, gpu_mode_filter=str(pins.get("gpu_topology", "")))
 

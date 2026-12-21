@@ -351,6 +351,16 @@ fn validate(opts: &FormOptions) -> Result<(Numbers, Pairs, Pairs), String> {
     }
     let pins = parse_pairs(&opts.pins, "Pin")?;
     let factors = parse_pairs(&opts.factors, "Factor")?;
+    if let Some((_, gpu)) = pins.iter().find(|(k, _)| k == "gpu_device")
+        && (gpu.parse::<usize>().is_err()
+            || !pins
+                .iter()
+                .any(|(k, v)| k == "gpu_topology" && v == "single")
+            || pins.iter().any(|(k, _)| k == "gpu_share")
+            || factors.iter().any(|(k, _)| k == "gpu_topology"))
+    {
+        return Err("Choose One card and a GPU index without share or placement overrides.".into());
+    }
     if let Some(kv) = opts.min_kv.exact_value()
         && let Some((_, pinned)) = pins.iter().find(|(name, _)| name == "kv")
         && pinned != kv
@@ -380,17 +390,7 @@ fn validate(opts: &FormOptions) -> Result<(Numbers, Pairs, Pairs), String> {
                     .into(),
             );
         }
-        if !opts.workload.is_empty()
-            && (opts.goal == Goal::All
-                || (matches!(
-                    opts.workload.as_str(),
-                    "coding" | "chat" | "followup" | "service" | "quality"
-                ) && opts.goal == Goal::MaxContext)
-                || (matches!(
-                    opts.workload.as_str(),
-                    "conv" | "prose" | "struct" | "prefill"
-                ) && matches!(opts.goal, Goal::Agents | Goal::MultiUser)))
-        {
+        if !opts.workload_allowed(&opts.workload) {
             return Err("Choose the default benchmark workload for this goal.".into());
         }
         if !opts.isolate.is_empty() {
@@ -440,6 +440,110 @@ fn validate(opts: &FormOptions) -> Result<(Numbers, Pairs, Pairs), String> {
         );
     }
     Ok((numbers, pins, factors))
+}
+
+impl FormOptions {
+    pub fn streams(&self) -> bool {
+        matches!(self.goal, Goal::Agents | Goal::MultiUser | Goal::All)
+    }
+    pub fn workload_allowed(&self, key: &str) -> bool {
+        key.is_empty()
+            || (self.goal != Goal::All
+                && match key {
+                    "coding" | "chat" | "followup" | "service" | "quality" => {
+                        self.goal != Goal::MaxContext
+                    }
+                    "memory" | "throughput" => true,
+                    _ => !self.streams(),
+                })
+    }
+    pub fn quick_comparison(&self) -> bool {
+        self.mode != Mode::Instant && !self.full && self.goal != Goal::All
+    }
+    pub fn saved_comparison(&self) -> bool {
+        self.quick_comparison() && matches!(self.goal, Goal::Auto | Goal::Single)
+    }
+
+    // Keep edited values in the form. Only the new request receives this projection.
+    pub fn for_run(&self, multi_gpu: bool, text_only: bool) -> Self {
+        let mut f = self.clone();
+        if !self.workload_allowed(&self.workload) {
+            f.workload.clear();
+        }
+        if !self.quick_comparison() || (!multi_gpu && self.isolate == "gpu") {
+            f.isolate.clear();
+        }
+        if !self.saved_comparison() || !f.isolate.is_empty() {
+            f.compare_config.clear();
+        }
+        if !self.streams() {
+            f.parallel = "0".into();
+            f.min_stream_tps = "0".into();
+        }
+        if text_only {
+            f.vision = Vision::Off;
+        }
+        if !multi_gpu || !matches!(self.goal, Goal::Agents | Goal::MultiUser) {
+            f.pins = self
+                .pins
+                .lines()
+                .filter(|line| {
+                    !line.split_once('=').is_some_and(|(k, v)| {
+                        (k.trim() == "gpu_topology"
+                            && ((!multi_gpu && matches!(v.trim(), "peer" | "split" | "pool"))
+                                || v.trim() == "pool"))
+                            || (!multi_gpu && matches!(k.trim(), "gpu_share" | "gpu_device"))
+                    })
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        if self.mode == Mode::Instant {
+            return Self {
+                mode: Mode::Instant,
+                goal: f.goal,
+                max_ctx: f.max_ctx,
+                parallel: f.parallel,
+                serve_port: f.serve_port,
+                min_kv: f.min_kv,
+                vision: f.vision,
+                advanced_logging: f.advanced_logging,
+                pins: f.pins,
+                allow_lossy: f.allow_lossy,
+                include_experimental: f.include_experimental,
+                no_fit_prune: f.no_fit_prune,
+                ..Default::default()
+            };
+        }
+        f
+    }
+
+    pub fn reserve_memory(&mut self, reserves: &crate::settings::Reserves) -> Result<(), String> {
+        reserves.validate()?;
+        for (name, value) in [
+            ("ram_reserve_mib", &reserves.ram),
+            ("vram_reserve_mib", &reserves.vram),
+        ] {
+            if value.trim().is_empty() {
+                continue;
+            }
+            if self
+                .pins
+                .lines()
+                .chain(self.factors.lines())
+                .any(|s| s.split_once('=').is_some_and(|(k, _)| k.trim() == name))
+            {
+                return Err(format!(
+                    "Clear the {name} override or leave the corresponding memory reserve blank."
+                ));
+            }
+            if !self.pins.is_empty() {
+                self.pins.push('\n');
+            }
+            self.pins.push_str(&format!("{name}={}", value.trim()));
+        }
+        Ok(())
+    }
 }
 
 pub fn validate_options(opts: &FormOptions) -> Result<(), String> {
@@ -1154,6 +1258,75 @@ pub fn context_of(trial: &Value) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn changing_goals_and_hardware_only_filters_the_new_request() {
+        let mut source = FormOptions {
+            goal: Goal::Agents,
+            workload: "followup".into(),
+            parallel: "6".into(),
+            min_stream_tps: "18".into(),
+            pins: "gpu_topology=pool\nkv=int8".into(),
+            ..Default::default()
+        };
+        assert_eq!(source.for_run(true, false), source);
+        source.goal = Goal::MaxContext;
+        let f = source.for_run(false, true);
+        assert!(f.workload.is_empty());
+        assert_eq!(f.parallel, "0");
+        assert_eq!(f.min_stream_tps, "0");
+        assert_eq!(f.pins, "kv=int8");
+        assert_eq!(f.vision, Vision::Off);
+        assert!(validate_options(&f).is_ok());
+        source.goal = Goal::Agents;
+        assert_eq!(source.for_run(true, false), source);
+        assert_eq!(source.vision, Vision::Dynamic);
+        assert_eq!(source.parallel, "6");
+    }
+
+    #[test]
+    fn depth_switches_suspend_hidden_comparisons_and_limits() {
+        let mut f = FormOptions {
+            compare_config: "test.json".into(),
+            reps: "4".into(),
+            max_ctx: "8192".into(),
+            advanced_logging: true,
+            ..Default::default()
+        };
+        f.full = true;
+        assert!(f.for_run(true, false).compare_config.is_empty());
+        f.full = false;
+        f.isolate = "gpu".into();
+        assert!(f.for_run(true, false).compare_config.is_empty());
+        assert!(f.for_run(false, false).isolate.is_empty());
+        f.mode = Mode::Instant;
+        f.timeout = "invalid".into();
+        let instant = f.for_run(true, false);
+        assert!(validate_options(&instant).is_ok());
+        assert_eq!(instant.reps, "0");
+        assert!(instant.advanced_logging);
+        assert_eq!(instant.max_ctx, "8192");
+        assert!(instant.compare_config.is_empty() && instant.isolate.is_empty());
+        f.mode = Mode::Plan;
+        f.isolate.clear();
+        assert_eq!(f.for_run(true, false).compare_config, "test.json");
+        assert!(validate_options(&f.for_run(true, false)).is_err());
+    }
+
+    #[test]
+    fn reserve_fields_use_existing_pins_and_reject_conflicts() {
+        let mut f = FormOptions::default();
+        f.reserve_memory(&Default::default()).unwrap();
+        assert!(f.pins.is_empty());
+        let mut reserves = crate::settings::Reserves {
+            ram: "2048".into(),
+            vram: "512".into(),
+        };
+        f.reserve_memory(&reserves).unwrap();
+        assert_eq!(f.pins, "ram_reserve_mib=2048\nvram_reserve_mib=512");
+        assert!(f.reserve_memory(&reserves).is_err());
+        reserves.ram = "1\nkv=int8".into();
+        assert!(reserves.validate().is_err());
+    }
     use serde_json::json;
     use std::time::{SystemTime, UNIX_EPOCH};
 

@@ -280,7 +280,7 @@ fn config_json_block(value: &Value, max_h: f32, id: impl Into<ElementId>) -> Div
         )
 }
 
-fn hardware_lines(probe: &Value) -> Vec<String> {
+pub(super) fn hardware_lines(probe: &Value) -> Vec<String> {
     let hw = &probe["hardware"];
     let pack = &probe["pack"];
     if hw.is_null() && pack.is_null() {
@@ -2282,6 +2282,14 @@ impl Forge {
                                 _ => workload_label(&doc["fixtures"]),
                             },
                         ))
+                        .when_some(
+                            doc["workload"]
+                                .as_str()
+                                .and_then(super::optimize::workload_name),
+                            |d, name| {
+                                d.child(summary_line("Benchmark preference", name.to_owned()))
+                            },
+                        )
                         .child(plan_field(doc, "gpu_topology", "GPU mode", "GPU modes"))
                         .child(plan_field(doc, "kv", "KV format", "KV formats"))
                         .child(plan_field(

@@ -1,3 +1,4 @@
+mod info;
 mod optimize;
 mod result;
 mod run;
@@ -125,12 +126,15 @@ impl Forge {
                         "optimize" => Page::Optimize,
                         "run" => Page::Run,
                         "runs" => Page::Runs,
+                        "hardware" => Page::Hardware,
+                        "guide" => return ui.open_guide("", window, cx),
                         "settings" => Page::Settings,
                         _ => Page::Optimize,
                     };
                     ui.navigate(page, window, cx);
                 })
                 .hover(|d| d.bg(rgb(HOVER)))
+                .tooltip(move |_, cx| cx.new(|_| runs::PathTooltip { text: title.into() }).into())
             };
         nav = nav
             .child(item(
@@ -152,6 +156,13 @@ impl Forge {
                 },
                 matches!(s.page, Page::Runs | Page::Result),
             ))
+            .child(item(
+                "hardware",
+                "grid",
+                "Hardware",
+                s.page == Page::Hardware,
+            ))
+            .child(item("guide", "bulb", "Guide & info", s.page == Page::Guide))
             .child(item(
                 "settings",
                 "gear",

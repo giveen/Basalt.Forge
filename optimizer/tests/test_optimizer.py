@@ -283,6 +283,22 @@ class QuickComparisonTests(unittest.TestCase):
             self.assertEqual(pack.expert_types, [16, 17, 19, 22])
             self.assertEqual(pack.quant, "IQ1_M")
 
+    def test_one_card_uses_the_visible_index_in_plans_flags_and_saved_profiles(self):
+        machine = make_probe()
+        with patch.object(probe, "_probe_hardware", return_value=machine.hardware), \
+                patch.object(probe, "_run_cmd", return_value=(0, "", "")), \
+                patch.object(probe, "_probe_pack", return_value=machine.pack), \
+                patch.object(probe, "_run_gpu_plan", return_value=machine.gpu_plan) as plan:
+            selected = probe.probe_system("a.basalt", "engine", "bench", "device", ".", gpu_device=1)
+            self.assertEqual(selected.profile.main_gpu, 1)
+            self.assertEqual(plan.call_args_list[0].args[2], ["--gpu", "1"])
+            self.assertEqual(selected.valid_modes, [])
+            flags = config_to_engine_flags({}, selected)
+            self.assertEqual(flags[flags.index("--gpu") + 1], "1")
+            self.assertEqual(config_to_basalt_config({}, "a.basalt", selected)["models"][0]["gpu"], "1")
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                probe.probe_system("a.basalt", "engine", "bench", "device", ".", gpu_device=9)
+
     def test_gpu_order_survives_bandwidth_noise_and_enumeration_order(self):
         machine = make_probe()
         cards = machine.hardware.gpus

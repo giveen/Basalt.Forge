@@ -22,6 +22,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const FIELDS: &[(&str, &str, bool)] = &[
+    ("guide-search", "Search the guide", false),
+    ("default-ram", "Automatic", false),
+    ("default-vram", "Automatic", false),
+    ("reserve-ram", "Automatic", false),
+    ("reserve-vram", "Automatic", false),
     (
         "install-path",
         "Basalt folder, tools folder or basalt binary",
@@ -339,11 +344,12 @@ impl Forge {
         let (recent, history_notice) = settings::load_recent();
         let s = ForgeState {
             bootstrapping: !settings.root.trim().is_empty(),
+            form: settings.defaults.form(),
+            reserves: settings.defaults.reserves.clone(),
             settings,
             saved_settings,
             recent,
             history_notice,
-            form: FormOptions::default(),
             page: Page::Setup,
             ..Default::default()
         };
@@ -359,6 +365,8 @@ impl Forge {
         ui.set_input("install-path", &ui.s.settings.root.clone(), cx);
         ui.set_input("python", &ui.s.settings.python.clone(), cx);
         ui.set_input("models-dir", &ui.s.settings.models_dir.clone(), cx);
+        ui.sync_defaults(cx);
+        ui.sync_reserves(cx);
         let mut subs = Vec::new();
         for &(key, _, _) in FIELDS {
             let field = ui.inputs[key].clone();
@@ -508,6 +516,11 @@ impl Forge {
         }
         match ev {
             InputEvent::Changed => match key {
+                "guide-search" => self.s.guide_search = value,
+                "default-ram" => self.s.settings.defaults.reserves.ram = value,
+                "default-vram" => self.s.settings.defaults.reserves.vram = value,
+                "reserve-ram" => self.s.reserves.ram = value,
+                "reserve-vram" => self.s.reserves.vram = value,
                 "install-path" => self.s.settings.root = value,
                 "python" => self.s.settings.python = value,
                 "models-dir" => self.s.settings.models_dir = value,
@@ -739,6 +752,9 @@ impl Forge {
         if page == Page::Runs {
             self.s.unseen_run = false;
         }
+        if page == Page::Guide && self.s.page != Page::Guide {
+            self.s.guide_return = Some(self.s.page);
+        }
         self.s.page = page;
         if page == Page::Optimize
             && !self.s.settings.root.is_empty()
@@ -873,6 +889,7 @@ impl Forge {
         let canonical = crate::paths::canonicalize(&path_buf).unwrap_or(path_buf.clone());
         let text = canonical.to_string_lossy().into_owned();
         self.s.settings.model_path = text;
+        self.s.picking_model = false;
         self.s.settings.last_model_dir = canonical
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
@@ -902,7 +919,7 @@ impl Forge {
                         if valid {
                             self.s.settings.root = root_string.clone();
                             self.set_input("install-path", &root_string, cx);
-                            if self.s.page == Page::Settings {
+                            if matches!(self.s.page, Page::Settings | Page::Hardware) {
                                 cx.notify();
                                 return;
                             }
@@ -1183,6 +1200,29 @@ impl Forge {
         cx.notify();
     }
 
+    pub fn has_multiple_gpus(&self) -> bool {
+        // Older doctor versions may omit the list. Don't hide valid controls then.
+        self.s
+            .report
+            .as_ref()
+            .and_then(|r| r.hardware["gpus"].as_array())
+            .is_none_or(|g| g.len() != 1)
+    }
+
+    pub fn run_options(&self, text_only: bool) -> Result<FormOptions, String> {
+        let mut f = self.s.form.for_run(self.has_multiple_gpus(), text_only);
+        f.reserve_memory(&self.s.reserves)?;
+        optimizer::validate_options(&f)?;
+        Ok(f)
+    }
+
+    pub fn preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.s.form.mode;
+        self.s.form.mode = Mode::Plan;
+        self.request_run(window, cx);
+        self.s.form.mode = previous;
+    }
+
     pub fn request_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_notice();
         if self.verify_control.is_some() {
@@ -1202,11 +1242,11 @@ impl Forge {
             );
             return;
         }
-        if self.selected_model().is_none() {
+        let Some(selected) = self.selected_model() else {
             self.notice("Choose a .basalt model pack first.", true);
             return;
-        }
-        if let Err(e) = optimizer::validate_options(&self.s.form) {
+        };
+        if let Err(e) = self.run_options(selected.has_vision == Some(false)) {
             self.notice(e, true);
             return;
         }
@@ -1255,11 +1295,18 @@ impl Forge {
             }
         };
         let model_buf = PathBuf::from(&model.path);
+        let options = match self.run_options(model.has_vision == Some(false)) {
+            Ok(f) => f,
+            Err(err) => {
+                self.notice(err, true);
+                return;
+            }
+        };
         let runs_base = PathBuf::from(&self.s.settings.runs_dir);
         let request = match optimizer::prepare_request(
             &report.root,
             &model_buf,
-            &self.s.form,
+            &options,
             &self.s.settings.python,
             &runs_base,
         ) {
@@ -1878,11 +1925,19 @@ impl Forge {
         self.set_input("install-path", &saved.root, cx);
         self.set_input("models-dir", &saved.models_dir, cx);
         self.set_input("python", &saved.python, cx);
+        self.sync_defaults(cx);
         self.clear_notice();
         self.validate_install(cx);
     }
 
     pub fn save_settings(&mut self, cx: &mut Context<Self>) {
+        let old = self.s.saved_settings.defaults.clone();
+        let new = self.s.settings.defaults.clone();
+        if let Err(e) = new.reserves.validate() {
+            self.notice(e, true);
+            cx.notify();
+            return;
+        }
         if (!crate::paths::same_path(
             Path::new(&self.s.settings.root),
             Path::new(&self.s.saved_settings.root),
@@ -1900,7 +1955,29 @@ impl Forge {
             return;
         }
         match self.persist_settings() {
-            Ok(()) => self.notice("Settings saved.", false),
+            Ok(()) => {
+                if old.logging != new.logging {
+                    self.s.form.advanced_logging = new.logging;
+                }
+                if old.reuse != new.reuse {
+                    self.s.form.reuse_measurements = new.reuse;
+                }
+                if old.depth != new.depth {
+                    let defaults = new.form();
+                    self.s.form.mode = defaults.mode;
+                    self.s.form.full = defaults.full;
+                }
+                if old.reserves != new.reserves {
+                    if old.reserves.ram != new.reserves.ram {
+                        self.s.reserves.ram = new.reserves.ram;
+                    }
+                    if old.reserves.vram != new.reserves.vram {
+                        self.s.reserves.vram = new.reserves.vram;
+                    }
+                    self.sync_reserves(cx);
+                }
+                self.notice("Settings saved.", false);
+            }
             Err(e) => self.notice(format!("Could not save settings: {e}"), true),
         }
         if self.s.report.is_none() && !self.s.settings.root.trim().is_empty() {
@@ -1921,6 +1998,48 @@ impl Forge {
     pub fn copy_text(&mut self, text: String, message: &'static str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.notice(message, false);
+        cx.notify();
+    }
+
+    fn sync_defaults(&mut self, cx: &mut Context<Self>) {
+        let d = self.s.settings.defaults.reserves.clone();
+        self.set_input("default-ram", &d.ram, cx);
+        self.set_input("default-vram", &d.vram, cx);
+    }
+
+    fn sync_reserves(&mut self, cx: &mut Context<Self>) {
+        let d = self.s.reserves.clone();
+        self.set_input("reserve-ram", &d.ram, cx);
+        self.set_input("reserve-vram", &d.vram, cx);
+    }
+
+    pub fn reset_options(&mut self, cx: &mut Context<Self>) {
+        let goal = self.s.form.goal;
+        self.s.form = self.s.saved_settings.defaults.form();
+        self.s.form.goal = goal;
+        self.s.reserves = self.s.saved_settings.defaults.reserves.clone();
+        self.sync_reserves(cx);
+        for key in [
+            "serve-port",
+            "compare-config",
+            "max-ctx",
+            "parallel",
+            "target-tps",
+            "target-pp-tps",
+            "target-ctx",
+            "min-stream-tps",
+            "min-tgs",
+            "iterate",
+            "reps",
+            "levels",
+            "max-runs",
+            "timeout",
+            "pins",
+            "factors",
+        ] {
+            self.set_input(key, "", cx);
+        }
+        self.clear_notice();
         cx.notify();
     }
 
@@ -1963,7 +2082,6 @@ impl Forge {
             "lossy" => self.s.form.allow_lossy = !self.s.form.allow_lossy,
             "noprune" => self.s.form.no_fit_prune = !self.s.form.no_fit_prune,
             "full" => self.s.form.full = !self.s.form.full,
-            "advanced" => self.s.advanced_open = !self.s.advanced_open,
             "install-details" => {
                 let open = self
                     .s
@@ -1997,6 +2115,8 @@ impl Render for Forge {
                 Page::Result => self.result_page(window_width, cx),
                 Page::Runs => self.runs_page(window_width, cx),
                 Page::Settings => self.settings_page(window_width, cx),
+                Page::Hardware => self.hardware_page(window_width, cx),
+                Page::Guide => self.guide_page(window_width, cx),
                 Page::Setup => unreachable!(),
             };
             row()
@@ -2023,7 +2143,13 @@ impl Render for Forge {
             .text_color(rgb(FG))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|ui, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
+                if event.keystroke.key == "f1" && ui.s.modal.is_none() && ui.s.page != Page::Setup {
+                    if ui.s.page == Page::Guide {
+                        ui.leave_guide(window, cx);
+                    } else {
+                        ui.open_guide("", window, cx);
+                    }
+                } else if event.keystroke.key == "escape" {
                     ui.escape(window, cx);
                 } else if event.keystroke.key == "enter"
                     && matches!(ui.s.modal, Some(Modal::Confirm(_)))
