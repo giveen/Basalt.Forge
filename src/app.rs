@@ -141,13 +141,20 @@ pub(crate) fn resolve_window_placement(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn should_use_x11(display: Option<&str>) -> bool {
-    display.is_some_and(|value| !value.is_empty())
+fn should_use_x11(display: Option<&str>, native_retry: bool) -> bool {
+    !native_retry && display.is_some_and(|value| !value.is_empty())
 }
 
 #[cfg(target_os = "linux")]
-fn prefer_x11_for_window_position() -> bool {
-    let x11 = should_use_x11(std::env::var("DISPLAY").ok().as_deref());
+const NATIVE_RETRY: &str = "--forge-native-wayland";
+
+#[cfg(target_os = "linux")]
+fn prefer_x11_for_window_position() -> (bool, Option<std::ffi::OsString>) {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").filter(|s| !s.is_empty());
+    let x11 = should_use_x11(
+        std::env::var("DISPLAY").ok().as_deref(),
+        wayland.is_some() && std::env::args_os().any(|arg| arg == NATIVE_RETRY),
+    );
     if x11 {
         // SAFETY: called once before the app starts threads. Native Wayland
         // does not let clients place windows, so use XWayland for placement.
@@ -155,12 +162,12 @@ fn prefer_x11_for_window_position() -> bool {
             std::env::remove_var("WAYLAND_DISPLAY");
         }
     }
-    x11
+    (x11, wayland.filter(|_| x11))
 }
 
 pub(crate) fn run() {
     #[cfg(target_os = "linux")]
-    let x11_positioning = prefer_x11_for_window_position();
+    let (x11_positioning, wayland_fallback) = prefer_x11_for_window_position();
     Application::new()
         .with_assets(Assets)
         .run(move |cx: &mut App| {
@@ -203,7 +210,7 @@ pub(crate) fn run() {
                 point(px(placement.x), px(placement.y)),
                 size(px(placement.width), px(placement.height)),
             );
-            cx.open_window(
+            let opened = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(WINDOW_MIN_WIDTH), px(WINDOW_MIN_HEIGHT))),
@@ -242,8 +249,22 @@ pub(crate) fn run() {
                     });
                     view
                 },
-            )
-            .expect("Could not open Basalt Forge");
+            );
+            #[cfg(target_os = "linux")]
+            if let (Err(error), Some(display)) = (&opened, wayland_fallback) {
+                use std::os::unix::process::CommandExt;
+                // Some GPUs can present to Wayland but not XWayland. GPUI
+                // chooses its backend at startup, so restart once in place.
+                eprintln!("X11 window failed ({error:#}), retrying on Wayland");
+                let exe = std::env::current_exe().expect("Locate Basalt Forge for Wayland retry");
+                let error = std::process::Command::new(exe)
+                    .args(std::env::args_os().skip(1))
+                    .arg(NATIVE_RETRY)
+                    .env("WAYLAND_DISPLAY", display)
+                    .exec();
+                panic!("Could not restart Basalt Forge on Wayland: {error}");
+            }
+            opened.expect("Could not open Basalt Forge");
             #[cfg(target_os = "linux")]
             if x11_positioning {
                 crate::x11_position::reposition_after_map(
@@ -2241,10 +2262,11 @@ mod tests {
 
     #[test]
     fn window_positioning_uses_x11_when_display_is_available() {
-        assert!(should_use_x11(Some(":0")));
-        assert!(should_use_x11(Some("localhost:10.0")));
-        assert!(!should_use_x11(Some("")));
-        assert!(!should_use_x11(None));
+        assert!(should_use_x11(Some(":0"), false));
+        assert!(should_use_x11(Some("localhost:10.0"), false));
+        assert!(!should_use_x11(Some(""), false));
+        assert!(!should_use_x11(None, false));
+        assert!(!should_use_x11(Some(":0"), true));
     }
 
     #[test]
