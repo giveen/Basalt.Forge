@@ -274,21 +274,21 @@ fn write_records(dir: &Path, records: &[RunRecord]) -> Result<()> {
         .iter()
         .map(|record| record_file_name(&record.id))
         .collect::<std::collections::HashSet<_>>();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                continue;
-            }
-            if wanted.contains(&entry.file_name().to_string_lossy().into_owned()) {
-                continue;
-            }
-            if let Ok(bytes) = fs::read(&path)
-                && let Ok(record) = serde_json::from_slice::<RunRecord>(&bytes)
-                && !record.id.is_empty()
-            {
-                let _ = fs::remove_file(&path);
-            }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        if wanted.contains(&entry.file_name().to_string_lossy().into_owned()) {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&path)
+            && let Ok(record) = serde_json::from_slice::<RunRecord>(&bytes)
+            && !record.id.is_empty()
+        {
+            fs::remove_file(&path)
+                .with_context(|| format!("Could not remove {}", path.display()))?;
         }
     }
     Ok(())
@@ -517,9 +517,9 @@ pub fn upsert_in(records: &mut Vec<RunRecord>, record: RunRecord) {
     records.sort_by(|a, b| b.updated.cmp(&a.updated));
 }
 
-pub fn upsert_recent(records: &mut Vec<RunRecord>, record: RunRecord) -> bool {
+pub fn upsert_recent(records: &mut Vec<RunRecord>, record: RunRecord) -> Result<()> {
     upsert_in(records, record);
-    save_recent(records).is_ok()
+    save_recent(records)
 }
 
 pub fn grouped_number(n: u64) -> String {

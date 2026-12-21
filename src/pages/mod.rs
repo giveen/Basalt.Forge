@@ -17,6 +17,26 @@ use crate::theme::*;
 use gpui::prelude::*;
 use gpui::*;
 
+fn stop_message(mode: crate::optimizer::Mode, close: bool) -> &'static str {
+    use crate::optimizer::Mode;
+    match (mode, close) {
+        (Mode::Run, true) => {
+            "Stop the run and close Forge? You can resume it from Profiles & runs."
+        }
+        (Mode::Run, false) => {
+            "Forge will stop the optimizer and its benchmarks. You can resume the run from Profiles & runs."
+        }
+        (Mode::Plan, true) => {
+            "Stop this preview and close Forge? You’ll need to start the preview again."
+        }
+        (Mode::Plan, false) => "You’ll need to start the preview again.",
+        (Mode::Instant, true) => {
+            "Stop generating the instant profile and close Forge? You’ll need to start again."
+        }
+        (Mode::Instant, false) => "You’ll need to generate the instant profile again.",
+    }
+}
+
 fn powershell_literal(value: &str) -> String {
     let mut quoted = String::from("'");
     for ch in value.chars() {
@@ -477,18 +497,15 @@ impl Forge {
     }
 
     fn stop_and_close_view(&self, cx: &Context<Self>) -> Div {
-        let checking = self.s.active_run.is_none();
-        let (title, body) = if checking {
-            (
+        let (title, body) = match self.s.active_run.as_ref() {
+            Some(run) => ("A run is in progress", stop_message(run.request.mode, true)),
+            None if self.s.verify.as_ref().is_some_and(|v| v.running) => (
                 "A profile check is in progress",
                 "Stop the profile check and close Forge?",
-            )
-        } else {
-            (
-                "A run is in progress",
-                "Stop the run and close Forge? The trial ledger stays in the run folder, so you can resume the run later.",
-            )
+            ),
+            None => ("Close Forge?", "The background task has finished."),
         };
+        let dirty = self.settings_dirty();
         modal_layer(
             col()
                 .w(px(480.))
@@ -505,7 +522,14 @@ impl Forge {
                         .w_full()
                         .gap(px(10.))
                         .child(label(title, 18., FG).font_family("BasaltSemibold"))
-                        .child(label(body, 14., SOFT)),
+                        .child(label(body, 14., SOFT))
+                        .when(dirty, |d| {
+                            d.child(label(
+                                "Closing also discards your unsaved settings.",
+                                14.,
+                                AMBER,
+                            ))
+                        }),
                 )
                 .child(
                     row()
@@ -516,13 +540,24 @@ impl Forge {
                         .child(action(
                             cx,
                             "stop-and-close-cancel",
-                            secondary_button("Keep running"),
+                            secondary_button("Keep open"),
                             |ui, window, cx| ui.close_modal(window, cx),
                         ))
                         .child(action(
                             cx,
                             "stop-and-close-confirm",
-                            danger_button("Stop and close"),
+                            danger_button(
+                                match (
+                                    self.s.active_run.is_some()
+                                        || self.s.verify.as_ref().is_some_and(|v| v.running),
+                                    dirty,
+                                ) {
+                                    (true, true) => "Stop, discard and close",
+                                    (true, false) => "Stop and close",
+                                    (false, true) => "Discard and close",
+                                    (false, false) => "Close",
+                                },
+                            ),
                             |ui, window, cx| ui.confirm_modal(window, cx),
                         )),
                 ),
@@ -535,7 +570,12 @@ impl Forge {
             .gap(px(10.))
             .child(label("Stop the optimizer?", 18., FG).font_family("BasaltSemibold"))
             .child(label(
-                "Forge stops the optimizer and its benchmark processes. The trial ledger stays in the run folder, so you can resume this live run later.",
+                self.s
+                    .active_run
+                    .as_ref()
+                    .map_or("The run has finished.", |run| {
+                        stop_message(run.request.mode, false)
+                    }),
                 14.,
                 SOFT,
             ));
@@ -775,7 +815,7 @@ impl Forge {
             .selected_file
             .clone()
             .unwrap_or_else(|| current.clone());
-        let can = self.picker_can_confirm();
+        let can = self.s.picker.confirm_path().is_some();
         let label_text = self.picker_confirm_label();
         let footer = row()
             .flex_none()
@@ -818,6 +858,20 @@ impl Forge {
                 .child(body)
                 .child(footer),
         )
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn only_measured_runs_offer_resume_on_stop() {
+    use crate::optimizer::Mode;
+    for close in [true, false] {
+        for mode in [Mode::Plan, Mode::Instant, Mode::Run] {
+            assert_eq!(
+                stop_message(mode, close).contains("resume"),
+                mode == Mode::Run
+            );
+        }
     }
 }
 

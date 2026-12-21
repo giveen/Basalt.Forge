@@ -1744,11 +1744,21 @@ impl Forge {
             && !verifying
             && self.s.active_run.is_none()
             && let Some(req) = &res.request
-            && req.options == self.s.form
+            && self.s.report.as_ref().is_some_and(|r| r.live_ready)
+            && self.s.form.mode == Mode::Run
             && crate::paths::same_path(
                 std::path::Path::new(&req.model),
                 std::path::Path::new(&self.s.settings.model_path),
             )
+            && let Some(pack) = self.s.models.iter().find(|m| {
+                crate::paths::same_path(
+                    std::path::Path::new(&m.path),
+                    std::path::Path::new(&req.model),
+                )
+            })
+            && self
+                .run_options(pack.has_vision == Some(false))
+                .is_ok_and(|options| req.options.matches_run(options))
             && crate::paths::same_path(
                 std::path::Path::new(&req.root),
                 std::path::Path::new(&self.s.settings.root),
@@ -2410,15 +2420,19 @@ impl Forge {
                         .w_full()
                         .gap(px(8.))
                         .flex_wrap()
-                        .child(action(
-                            cx,
-                            "plan-copy-json",
-                            secondary_button("Copy plan JSON"),
-                            {
-                                let text = json_pretty(doc);
-                                move |ui, _, cx| ui.copy_text(text.clone(), "Plan JSON copied.", cx)
-                            },
-                        ))
+                        .when(doc.is_object(), |d| {
+                            d.child(action(
+                                cx,
+                                "plan-copy-json",
+                                secondary_button("Copy plan JSON"),
+                                {
+                                    let text = json_pretty(doc);
+                                    move |ui, _, cx| {
+                                        ui.copy_text(text.clone(), "Plan JSON copied.", cx)
+                                    }
+                                },
+                            ))
+                        })
                         .when(!run_folder.is_empty(), |d| {
                             let folder = run_folder.clone();
                             d.child(action(

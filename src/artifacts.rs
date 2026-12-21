@@ -79,6 +79,56 @@ fn text_tail(path: &Path) -> String {
     }
 }
 
+/// A zero exit code alone does not establish that this request published its outputs.
+pub fn completed_output(request: &RunRequest, doc: &Value) -> Result<&'static str, &'static str> {
+    use crate::optimizer::Mode;
+    if !doc.is_object() {
+        return Err("The optimizer returned no readable JSON result.");
+    }
+    if doc["valid"] == false {
+        return Err("Profile rejected.");
+    }
+    if request.mode == Mode::Plan {
+        return if doc["mode"] == "plan-only"
+            && doc["anchor"].is_object()
+            && doc["planned_configs"].is_u64()
+        {
+            Ok("Plan generated.")
+        } else {
+            Err("The optimizer returned an incomplete plan.")
+        };
+    }
+    let unchanged = doc["retry_unchanged"] == true;
+    if unchanged && doc["valid"].is_null() {
+        return Err("No trials needed remeasurement and no saved result was available.");
+    }
+    let paths = request.paths();
+    let matches = |field: &str, path: &Path| {
+        doc[field]
+            .as_str()
+            .is_some_and(|actual| crate::paths::same_path(Path::new(actual), path))
+    };
+    if doc["valid"] != true
+        || !matches("config_path", &paths.config_path)
+        || !read_json(&paths.config_path)["models"][0].is_object()
+    {
+        return Err("The optimizer did not return a readable saved profile.");
+    }
+    if request.mode == Mode::Instant {
+        return Ok("Instant profile saved.");
+    }
+    if !matches("html_path", &paths.report_path)
+        || !fs::metadata(paths.report_path).is_ok_and(|m| m.is_file() && m.len() > 0)
+    {
+        return Err("The optimizer did not save a readable report.");
+    }
+    if unchanged {
+        Ok("No trials needed remeasurement. The saved profile is unchanged.")
+    } else {
+        Ok("Profile and report saved.")
+    }
+}
+
 pub fn save_result_json(dir: &Path, outcome: &Value) -> anyhow::Result<()> {
     write_json_atomic(&dir.join("forge-result.json"), outcome)
 }
@@ -253,6 +303,50 @@ mod tests {
             python_override: String::new(),
             created: "2026-01-01T00:00:00+00:00".into(),
         }
+    }
+
+    #[test]
+    fn completion_requires_mode_specific_output() {
+        let temp = Temp::new("completion");
+        let mut req = request(temp.path(), temp.path(), temp.path());
+        let mut doc =
+            json!({"valid": true, "config_path": req.config_path, "html_path": req.report_path});
+        assert!(completed_output(&req, &doc).is_err());
+        write_json_atomic(
+            Path::new(&req.config_path),
+            &json!({"models":[{"model":"test"}]}),
+        )
+        .unwrap();
+        assert!(completed_output(&req, &doc).is_err());
+        fs::write(&req.report_path, "report").unwrap();
+        assert_eq!(
+            completed_output(&req, &doc),
+            Ok("Profile and report saved.")
+        );
+        doc["retry_unchanged"] = true.into();
+        assert!(completed_output(&req, &doc).unwrap().contains("unchanged"));
+        for bad in [
+            Value::Null,
+            json!({}),
+            json!({"retry_unchanged":true}),
+            json!({"valid":false}),
+        ] {
+            assert!(completed_output(&req, &bad).is_err());
+        }
+        req.mode = Mode::Instant;
+        fs::remove_file(&req.report_path).unwrap();
+        assert!(completed_output(&req, &doc).is_ok());
+        fs::write(&req.config_path, "{").unwrap();
+        assert!(completed_output(&req, &doc).is_err());
+        req.mode = Mode::Plan;
+        assert!(completed_output(&req, &doc).is_err());
+        assert!(
+            completed_output(
+                &req,
+                &json!({"mode":"plan-only","anchor":{},"planned_configs":2})
+            )
+            .is_ok()
+        );
     }
 
     #[test]
