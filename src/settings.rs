@@ -497,16 +497,10 @@ fn remove_run_from(
     };
     let mut remaining = records.clone();
     remaining.remove(pos);
-    // Never move files if the history index is not writable.
-    if let Err(error) = save_recent_file(index, &remaining) {
-        // Cleanup may already have removed this entry before a later deletion failed.
-        let dir = history_dir(index);
-        if dir.is_dir() && !dir.join(record_file_name(id)).exists() {
-            write_record(&dir, record)
-                .with_context(|| format!("Could not restore the history entry after {error:#}"))?;
-        }
-        return Err(error);
-    }
+    // Finish unrelated writes and stale-copy cleanup before removing this entry.
+    save_recent_file(index, records)?;
+    let entry = history_dir(index).join(record_file_name(id));
+    fs::remove_file(&entry).with_context(|| format!("Could not remove {}", entry.display()))?;
     if let Some(dir) = folder
         && let Err(error) = move_to_trash(dir)
     {

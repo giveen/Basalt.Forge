@@ -150,17 +150,28 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
         Some(text) => PathBuf::from(crate::paths::strip_verbatim_text(text)),
         None => dir.to_path_buf(),
     };
-    let summary = read_json(&dir.join("summary.json"));
-    // Measured runs publish the full outcome in summary.json before returning it
-    // to Forge. It survives even if both the desktop snapshot and history fail.
-    let outcome = if (summary["valid"].is_boolean()
-        && summary["trials"].is_array()
-        && summary["use_cases"].is_object())
-        || record.as_ref().is_some_and(|r| r.snapshot_write_failed)
-    {
-        summary.clone()
+    let summary_path = dir.join("summary.json");
+    let snapshot_path = dir.join("forge-result.json");
+    let summary = read_json(&summary_path);
+    // A failed retry may publish only a rejection, leaving the prior summary.
+    // Prefer the desktop snapshot on ties. A newer full summary can recover
+    // measured results when both the snapshot and history writes failed.
+    let modified = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok();
+    let recover = record.as_ref().is_some_and(|r| r.snapshot_write_failed)
+        || (summary["valid"].is_boolean()
+            && summary["trials"].is_array()
+            && summary["use_cases"].is_object()
+            && modified(&summary_path) > modified(&snapshot_path));
+    let outcome = if recover {
+        let mut recovered = summary.clone();
+        // A summary is measurement data. Resolve actions from the run folder only.
+        if let Some(fields) = recovered.as_object_mut() {
+            fields.remove("config_path");
+            fields.remove("html_path");
+        }
+        recovered
     } else {
-        read_json(&dir.join("forge-result.json"))
+        read_json(&snapshot_path)
     };
     let probe = read_json(&dir.join("probe.json"));
     let baseline = read_json(&dir.join("baseline.json"));
@@ -355,6 +366,12 @@ mod tests {
         let dir = temp.path();
         for valid in [false, true] {
             save_result_json(dir, &json!({"valid": !valid})).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join("forge-result.json"))
+                .unwrap()
+                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+                .unwrap();
             write_json_atomic(
                 &dir.join("summary.json"),
                 &json!({"valid":valid,"trials":[],"use_cases":{}}),
@@ -369,6 +386,30 @@ mod tests {
             );
             assert_eq!(loaded.status, if valid { "done" } else { "failed" });
         }
+    }
+
+    #[test]
+    fn recovered_summary_cannot_redirect_actions_or_override_a_later_rejection() {
+        let temp = Temp::new("recovery-order");
+        let dir = temp.path();
+        let config = dir.join("basalt_config.json");
+        let report = dir.join("report.html");
+        write_json_atomic(&config, &json!({"models":[{}]})).unwrap();
+        fs::write(&report, "report").unwrap();
+        let summary = dir.join("summary.json");
+        write_json_atomic(
+            &summary,
+            &json!({"valid":true,"trials":[],"use_cases":{},
+            "config_path":"other.json","html_path":"other.html"}),
+        )
+        .unwrap();
+        let loaded = load_result(dir, None);
+        assert_eq!(loaded.config_path.as_deref(), Some(config.as_path()));
+        assert_eq!(loaded.report_path.as_deref(), Some(report.as_path()));
+        save_result_json(dir, &json!({"valid":false})).unwrap();
+        let rejected = load_result(dir, None);
+        assert_eq!(rejected.status, "failed");
+        assert!(rejected.config_path.is_none());
     }
 
     #[test]
