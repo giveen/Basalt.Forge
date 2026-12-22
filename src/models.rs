@@ -1,9 +1,70 @@
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct PackIdentity {
+    pub model: String,
+    pub arch: String,
+    pub quant: String,
+    pub declared_quant: String,
+    pub base: String,
+    pub name: String,
+    pub tune: String,
+    pub has_vision: Option<bool>,
+}
+
+pub type PackMap = HashMap<String, PackIdentity>;
+
+#[derive(Default)]
+pub struct HistoryMetadata {
+    pub saved: PackMap,
+    pub scanned: PackMap,
+    pub catalog: Vec<String>,
+}
+
+// Older benchmarks store pack information in probe.json. Older previews
+// expose the engine's model and quant directly in the desktop snapshot.
+pub fn history_metadata(records: &[crate::settings::RunRecord]) -> PackMap {
+    let mut packs = PackMap::new();
+    for record in records {
+        if record.model.is_empty() || record.dir.is_empty() || packs.contains_key(&record.model) {
+            continue;
+        }
+        let file = if record.mode == "run" {
+            "probe.json"
+        } else {
+            "forge-result.json"
+        };
+        let path = Path::new(&record.dir).join(file);
+        if !fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 2 * 1024 * 1024) {
+            continue;
+        }
+        let Some(mut doc) = fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        else {
+            continue;
+        };
+        let identity = if record.mode == "run" {
+            doc.get_mut("pack").map(serde_json::Value::take)
+        } else if let Some(pack) = doc.get_mut("pack_identity") {
+            Some(pack.take())
+        } else {
+            (record.mode == "plan").then_some(doc)
+        };
+        if let Some(pack) = identity.and_then(|v| serde_json::from_value::<PackIdentity>(v).ok())
+            && pack != PackIdentity::default()
+        {
+            packs.insert(record.model.clone(), pack);
+        }
+    }
+    packs
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelPack {
@@ -71,7 +132,7 @@ fn pack_description(name: &str, catalog: &[serde_json::Value], vision: Option<bo
     parts.join(" · ")
 }
 
-pub fn describe(root: &Path, packs: &mut [ModelPack]) {
+pub fn describe(root: &Path, packs: &mut [ModelPack]) -> Vec<String> {
     let metadata = fs::read(root.join("docs/models/models.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
@@ -83,6 +144,12 @@ pub fn describe(root: &Path, packs: &mut [ModelPack]) {
     for pack in packs {
         pack.description = pack_description(&pack.name, catalog, pack.has_vision);
     }
+    catalog
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 pub fn discover(root: &Path, extra_dirs: &[String]) -> Vec<ModelPack> {
@@ -179,6 +246,45 @@ pub fn discover(root: &Path, extra_dirs: &[String]) -> Vec<ModelPack> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn history_reads_old_probes_and_previews_and_new_instant_profiles() {
+        let temp = Temp::new("history");
+        let mut records = Vec::new();
+        for (mode, file, data) in [
+            (
+                "run",
+                "probe.json",
+                r#"{"pack":{"arch":"shared","model":"First","quant":"NEW4"}}"#,
+            ),
+            (
+                "plan",
+                "forge-result.json",
+                r#"{"model":"Second","quant":"Q6"}"#,
+            ),
+            (
+                "instant",
+                "forge-result.json",
+                r#"{"pack_identity":{"model":"Third","tune":"Chat"}}"#,
+            ),
+            ("broken", "forge-result.json", "{"),
+        ] {
+            let dir = temp.path().join(mode);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(file), data).unwrap();
+            records.push(crate::settings::RunRecord {
+                mode: mode.into(),
+                model: mode.into(),
+                dir: dir.to_string_lossy().into_owned(),
+                ..Default::default()
+            });
+        }
+        let saved = history_metadata(&records);
+        assert_eq!(saved.len(), 3);
+        assert_eq!(saved["run"].quant, "NEW4");
+        assert_eq!(saved["plan"].model, "Second");
+        assert_eq!(saved["instant"].tune, "Chat");
+    }
 
     #[test]
     fn pack_labels_use_only_matching_catalog_entries() {

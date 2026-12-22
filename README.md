@@ -42,8 +42,11 @@ When you request Peer, Split or **One GPU vs peer**, Forge checks placement in a
 
 - **Decode** measures how fast the model generates tokens. **Prefill** measures how fast it processes input. Compare rates at matching prompt lengths and workloads.
 - **Saved context** is the serving limit. Resident and startup estimates describe what may fit in memory. Check measured trials for speed at longer contexts.
-- **Hardware** shows detected GPUs and memory. NVIDIA peer reads describe direct access between cards. Use **Preview plan** to check placement for a pack or **One GPU vs peer** to measure the difference.
+- **Hardware → Overview** shows the last scan of GPUs, VRAM, peer access and system memory. Select **Rescan** to refresh it. **Compatibility** shows individual checks. **Last opened run** keeps the recorded hardware and placement estimates separate from the current scan. Use **Preview plan** to check placement for a pack or **One GPU vs peer** to measure the difference.
+- With three or more GPUs, **Hardware → Multi-GPU** shows combined memory, available memory when every reading is valid, current and maximum PCIe links, and NVIDIA peer reads where reported. Each matrix row reads from the column GPU. A question mark means unknown. Preview a model with automatic GPU selection to see Basalt's Peer and Split support. With five or more GPUs, select an Overview table row to see board and architecture details.
 - To interrupt a benchmark, select **Stop run** and confirm. Open **Profiles & runs** to **Resume** it or inspect completed trials. For noisy measurements, select **Rerun unstable trials** or **Rerun trial** on a single row.
+
+Press **F1** to open **Guide & info** or return to your previous screen. Browse a tab and expand a question, or search across all tabs. **Clear** restores the topic you were reading. **Help** beside a setting opens its answer directly.
 
 ## Reference
 
@@ -190,9 +193,11 @@ Open **Show technical details** to inspect the saved configuration. For measured
 
 Select **Verify profile** to start `basalt serve --config <profile>` and send short code, prose and chat prompts with reasoning off. Profiles with vision enabled also receive a small PNG. Forge checks that responses stream and shows time to first token and decode speed for each prompt. Decode speed counts tokens after the first. Use **Extended check** for sustained conversations and fixed answers. Forge saves the pass date in `extended-check.json` in the run folder. It appears on the Performance card while the profile is unchanged. A later completed extended check that misses a target clears the pass. Verification does not affect ranking.
 
-Runs are grouped by model path, most recent first. Forge initially shows five runs per model. Select **Show older runs** to reveal up to 20 more at a time, or select a model heading to collapse or expand its runs.
+In **Profiles & runs**, select a model, then choose a variant if more than one pack is available. Forge groups recognizable model names and sizes for browsing. For example, Qwen4-35B-A3B has separate MXFP8 and Unbound-NVFP4 variants. Check the full pack path above the runs to distinguish copies in different folders. Each path keeps its own history, newest first. Use **Older** and **Newer** to browse five runs at a time.
 
 If a history record file is damaged, Forge keeps that file, shows any entries it can recover, and leaves the individual run folders intact. If the legacy `recent-runs.json` index is damaged, Forge leaves the original file in place and writes any recovered entries to the new record folder.
+
+Model tabs use saved Basalt metadata and the pack header, then the installed model catalog and filename patterns. Architecture alone cannot identify a family. Forge reads the catalog again on a model rescan. A newly installed pack appears in history after its first preview, Instant profile or benchmark. Custom packs without useful metadata may get separate tabs.
 
 **Delete** opens a confirmation for one entry. **Remove from history** keeps its files on disk. **Move to Trash** also removes the run folder, including any saved profile, report and logs. Update commands that point to that profile before moving it. Forge leaves the model pack alone. If the folder is missing, contains extra files (including leftover temporary files) or cannot be verified, only history removal is available.
 

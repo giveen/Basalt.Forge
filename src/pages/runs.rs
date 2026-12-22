@@ -1,4 +1,5 @@
 use crate::app::Forge;
+use crate::models::HistoryMetadata;
 use crate::optimizer::Goal;
 use crate::settings::RunRecord;
 use crate::state::Page;
@@ -25,7 +26,7 @@ impl Render for PathTooltip {
     }
 }
 
-fn short_time(raw: &str) -> String {
+pub(super) fn short_time(raw: &str) -> String {
     raw.get(..16)
         .map(|head| head.replace('T', " "))
         .unwrap_or_else(|| raw.to_string())
@@ -65,6 +66,218 @@ fn model_key(record: &RunRecord) -> &str {
     } else {
         &record.model
     }
+}
+
+// Group only for browsing. The exact path still owns all run actions.
+fn pack_name(record: &RunRecord) -> &str {
+    let name = if record.model_name.is_empty() {
+        record.model.rsplit(['/', '\\']).next().unwrap_or_default()
+    } else {
+        &record.model_name
+    };
+    match crate::models::display_name(name) {
+        "" => "Unknown model",
+        name => name,
+    }
+}
+
+fn split_pack(name: &str) -> (&str, &str) {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    // Keep the size and active parameter count together. For names without
+    // a size, only peel off a recognized quantization, never an arbitrary word.
+    static SIZE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)[-_ ](?:\d+x)?\d+(?:\.\d+)?b(?:[-_ ]a\d+(?:\.\d+)?b)?(?:[-_ ]|$)").unwrap()
+    });
+    static QUANT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)[-_ ](?:ud[-_ ])?(?:(?:nv|mx)?fp(?:4|8|16|32)|bf16|f(?:16|32)|int[48]|i?q[1-8]|stq)(?:[-_. ]|$)"
+    ).unwrap()
+    });
+    let end = SIZE
+        .find(name)
+        .map(|m| m.end() - usize::from(m.as_str().ends_with(['-', '_', ' '])))
+        .or_else(|| QUANT.find(name).map(|m| m.start()));
+    match end {
+        Some(n) if n > 0 => (&name[..n], name[n..].trim_start_matches(['-', '_', ' '])),
+        _ => (name, ""),
+    }
+}
+
+fn normalized(name: &str) -> String {
+    name.to_ascii_lowercase().replace([' ', '_'], "-")
+}
+
+fn after_prefix<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = name.get(..prefix.len())?;
+    let rest = &name[prefix.len()..];
+    let separator = |c| matches!(c, b'-' | b'_' | b' ');
+    (head
+        .bytes()
+        .zip(prefix.bytes())
+        .all(|(a, b)| a.eq_ignore_ascii_case(&b) || (separator(a) && separator(b)))
+        && (rest.is_empty()
+            || rest.starts_with(['-', '_', ' '])
+            || rest
+                .strip_prefix('.')
+                .is_some_and(|s| !s.starts_with(|c: char| c.is_ascii_digit()))))
+    .then(|| rest.trim_start_matches(['-', '_', ' ', '.']))
+}
+
+fn without_quant<'a>(name: &'a str, quant: &str) -> &'a str {
+    if !quant.is_empty()
+        && let Some(start) = name.len().checked_sub(quant.len())
+        && name
+            .get(start..)
+            .is_some_and(|s| s.eq_ignore_ascii_case(quant))
+        && start > 1
+        && name[..start].ends_with(['-', '_', ' ', '.'])
+    {
+        return &name[..start - 1];
+    }
+    name
+}
+
+fn history_labels(record: &RunRecord, metadata: &HistoryMetadata) -> (String, String) {
+    let filename = pack_name(record);
+    let path = model_key(record);
+    let blank = crate::models::PackIdentity::default();
+    let scanned = metadata.scanned.get(path).unwrap_or(&blank);
+    let pack = metadata.saved.get(path).unwrap_or(scanned);
+    let useful = |s: &str| {
+        !s.is_empty()
+            && !s.eq_ignore_ascii_case(&pack.arch)
+            && !matches!(
+                s.to_ascii_lowercase().as_str(),
+                "unknown" | "ckpt" | "model"
+            )
+    };
+    let catalog = |name: &str| {
+        metadata
+            .catalog
+            .iter()
+            .filter(|id| after_prefix(name, id).is_some())
+            .max_by_key(|id| id.len())
+            .map(String::as_str)
+    };
+    let (fallback, suffix) = split_pack(filename);
+    let quant = [&pack.quant, &pack.declared_quant, &scanned.declared_quant]
+        .into_iter()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+    let embedded = if pack.name.is_empty() {
+        &scanned.name
+    } else {
+        &pack.name
+    }
+    .trim();
+    // Architecture alone can describe several unrelated models. Prefer the
+    // declared base model, engine ID and finally the longest catalog match.
+    let identity = [pack.base.trim(), pack.model.trim(), scanned.base.trim()]
+        .into_iter()
+        .find(|id| useful(id));
+    let family = identity
+        .map(|id| catalog(id).unwrap_or_else(|| split_pack(without_quant(id, quant)).0))
+        .or_else(|| catalog(embedded))
+        .or_else(|| catalog(filename))
+        .unwrap_or_else(|| {
+            if useful(embedded) && (suffix.is_empty() || after_prefix(filename, embedded).is_none())
+            {
+                split_pack(without_quant(embedded, quant)).0
+            } else {
+                without_quant(fallback, quant)
+            }
+        });
+    let mut variant = after_prefix(filename, family)
+        .filter(|s| !s.is_empty())
+        .or_else(|| after_prefix(embedded, family).filter(|s| !s.is_empty()))
+        .unwrap_or(suffix)
+        .to_owned();
+    let tune = if pack.tune.is_empty() {
+        &scanned.tune
+    } else {
+        &pack.tune
+    };
+    for tag in [tune.trim(), quant] {
+        if !tag.is_empty() && !normalized(&variant).contains(&normalized(tag)) {
+            if !variant.is_empty() {
+                variant.push_str(" · ");
+            }
+            variant.push_str(tag);
+        }
+    }
+    if variant.is_empty() {
+        variant = filename.to_owned();
+    }
+    (family.to_owned(), variant)
+}
+
+struct Family {
+    title: String,
+    packs: Vec<Vec<usize>>,
+    variants: Vec<String>,
+}
+
+fn families(records: &[RunRecord], metadata: &HistoryMetadata) -> Vec<Family> {
+    let mut result = Vec::new();
+    let mut positions = std::collections::HashMap::new();
+    for indices in model_groups(records) {
+        let (title, variant) = history_labels(&records[indices[0]], metadata);
+        let pos = *positions.entry(normalized(&title)).or_insert_with(|| {
+            result.push(Family {
+                title,
+                packs: Vec::new(),
+                variants: Vec::new(),
+            });
+            result.len() - 1
+        });
+        result[pos].packs.push(indices);
+        result[pos].variants.push(variant);
+    }
+    result
+}
+
+fn selection(families: &[Family], records: &[RunRecord], key: Option<&str>) -> (usize, usize) {
+    families
+        .iter()
+        .enumerate()
+        .find_map(|(i, family)| {
+            family
+                .packs
+                .iter()
+                .position(|pack| Some(model_key(&records[pack[0]])) == key)
+                .map(|j| (i, j))
+        })
+        .unwrap_or_default()
+}
+
+const RUNS_PER_PAGE: usize = 5;
+
+fn run_page(count: usize, offset: usize) -> std::ops::Range<usize> {
+    let start = offset.min(count.saturating_sub(1)) / RUNS_PER_PAGE * RUNS_PER_PAGE;
+    start..(start + RUNS_PER_PAGE).min(count)
+}
+
+fn variant_tabs(family: &Family, records: &[RunRecord]) -> Vec<(String, usize, usize)> {
+    let mut names = std::collections::HashMap::new();
+    let mut tabs = Vec::new();
+    for (pack, title) in family.packs.iter().zip(&family.variants) {
+        names.entry(title).or_insert_with(Vec::new).push(tabs.len());
+        tabs.push((title.to_owned(), pack[0], pack.len()));
+    }
+    // Same filename in multiple folders. Prefer a visible folder over a
+    // sequence number that would change whenever the history is reordered.
+    for copies in names.values().filter(|v| v.len() > 1) {
+        for &i in copies {
+            let (title, index, _) = &mut tabs[i];
+            let path = model_key(&records[*index]);
+            let folder = path.rsplit(['/', '\\']).nth(1).unwrap_or("Unknown folder");
+            title.push_str(" · ");
+            title.push_str(folder);
+        }
+    }
+    tabs
 }
 
 // Preserve history order both between models and within each group.
@@ -141,8 +354,7 @@ impl Forge {
         let narrow = width < px(1180.);
         let header = self.page_header(
             "Profiles & runs",
-            "Grouped by model, most recent first. Select a model to collapse or expand its runs."
-                .into(),
+            "Choose a model to see its variants and runs, newest first.".into(),
             Some(
                 action(
                     cx,
@@ -169,77 +381,182 @@ impl Forge {
                     )),
             );
         } else {
-            for indices in model_groups(&self.s.recent) {
-                let first = indices[0];
-                let record = &self.s.recent[first];
-                let key = model_key(record).to_owned();
-                let path = key.clone();
-                let collapsed = self.s.collapsed_models.contains(&key);
-                let limit = self.s.visible_runs.get(&key).copied().unwrap_or(5);
-                let count = indices.len();
-                let title = row()
+            let records = &self.s.recent;
+            let groups = families(records, &self.s.history_metadata);
+            let (model, variant) = selection(&groups, records, self.s.history_model.as_deref());
+            let family = &groups[model];
+            let indices = &family.packs[variant];
+            let record = &records[indices[0]];
+            let key = model_key(record);
+            let capacity = if narrow { 4 } else { 6 };
+            let models = groups
+                .iter()
+                .map(|group| {
+                    (
+                        group.title.to_owned(),
+                        group.packs[0][0],
+                        group.packs.iter().map(Vec::len).sum(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            body = body.child(self.history_tabs("Models", &models, model, capacity, cx));
+            if family.packs.len() > 1 {
+                let variants = variant_tabs(family, records);
+                body = body.child(self.history_tabs("Variants", &variants, variant, capacity, cx));
+            }
+            let count = indices.len();
+            let page = run_page(
+                count,
+                if self.s.history_model.as_deref() == Some(key) {
+                    self.s.history_offset
+                } else {
+                    0
+                },
+            );
+            let (offset, end) = (page.start, page.end);
+            let pack_key = key.to_owned();
+            let page_button = |title: &'static str, start: usize| {
+                let key = pack_key.clone();
+                action(
+                    cx,
+                    title,
+                    secondary_button(title).h(px(28.)),
+                    move |ui, _, _| {
+                        ui.s.history_model = Some(key.clone());
+                        ui.s.history_offset = start;
+                    },
+                )
+            };
+            body = body.child(
+                row()
                     .w_full()
                     .min_w_0()
-                    .gap(px(9.))
-                    .mt(px(5.))
-                    .px(px(8.))
-                    .py(px(8.))
-                    .rounded(px(7.))
-                    .hover(|d| d.bg(rgb(HOVER)))
+                    .gap(px(8.))
+                    .mt(px(6.))
                     .child(
-                        icon(if collapsed { "chevron" } else { "down" })
-                            .size(px(14.))
-                            .text_color(rgb(SOFT)),
-                    )
-                    .child(
-                        label(
-                            crate::models::display_name(&record.model_name).to_owned(),
-                            15.,
-                            FG,
-                        )
-                        .font_family("BasaltSemibold")
-                        .flex_1()
-                        .min_w_0()
-                        .truncate(),
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                label(pack_name(record).to_owned(), 15., FG)
+                                    .font_family("BasaltSemibold")
+                                    .w_full(),
+                            )
+                            .child(mono(pack_key.clone(), 11., SOFT).w_full()),
                     )
                     .child(label(
-                        format!("{count} run{}", if count == 1 { "" } else { "s" }),
+                        if count > RUNS_PER_PAGE {
+                            format!("{}–{end} of {count}", offset + 1)
+                        } else {
+                            format!("{count} run{}", if count == 1 { "" } else { "s" })
+                        },
                         12.,
-                        MUTED,
-                    ));
-                body = body.child(
-                    action(cx, ("model-runs", first), title, move |ui, _, _| {
-                        if !ui.s.collapsed_models.remove(&key) {
-                            ui.s.collapsed_models.insert(key.clone());
-                        }
+                        SOFT,
+                    ))
+                    .when(offset > 0, |d| {
+                        d.child(page_button("Newer", offset - RUNS_PER_PAGE))
                     })
-                    .tooltip(move |_, cx| {
-                        cx.new(|_| PathTooltip {
-                            text: path.clone().into(),
-                        })
-                        .into()
-                    }),
-                );
-                if !collapsed {
-                    for index in indices.into_iter().take(limit) {
-                        body = body.child(self.run_card(index, narrow, cx));
-                    }
-                    if count > limit {
-                        let key = model_key(record).to_owned();
-                        body = body.child(action(
-                            cx,
-                            ("older-runs", first),
-                            secondary_button("Show older runs"),
-                            move |ui, _, cx| {
-                                ui.s.visible_runs.insert(key.clone(), limit + 20);
-                                cx.notify();
-                            },
-                        ));
-                    }
-                }
+                    .when(end < count, |d| d.child(page_button("Older", end))),
+            );
+            for &index in &indices[offset..end] {
+                body = body.child(self.run_card(index, narrow, cx));
             }
         }
         self.page_scroll("runs-scroll", width, body)
+    }
+
+    fn history_tabs(
+        &self,
+        title: &'static str,
+        tabs: &[(String, usize, usize)],
+        selected: usize,
+        capacity: usize,
+        cx: &Context<Self>,
+    ) -> Div {
+        let start = selected / capacity * capacity;
+        let end = (start + capacity).min(tabs.len());
+        let mut heading = row()
+            .w_full()
+            .gap(px(8.))
+            .child(label(title, 13., SOFT).font_family("BasaltMedium").flex_1());
+        if tabs.len() > capacity {
+            heading = heading.child(label(
+                format!("{}–{end} of {}", start + 1, tabs.len()),
+                12.,
+                MUTED,
+            ));
+            for (name, target) in [
+                ("Previous", start.checked_sub(capacity)),
+                ("Next", (end < tabs.len()).then_some(end)),
+            ] {
+                let button = secondary_button(name).h(px(26.)).text_size(px(12.));
+                if let Some(index) = target {
+                    let key = model_key(&self.s.recent[tabs[index].1]).to_owned();
+                    heading = heading.child(action(
+                        cx,
+                        (title, tabs.len() + index),
+                        button,
+                        move |ui, _, _| {
+                            ui.s.history_model = Some(key.clone());
+                            ui.s.history_offset = 0;
+                        },
+                    ));
+                } else {
+                    heading = heading.child(button.opacity(0.4));
+                }
+            }
+        }
+        let buttons = tabs[start..end]
+            .iter()
+            .enumerate()
+            .map(|(i, (name, index, count))| {
+                let active = start + i == selected;
+                let key = model_key(&self.s.recent[*index]).to_owned();
+                let tip = if title == "Variants" {
+                    key.clone()
+                } else {
+                    name.clone()
+                };
+                let button = row()
+                    .min_w_0()
+                    .max_w(px(260.))
+                    .h(px(34.))
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(if active { rgb(ACCENT) } else { rgba(BORDER) })
+                    .bg(if active { rgba(0xff7a3d1a) } else { rgb(WELL) })
+                    .hover(|d| d.border_color(rgb(ACCENT)))
+                    .child(
+                        label(name.clone(), 13., if active { FG } else { SOFT })
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(
+                        label(
+                            format!("({count})"),
+                            12.,
+                            if active { ACCENT } else { MUTED },
+                        )
+                        .flex_none(),
+                    );
+                action(cx, (title, start + i), button, move |ui, _, _| {
+                    ui.s.history_model = Some(key.clone());
+                    ui.s.history_offset = 0;
+                })
+                .tooltip(move |_, cx| {
+                    cx.new(|_| PathTooltip {
+                        text: tip.clone().into(),
+                    })
+                    .into()
+                })
+            });
+        col()
+            .gap(px(6.))
+            .w_full()
+            .child(heading)
+            .child(row().w_full().flex_wrap().gap(px(6.)).children(buttons))
     }
 
     fn run_card(&self, index: usize, narrow: bool, cx: &Context<Self>) -> Div {
@@ -404,7 +721,137 @@ impl Forge {
 
 #[cfg(test)]
 mod tests {
-    use super::{RunRecord, model_groups};
+    use super::{RunRecord, families, model_groups, run_page, selection, split_pack, variant_tabs};
+
+    #[test]
+    fn metadata_groups_renamed_packs_and_new_quants_without_merging_architectures() {
+        use crate::models::{HistoryMetadata, PackIdentity};
+        let records =
+            ["local.basalt", "another.basalt", "elsewhere.basalt"].map(|model| RunRecord {
+                model: model.into(),
+                ..Default::default()
+            });
+        let mut metadata = HistoryMetadata {
+            catalog: vec!["local".into(), "Next-30B".into()],
+            ..Default::default()
+        };
+        for (index, model, base, tune, quant) in [
+            (0, "Next-30B", "", "", "NEW4"),
+            (1, "Custom", "Next 30B", "Chat", "NEW5"),
+            (2, "Other-35B", "", "", "NEW4"),
+        ] {
+            metadata.saved.insert(
+                records[index].model.clone(),
+                PackIdentity {
+                    arch: "shared".into(),
+                    model: model.into(),
+                    base: base.into(),
+                    tune: tune.into(),
+                    quant: quant.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let groups = families(&records, &metadata);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].title, "Next-30B");
+        assert_eq!(groups[0].variants, ["NEW4", "Chat · NEW5"]);
+        assert_eq!(groups[1].title, "Other-35B");
+    }
+
+    #[test]
+    fn catalog_rescan_and_embedded_names_handle_unknown_formats() {
+        use crate::models::{HistoryMetadata, PackIdentity};
+        let record = RunRecord {
+            model: "Nova-Next-ZX3.basalt".into(),
+            ..Default::default()
+        };
+        let mut metadata = HistoryMetadata::default();
+        assert_eq!(super::history_labels(&record, &metadata).0, "Nova-Next-ZX3");
+        metadata.catalog = vec!["Nova".into(), "Nova-Next".into(), "Nova-Next-Z".into()];
+        assert_eq!(
+            super::history_labels(&record, &metadata),
+            ("Nova-Next".into(), "ZX3".into())
+        );
+        metadata.catalog.clear();
+        metadata.scanned.insert(
+            record.model.clone(),
+            PackIdentity {
+                name: "ckpt".into(),
+                quant: "ZX3".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            super::history_labels(&record, &metadata),
+            ("Nova-Next".into(), "ZX3".into())
+        );
+        assert!(super::after_prefix("Nova-3.8-Chat", "Nova-3").is_none());
+    }
+
+    #[test]
+    fn distinguish_sizes_tunes_and_quants() {
+        for (name, model, variant) in [
+            (
+                "Qwen4-35B-A3B-Unbound-NVFP4",
+                "Qwen4-35B-A3B",
+                "Unbound-NVFP4",
+            ),
+            ("Qwen4-35B-A3B-MXFP8", "Qwen4-35B-A3B", "MXFP8"),
+            (
+                "Gemma-4-26B-A4B-it-NVFP4-F8",
+                "Gemma-4-26B-A4B",
+                "it-NVFP4-F8",
+            ),
+            ("Qwen3.8-FN-UD-Q6_K_XL", "Qwen3.8-FN", "UD-Q6_K_XL"),
+            ("Qwen3.8-FN-NVFP4", "Qwen3.8-FN", "NVFP4"),
+            ("Example_7B_Q4_K_M", "Example_7B", "Q4_K_M"),
+            ("Example-7B", "Example-7B", ""),
+            ("Example-7Bigger", "Example-7Bigger", ""),
+            ("Foo-Bar", "Foo-Bar", ""),
+        ] {
+            assert_eq!(split_pack(name), (model, variant));
+        }
+    }
+
+    #[test]
+    fn model_tabs_preserve_paths_and_recency() {
+        let records = [
+            "/new/Test-7B-NVFP4.basalt",
+            "/new/Test-14B-NVFP4.basalt",
+            "/new/Test-7B-Tune-MXFP8.basalt",
+            "/old/Test-7B-NVFP4.basalt",
+            "/new/Test-7B-NVFP4.basalt",
+        ]
+        .map(|path| RunRecord {
+            model: path.into(),
+            ..Default::default()
+        });
+        let groups = families(&records, &Default::default());
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].packs, [vec![0, 4], vec![2], vec![3]]);
+        assert_eq!(
+            variant_tabs(&groups[0], &records),
+            [
+                ("NVFP4 · new".into(), 0, 2),
+                ("Tune-MXFP8".into(), 2, 1),
+                ("NVFP4 · old".into(), 3, 1)
+            ]
+        );
+        assert_eq!(
+            selection(&groups, &records, Some(&records[3].model)),
+            (0, 2)
+        );
+        assert_eq!(selection(&groups, &records, Some("deleted")), (0, 0));
+    }
+
+    #[test]
+    fn pages_clamp_after_deleting_the_last_run() {
+        assert_eq!(run_page(11, 5), 5..10);
+        assert_eq!(run_page(11, 10), 10..11);
+        assert_eq!(run_page(10, 10), 5..10);
+        assert_eq!(run_page(0, 5), 0..0);
+    }
 
     #[test]
     fn groups_preserve_recency_and_distinct_model_paths() {

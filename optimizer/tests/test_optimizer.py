@@ -394,13 +394,18 @@ class QuickComparisonTests(unittest.TestCase):
         self.assertEqual(size(), 16384)
 
     def test_vision_scan_handles_metadata_sections_and_unreadable_packs(self):
-        from tools.optimize.probe import scan_vision
+        from tools.optimize.probe import scan_metadata, scan_vision
         with patch("tools.optimize.probe.ModelFile") as reader:
             pack = reader.return_value
             pack.section.return_value = (4096, 100)
             pack.names.return_value = ["meta", "dense"]
             pack.read.return_value = b'{"gguf_kv":{"general.architecture":"mistral5"}}'
             self.assertIs(scan_vision("text"), False)
+            pack.read.return_value = json.dumps({"quant":"NEW5","gguf_kv":{
+                "general.architecture":"shared", "general.base_model.0.name":"Next 30B",
+                "general.name":"Next Chat","general.finetune":"Chat"}}).encode()
+            self.assertEqual(scan_metadata("custom"), dict(has_vision=False, arch="shared", base="Next 30B",
+                                                         name="Next Chat", tune="Chat", declared_quant="NEW5"))
             pack.names.return_value = ["meta", "mmproj"]
             self.assertIs(scan_vision("image"), True)
             pack.names.return_value = ["meta"]

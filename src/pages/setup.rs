@@ -7,6 +7,14 @@ use gpui::prelude::*;
 use gpui::*;
 
 pub fn check_rows(report: &InstallReport) -> Div {
+    check_list(report, false)
+}
+
+pub(super) fn hardware_checks(report: &InstallReport) -> Div {
+    check_list(report, true)
+}
+
+fn check_list(report: &InstallReport, compact: bool) -> Div {
     let mut rows = col().w_full().gap(px(0.));
     for check in &report.checks {
         let color = status_color(check.status);
@@ -30,12 +38,21 @@ pub fn check_rows(report: &InstallReport) -> Div {
                         .mt(px(2.)),
                 )
                 .child(
-                    col()
+                    (if compact { row().items_start() } else { col() })
                         .flex_1()
                         .min_w_0()
-                        .gap(px(1.))
-                        .child(label(check.label.clone(), 13.5, FG).font_family("BasaltMedium"))
-                        .child(label(check.detail.clone(), 12.5, SOFT).w_full().min_w_0()),
+                        .gap(px(if compact { 12. } else { 1. }))
+                        .child(
+                            label(check.label.clone(), 13.5, FG)
+                                .font_family("BasaltMedium")
+                                .when(compact, |d| d.w(px(168.)).flex_none()),
+                        )
+                        .child(
+                            label(check.detail.clone(), 12.5, SOFT)
+                                .w_full()
+                                .min_w_0()
+                                .when(compact, |d| d.flex_1()),
+                        ),
                 ),
         );
     }

@@ -24,6 +24,14 @@ pub enum Page {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HardwareTab {
+    Overview,
+    MultiGpu,
+    Compatibility,
+    LastRun,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
     Optimize,
     Installation,
@@ -246,10 +254,13 @@ pub enum AppEvent {
         serial: u64,
         listing: Listing,
     },
+    HistoryMetadata(crate::models::PackMap),
     Models {
         serial: u64,
         key: String,
         models: Vec<ModelPack>,
+        catalog: Vec<String>,
+        scanned: crate::models::PackMap,
     },
     Process {
         run_id: String,
@@ -264,6 +275,8 @@ pub enum AppEvent {
 pub struct ForgeState {
     pub page: Page,
     pub settings_tab: SettingsTab,
+    pub hardware_tab: HardwareTab,
+    pub expanded_gpu: Option<usize>,
     pub settings: Settings,
     pub saved_settings: Settings,
     pub unseen_run: bool,
@@ -283,14 +296,18 @@ pub struct ForgeState {
     pub reserves: crate::settings::Reserves,
     pub sections: std::collections::HashSet<&'static str>,
     pub guide_search: String,
+    pub guide_tab: usize,
+    pub guide_open: Option<&'static str>,
+    pub guide_result: Option<&'static str>,
     pub guide_return: Option<Page>,
     pub picking_model: bool,
     pub show_pack_help: bool,
     pub install_details: Option<bool>,
     pub recent: Vec<RunRecord>,
     pub history_notice: Option<String>,
-    pub visible_runs: std::collections::HashMap<String, usize>,
-    pub collapsed_models: std::collections::HashSet<String>,
+    pub history_model: Option<String>,
+    pub history_metadata: crate::models::HistoryMetadata,
+    pub history_offset: usize,
     pub active_run: Option<ActiveRun>,
     pub result: Option<ResultData>,
     pub selected_trial: Option<(String, Value)>,
@@ -339,6 +356,8 @@ impl Default for ForgeState {
         Self {
             page: Page::Setup,
             settings_tab: SettingsTab::Optimize,
+            hardware_tab: HardwareTab::Overview,
+            expanded_gpu: None,
             settings: Settings::default(),
             saved_settings: Settings::default(),
             unseen_run: false,
@@ -358,14 +377,18 @@ impl Default for ForgeState {
             reserves: Default::default(),
             sections: Default::default(),
             guide_search: String::new(),
+            guide_tab: 0,
+            guide_open: None,
+            guide_result: None,
             guide_return: None,
             picking_model: false,
             show_pack_help: false,
             install_details: None,
             recent: Vec::new(),
             history_notice: None,
-            visible_runs: Default::default(),
-            collapsed_models: Default::default(),
+            history_model: None,
+            history_metadata: Default::default(),
+            history_offset: 0,
             active_run: None,
             result: None,
             selected_trial: None,

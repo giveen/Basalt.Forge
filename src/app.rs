@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const FIELDS: &[(&str, &str, bool)] = &[
-    ("guide-search", "Search the guide", false),
+    ("guide-search", "Search all help topics", false),
     ("default-ram", "Automatic", false),
     ("default-vram", "Automatic", false),
     ("reserve-ram", "Automatic", false),
@@ -348,6 +348,15 @@ impl Forge {
         let (events, rx) = async_channel::unbounded::<AppEvent>();
         let saved_settings = settings.clone();
         let (recent, history_notice) = settings::load_recent();
+        if !recent.is_empty() {
+            let history = recent.clone();
+            let sender = events.clone();
+            std::thread::spawn(move || {
+                let _ = sender.send_blocking(AppEvent::HistoryMetadata(models::history_metadata(
+                    &history,
+                )));
+            });
+        }
         let s = ForgeState {
             bootstrapping: !settings.root.trim().is_empty(),
             form: settings.defaults.form(),
@@ -522,7 +531,10 @@ impl Forge {
         }
         match ev {
             InputEvent::Changed => match key {
-                "guide-search" => self.s.guide_search = value,
+                "guide-search" => {
+                    self.s.guide_search = value;
+                    self.s.guide_result = None;
+                }
                 "default-ram" => self.s.settings.defaults.reserves.ram = value,
                 "default-vram" => self.s.settings.defaults.reserves.vram = value,
                 "reserve-ram" => self.s.reserves.ram = value,
@@ -835,16 +847,21 @@ impl Forge {
                 extra.push(last_model_dir);
             }
             let mut models = models::discover(&root_path, &extra);
-            if let Some(report) = report
-                && let Err(err) = crate::install::scan_vision(&report, &mut models)
-            {
-                eprintln!("Could not check model vision support: {err}");
-            }
-            models::describe(&root_path, &mut models);
+            let scanned = report
+                .map(|r| {
+                    install::scan_metadata(&r, &mut models).unwrap_or_else(|err| {
+                        eprintln!("Could not read model metadata: {err}");
+                        Default::default()
+                    })
+                })
+                .unwrap_or_default();
+            let catalog = models::describe(&root_path, &mut models);
             let _ = sender.send_blocking(AppEvent::Models {
                 serial,
                 key,
                 models,
+                catalog,
+                scanned,
             });
         });
         cx.notify();
@@ -915,6 +932,7 @@ impl Forge {
                 }
                 self.s.validating = false;
                 self.s.bootstrapping = false;
+                self.s.expanded_gpu = None;
                 match result {
                     Ok(report) => {
                         self.s.install_error = None;
@@ -964,10 +982,18 @@ impl Forge {
                 self.s.picker.listing = Some(listing);
                 cx.notify();
             }
+            AppEvent::HistoryMetadata(packs) => {
+                for (path, pack) in packs {
+                    self.s.history_metadata.saved.entry(path).or_insert(pack);
+                }
+                cx.notify();
+            }
             AppEvent::Models {
                 serial,
                 key,
                 models,
+                catalog,
+                scanned,
             } => {
                 if serial != self.s.models_serial {
                     return;
@@ -980,6 +1006,8 @@ impl Forge {
                     self.s.models_scroll.set_offset(point(px(0.), px(0.)));
                 }
                 self.s.models = models;
+                self.s.history_metadata.catalog = catalog;
+                self.s.history_metadata.scanned = scanned;
                 self.s.models_root = key;
                 cx.notify();
             }
@@ -1092,6 +1120,14 @@ impl Forge {
         let elapsed_secs = Some(active.started.elapsed().as_secs());
         let run_dir = PathBuf::from(&active.request.run_dir);
         let mut parsed = serde_json::from_str::<Value>(stdout.trim()).unwrap_or(Value::Null);
+        if let Ok(pack) =
+            serde_json::from_value::<models::PackIdentity>(parsed["pack_identity"].clone())
+        {
+            self.s
+                .history_metadata
+                .saved
+                .insert(active.request.model.clone(), pack);
+        }
         // Preserve visible indices and board identity when history is reopened on another machine.
         if parsed.is_object()
             && let Some(cards) = self
@@ -1437,6 +1473,8 @@ impl Forge {
         cx: &mut Context<Self>,
     ) {
         crate::artifacts::log_process(&request, "launch", None);
+        self.s.history_model = Some(request.model.clone());
+        self.s.history_offset = 0;
         let root = request.root_path();
         let (program, args) = match builtin_optimizer::ensure_extracted() {
             Ok(extracted) => {

@@ -77,6 +77,10 @@ class PackInfo:
     has_dmtp: bool = False
     has_dspark: bool = False
     expert_types: list[int] = field(default_factory=list)
+    base: str = ""
+    name: str = ""
+    tune: str = ""
+    declared_quant: str = ""
 
 
 @dataclass
@@ -640,7 +644,16 @@ def _has_vision(names, kv):
             or any(k in n for n in names for k in ("vision", "mmproj")))
 
 
-def scan_vision(path: str) -> bool | None:
+def _pack_labels(meta, kv):
+    def text(value):
+        return value.strip() if isinstance(value, str) else ""
+
+    return dict(base=text(kv.get("general.base_model.0.name")), declared_quant=text(meta.get("quant")),
+                name=text(kv.get("general.name")) or text(meta.get("name")),
+                tune=text(kv.get("general.finetune")))
+
+
+def scan_metadata(path: str) -> dict | None:
     """Inspect the section index and bounded metadata only, without probing a GPU."""
     try:
         mf = ModelFile(path)
@@ -648,16 +661,23 @@ def scan_vision(path: str) -> bool | None:
             return None
         meta = json.loads(mf.read("meta"))
         kv = meta.get("gguf_kv")
-        return _has_vision(mf.names(), kv) if isinstance(kv, dict) else None
+        if not isinstance(kv, dict):
+            return None
+        return dict(has_vision=_has_vision(mf.names(), kv), arch=str(kv.get("general.architecture") or ""),
+                    **_pack_labels(meta, kv))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, struct.error, OverflowError):
         return None
 
 
+def scan_vision(path: str) -> bool | None:
+    return (scan_metadata(path) or {}).get("has_vision")
+
+
 def _probe_pack(model_path: Path) -> PackInfo:
-    info = PackInfo(path=str(model_path))
     mf = ModelFile(str(model_path))
     meta = json.loads(mf.read("meta").decode("utf-8"))
     kv = meta.get("gguf_kv") or {}
+    info = PackInfo(path=str(model_path), **_pack_labels(meta, kv))
     arch = str(kv.get("general.architecture", ""))
     info.arch = arch
     info.block_count = _kv_by_suffix(kv, arch, "block_count")

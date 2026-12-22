@@ -786,6 +786,8 @@ def _execute(ap, a):
     except ValueError as exc:
         ap.error(str(exc))
     diagnostics.hardware(probe)
+    pack_identity = {key: getattr(probe.pack, key, "") for key in
+                     ("model", "arch", "quant", "declared_quant", "base", "name", "tune")}
     baseline = match_baseline(probe, community_dir, gpu_mode_filter=str(pins.get("gpu_topology", "")))
 
     if a.instant_config:
@@ -830,7 +832,7 @@ def _execute(ap, a):
         valid = out_p is not None
         diagnostics.event("instant", valid=valid, config=diagnostics.settings(inst_cfg))
         if a.json:
-            print(json.dumps({"config_path": str(out_p) if valid else None, "config": inst_cfg, "valid": valid,
+            print(json.dumps({"config_path": str(out_p) if valid else None, "config": inst_cfg, "valid": valid, "pack_identity": pack_identity,
                               **({"error": publish_errors[0]} if publish_errors else {})}, indent=2))
         elif valid:
             print(probe_system_summary(probe))
@@ -952,7 +954,7 @@ def _execute(ap, a):
                     reason = f"{requested.capitalize()} unavailable. " + detail.strip().rstrip(".") + "."
                 reason += " Choose No comparison." if a.isolate == "gpu" else " Set GPU mode to Auto."
             print(json.dumps(dict(mode="placement-blocked", valid=False, planned_configs=0,
-                                  placement_support=support, blocked=reason)))
+                                  placement_support=support, blocked=reason, pack_identity=pack_identity)))
             return 0
         try:
             factors = build_factor_space(
@@ -1003,6 +1005,7 @@ def _execute(ap, a):
             factor_plan.append(dict(name=factor.name, levels=factor.levels, sampled=sampled,
                                     description=factor.description))
         plan_doc = {
+            "pack_identity": pack_identity,
             "mode": "plan-only",
             "model": probe.pack.model or probe.pack.arch,
             "quant": probe.pack.quant,
@@ -1382,6 +1385,7 @@ def _execute(ap, a):
                           metric_key=uc_final.objective, recommendation=recommendation,
                           view=views[uc_final.name], oob=oob_final)
         outcome = {"trials": all_trials, "workload": a.workload, "ceiling": ceiling_info, "recommendation": recommendation,
+                   "pack_identity": pack_identity,
                    "valid": bool(cfg_path), "config_path": str(cfg_path) if cfg_path else None,
                    "html_path": str(html_path)}
         if not cfg_path:
