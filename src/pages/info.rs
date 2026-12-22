@@ -31,9 +31,7 @@ fn compatibility_status(report: &InstallReport) -> (String, u32) {
 
 impl Forge {
     pub fn hardware_page(&self, width: Pixels, cx: &Context<Self>) -> Div {
-        let busy = self.s.validating
-            || self.s.active_run.is_some()
-            || self.s.verify.as_ref().is_some_and(|v| v.running);
+        let busy = self.s.validating || self.s.active_run.is_some() || self.s.verify.is_some();
         let scan = if busy {
             disabled_button(if self.s.validating {
                 "Scanning…"
@@ -258,7 +256,7 @@ impl Forge {
         page.child(system)
     }
 
-    fn last_run_hardware(&self) -> Div {
+    pub(super) fn last_run_hardware(&self) -> Div {
         if let Some(result) = &self.s.result {
             let probe = &result.probe;
             let lines = super::result::hardware_lines(probe);

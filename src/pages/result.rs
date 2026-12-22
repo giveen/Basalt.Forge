@@ -4,7 +4,7 @@ use crate::optimizer::{
     ttft_ms_of,
 };
 use crate::settings::grouped_number;
-use crate::state::Page;
+use crate::state::{Page, ResultTab};
 use crate::theme::*;
 use gpui::prelude::*;
 use gpui::*;
@@ -889,6 +889,7 @@ fn profile_summary(
     metric: &str,
     saved: bool,
     goal: &str,
+    compact: bool,
 ) -> Option<Div> {
     let info = recommendation(res).filter(|_| res.status == "done");
     let cards_value = pick_cards_for(res, use_case, trials);
@@ -946,10 +947,19 @@ fn profile_summary(
                     .all(|t| context_of(t) == context_of(first))
             })
         });
-    let mut header = row()
-        .w_full()
-        .gap(px(8.))
-        .child(section_title(if saved { "Performance" } else { "Trial picks" }, "").flex_1());
+    let mut header = row().w_full().gap(px(8.)).child(
+        section_title(
+            if !saved {
+                "Trial picks"
+            } else if compact {
+                "Recommended profile"
+            } else {
+                "Performance"
+            },
+            "",
+        )
+        .flex_1(),
+    );
     if let Some(info) = &info {
         let color = match info.confidence {
             "High" => GREEN,
@@ -962,9 +972,6 @@ fn profile_summary(
         ));
     }
     let mut card = panel().gap(px(10.)).child(header);
-    if saved && let Some(date) = &res.extended_pass {
-        card = card.child(label(format!("Extended check passed · {date}"), 13., GREEN));
-    }
     if let Some(trial) = winner {
         let mut badges = row()
             .w_full()
@@ -983,32 +990,55 @@ fn profile_summary(
         };
         card = card
             .child(badges.child(label(source, 12., MUTED)))
-            .child(speed_tiles(trial, metric))
-            .when_some(speed_comparison(trial, trials, metric), |d, comparison| {
-                d.child(label(comparison, 13., FG))
-            })
-            .child(label(config_brief(trial), 13., SOFT).w_full());
-        let mut note = if metric == "agg_tps" {
-            "Total includes the wait for first tokens across all streams. Per-stream decode starts after the first token, so it can be higher.".to_owned()
+            .child(speed_tiles(trial, metric));
+        if compact {
+            let settings = ["kv", "spec", "max_context"]
+                .into_iter()
+                .filter_map(|key| trial["config"].get(key).map(|v| setting(key, Some(v))))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            card = card.child(label(settings, 13., SOFT));
         } else {
-            "Decode uses a short prompt. Speed can change at longer contexts.".to_owned()
-        };
-        if metric != "agg_tps"
-            && rate_of(trial, "pp_tps") > 0.
-            && let Some(depth) = trial["pp_by_depth"].as_object().and_then(|depths| {
-                depths
-                    .iter()
-                    .filter(|(_, v)| v.as_f64() == trial["pp_tps"].as_f64())
-                    .filter_map(|(k, _)| k.parse::<u64>().ok())
-                    .min_by_key(|&depth| (depth != 16384, depth))
-            })
-        {
-            note.push_str(&format!(
-                " Prefill was measured at {} tokens.",
-                grouped_number(depth)
-            ));
+            card = card
+                .when_some(speed_comparison(trial, trials, metric), |d, comparison| {
+                    d.child(label(comparison, 13., FG))
+                })
+                .child(label(config_brief(trial), 13., SOFT).w_full());
+            let mut note = if metric == "agg_tps" {
+                "Total includes the wait for first tokens across all streams. Per-stream decode starts after the first token, so it can be higher.".to_owned()
+            } else {
+                "Decode uses a short prompt. Speed can change at longer contexts.".to_owned()
+            };
+            if metric != "agg_tps"
+                && rate_of(trial, "pp_tps") > 0.
+                && let Some(depth) = trial["pp_by_depth"].as_object().and_then(|depths| {
+                    depths
+                        .iter()
+                        .filter(|(_, v)| v.as_f64() == trial["pp_tps"].as_f64())
+                        .filter_map(|(k, _)| k.parse::<u64>().ok())
+                        .min_by_key(|&depth| (depth != 16384, depth))
+                })
+            {
+                note.push_str(&format!(
+                    " Prefill was measured at {} tokens.",
+                    grouped_number(depth)
+                ));
+            }
+            card = card.child(label(note, 12., MUTED));
         }
-        card = card.child(label(note, 12., MUTED));
+    }
+    if compact && saved {
+        if let Some(info) = info {
+            card = card.child(label(info.reason.to_owned(), 13., FG).w_full());
+            if !info.anomalies.is_empty() {
+                card = card.child(label(
+                    "Review measurement warnings in Performance.",
+                    13.,
+                    AMBER,
+                ));
+            }
+        }
+        return Some(card);
     }
     if let Some(info) = info {
         let saved_context = saved
@@ -1108,12 +1138,111 @@ fn profile_summary(
     Some(card)
 }
 
-fn verify_panel(verify: &crate::state::VerifyState) -> Div {
+impl ResultTab {
+    fn tabs(mode: Mode) -> impl Iterator<Item = (Self, &'static str, &'static str)> {
+        use ResultTab::*;
+        [
+            (Summary, "Summary", "result-summary"),
+            (Performance, "Performance", "result-performance"),
+            (Memory, "Memory", "result-memory"),
+            (Trials, "Trials", "result-trials"),
+            (Diagnostics, "Diagnostics", "result-diagnostics"),
+        ]
+        .into_iter()
+        .filter(move |(tab, _, _)| mode == Mode::Run || !matches!(tab, Performance | Trials))
+    }
+}
+
+fn check_status(res: &crate::artifacts::ResultData, details: bool) -> Div {
+    let checks = &res.checks;
+    let mut view = col().w_full().gap(px(8.));
+    if checks.unsaved {
+        view = view.child(label(
+            "Check results could not be saved. Reopening this run will show the previous record.",
+            13.,
+            AMBER,
+        ));
+    }
+    if checks.unreadable {
+        view = view.child(label(
+            "A saved check could not be read. Verify the profile again.",
+            13.,
+            AMBER,
+        ));
+    }
+    for (extended, title, check) in [
+        (false, "Profile check", &checks.basic),
+        (true, "Extended check", &checks.extended),
+    ] {
+        let Some(check) = check else { continue };
+        let changes = check.environment.changes(checks.current.as_ref());
+        let passed = check.passed(extended);
+        let verdict = if check.error.is_some() {
+            "failed"
+        } else if passed {
+            "passed"
+        } else {
+            "needs review"
+        };
+        let color = if !changes.is_empty() || !passed {
+            AMBER
+        } else {
+            GREEN
+        };
+        let mut block = col().w_full().gap(px(4.)).child(label(
+            format!("{title} {verdict} · {}", check.date),
+            13.,
+            color,
+        ));
+        if !changes.is_empty() {
+            block = block.child(label(
+                format!(
+                    "Verify again · Changed or unavailable — {}",
+                    changes.join(", ")
+                ),
+                13.,
+                AMBER,
+            ));
+        }
+        if details {
+            let env = &check.environment;
+            block = block
+                .child(label(
+                    format!(
+                        "Forge {} · Engine {} · Driver {}",
+                        env.optimizer, env.engine_version, env.driver
+                    ),
+                    12.,
+                    MUTED,
+                ))
+                .child(verify_panel(
+                    false,
+                    check.error.as_ref(),
+                    check.report.as_ref(),
+                ));
+        }
+        view = view.child(block);
+    }
+    if checks.extended.is_none()
+        && let Some(date) = &res.extended_pass
+    {
+        view = view.child(label(format!("Extended check passed · {date} · Historical result. Verify again to record this environment."),13.,AMBER));
+    } else if checks.extended.is_none() && checks.basic.is_none() && !checks.unreadable {
+        view = view.child(label("No profile check recorded.", 13., MUTED));
+    }
+    view
+}
+
+fn verify_panel(
+    running: bool,
+    error: Option<&String>,
+    report: Option<&crate::verify::VerifyReport>,
+) -> Div {
     let mut card = panel().child(section_title(
         "Profile check",
         "Forge times code, prose and chat with reasoning off. Vision profiles also receive an image. Extended checks measure service under load and test specific answers separately.",
     ));
-    if verify.running {
+    if running {
         return card.child(
             row()
                 .gap(px(8.))
@@ -1129,7 +1258,7 @@ fn verify_panel(verify: &crate::state::VerifyState) -> Div {
                 ),
         );
     }
-    if let Some(error) = &verify.error {
+    if let Some(error) = error {
         card = card.child(
             row()
                 .items_start()
@@ -1138,7 +1267,7 @@ fn verify_panel(verify: &crate::state::VerifyState) -> Div {
                 .child(label(error.clone(), 13., RED).w_full().min_w_0()),
         );
     }
-    let Some(report) = &verify.report else {
+    let Some(report) = report else {
         return card;
     };
     if !report.quality.is_empty() {
@@ -1150,7 +1279,7 @@ fn verify_panel(verify: &crate::state::VerifyState) -> Div {
         let (verdict, color) = if !report.passed_extended() {
             ("Review results", AMBER)
         } else {
-            ("Extended check passed", GREEN)
+            ("Recorded answers", SOFT)
         };
         card = card.child(label(
             format!(
@@ -1750,6 +1879,643 @@ impl Forge {
         group
     }
 
+    fn result_diagnostics(
+        &self,
+        res: &crate::artifacts::ResultData,
+        run_folder: &str,
+        cx: &Context<Self>,
+    ) -> Div {
+        let mut body = col().w_full().gap(px(14.));
+        if self.s.verify.is_some() {
+            body = body.child(verify_panel(true, None, None));
+        }
+        if res.config_path.is_some() || res.checks.has_records() {
+            body = body.child(check_status(res, true));
+        }
+        let toggle_output = action(
+            cx,
+            "result-toggle-log",
+            secondary_button(if self.s.show_log {
+                "Hide output"
+            } else {
+                "Show output"
+            }),
+            |ui, _, cx| {
+                ui.s.show_log = !ui.s.show_log;
+                cx.notify();
+            },
+        );
+        let log = std::path::Path::new(run_folder).join("forge.log");
+        if !run_folder.is_empty() && log.is_file() {
+            body = body.child(
+                row()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .child(action(
+                        cx,
+                        "open-forge-log",
+                        secondary_button("Open diagnostics (JSON Lines)"),
+                        move |ui, _, cx| ui.open_path(&log, cx),
+                    ))
+                    .child(label(
+                        "Review hardware and model details before sharing this log.",
+                        12.,
+                        MUTED,
+                    )),
+            );
+        }
+        let mut log_panel = panel().child(
+            row()
+                .w_full()
+                .gap(px(10.))
+                .child(
+                    section_title(
+                        "Output",
+                        "The optimizer log. Copy it when you ask for help.",
+                    )
+                    .flex_1(),
+                )
+                .child(toggle_output),
+        );
+        if self.s.show_log {
+            if res.log_tail.trim().is_empty() {
+                log_panel = log_panel.child(label("No output was captured.", 13., MUTED));
+            } else {
+                let copy_log = res.log_tail.clone();
+                log_panel = log_panel.child(action(
+                    cx,
+                    "copy-result-log",
+                    secondary_button("Copy output"),
+                    move |ui, _, cx| ui.copy_text(copy_log.clone(), "Output copied.", cx),
+                ));
+                log_panel = log_panel.child(
+                    col()
+                        .id("result-log")
+                        .w_full()
+                        .max_h(px(300.))
+                        .overflow_y_scroll()
+                        .overflow_x_scroll()
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        .p(px(10.))
+                        .rounded(px(8.))
+                        .bg(rgb(WELL))
+                        .border_1()
+                        .border_color(rgba(BORDER_SUBTLE))
+                        .child(
+                            mono(res.log_tail.clone(), 11., SECOND)
+                                .line_height(px(17.))
+                                .w_full()
+                                .min_w_0(),
+                        ),
+                );
+            }
+            if let Some(path) = &res.log_path
+                && path.is_file()
+            {
+                let log_path = path.clone();
+                log_panel = log_panel.child(action(
+                    cx,
+                    "result-open-log",
+                    secondary_button("Open full log"),
+                    move |ui, _, cx| ui.open_path(&log_path, cx),
+                ));
+            }
+        }
+        body.child(log_panel)
+    }
+
+    fn result_memory(&self, res: &crate::artifacts::ResultData) -> Div {
+        let mut body = col().w_full().gap(px(14.));
+        let mut memory = panel().child(section_title("Context and placement","Estimates describe the run snapshot. Only benchmarked contexts have measured performance."));
+        if res.config_path.is_some() {
+            memory = memory.child(label(
+                saved_limits(&res.config, &res.outcome["gpu_labels"]),
+                13.,
+                FG,
+            ));
+        }
+        if let Some(note) = recommendation(res).and_then(|info| info.memory_note) {
+            memory = memory.child(label(
+                memory_label(note, &res.outcome["gpu_labels"]),
+                13.,
+                SOFT,
+            ));
+        }
+        body = body.child(memory).child(self.last_run_hardware());
+        let mut facts = Vec::new();
+        let ceiling = if res.summary.get("ceiling").is_some_and(|v| v.is_object()) {
+            &res.summary["ceiling"]
+        } else {
+            &res.outcome["ceiling"]
+        };
+        if ceiling.is_object() && ceiling["ceiling_ctx"].as_u64().is_some() {
+            let ceiling_ctx = ceiling["ceiling_ctx"].as_u64().unwrap_or(0);
+            let recommended = ceiling["recommended_ctx"].as_u64().unwrap_or(0);
+            let at_max = ceiling["at_model_max"].as_bool().unwrap_or(false);
+            let tg = ceiling["tg_tps"].as_f64().unwrap_or(0.0);
+            let measured = ceiling["measured"].as_bool().unwrap_or(tg > 0.0);
+            if measured {
+                facts.push(fact_card(
+                    "Context ceiling",
+                    "The probe checks fit separately. It does not change the saved context.",
+                    vec![format!(
+                        "Ceiling {} tokens{}{} · trial decode {:.1} t/s",
+                        crate::pages::run::fmt_ctx(ceiling_ctx),
+                        if at_max { " (model maximum)" } else { "" },
+                        if recommended == ceiling_ctx {
+                            String::new()
+                        } else {
+                            format!(" · with headroom {} tokens", grouped_number(recommended))
+                        },
+                        tg
+                    )],
+                ));
+            }
+        }
+        if !facts.is_empty() {
+            body = body.child(
+                row()
+                    .w_full()
+                    .items_start()
+                    .flex_wrap()
+                    .gap(px(14.))
+                    .children(facts),
+            );
+        }
+        body
+    }
+
+    fn result_trials(
+        &self,
+        res: &crate::artifacts::ResultData,
+        mut groups: Vec<(String, Vec<Value>)>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let mut body = col().w_full().gap(px(14.));
+        include_history(&mut groups, &res.ledger);
+        if groups.is_empty() {
+            body = body.child(panel().child(label(
+                if matches!(res.status.as_str(), "cancelled" | "interrupted") {
+                    "The run stopped before a trial finished."
+                } else {
+                    "No trials completed. See Diagnostics for details."
+                },
+                13.,
+                MUTED,
+            )));
+        } else {
+            for (idx, (uc, trials)) in groups.into_iter().enumerate() {
+                body = body.child(self.trial_group(idx, uc, trials, cx));
+            }
+        }
+        if let Some((uc, trial)) = &self.s.selected_trial {
+            let id = trial["trial_id"].as_str().unwrap_or("—");
+            let status = super::trial_status(trial["status"].as_str().unwrap_or("—"));
+            let config = trial
+                .get("config")
+                .cloned()
+                .unwrap_or_else(|| trial.clone());
+            let failure = trial["error"].as_str().unwrap_or("").to_string();
+            let notes: Vec<TrialNote> = self
+                .s
+                .result
+                .as_ref()
+                .and_then(|res| saved_trial_notes(res, uc, trial))
+                .unwrap_or_else(|| legacy_trial_notes(trial))
+                .into_iter()
+                .filter(|note| failure.is_empty() || note.text != failure)
+                .filter(|note| {
+                    !trial["waves"].is_array()
+                        || trial["warmup_note"].as_str() != Some(note.text.as_str())
+                })
+                .filter(|note| {
+                    !trial["waves"].is_array()
+                        || ![
+                            "First batch ·",
+                            "Warm, fresh input ·",
+                            "Replay (unscored) ·",
+                            "Fresh follow-up ·",
+                        ]
+                        .iter()
+                        .any(|prefix| note.text.starts_with(prefix))
+                })
+                .collect();
+            body = body.child(
+                panel()
+                    .child(section_title(
+                        format!("Selected trial {id} · {status} · {uc}"),
+                        match trial["spill_bytes"].as_u64().filter(|n| *n > 0) {
+                            Some(bytes) => format!(
+                                "{:.1} GiB of experts on disk · {} experts",
+                                bytes as f64 / 1073741824.,
+                                compact_value(&trial["spill_experts"])
+                            ),
+                            None => "The settings Forge recorded for this trial.".to_string(),
+                        },
+                    ))
+                    .when_some(trial["waves"].as_array(), |d, waves| {
+                        let cells = |values: [String; 5]| {
+                            row()
+                                .gap(px(6.))
+                                .children(values.into_iter().map(|s| label(s, 12., SOFT).flex_1()))
+                        };
+                        d.child(cells(
+                            [
+                                "Batch",
+                                "Total t/s",
+                                "Per stream t/s",
+                                "First token (ms)",
+                                "Cache hit (%)",
+                            ]
+                            .map(String::from),
+                        ))
+                        .children(waves.iter().enumerate().map(|(i, w)| {
+                            cells([
+                                format!(
+                                    "{} · {}",
+                                    i + 1,
+                                    if w["phase"] == "replay" {
+                                        "Replay (unscored)"
+                                    } else {
+                                        w["phase"].as_str().unwrap_or("Fresh")
+                                    }
+                                ),
+                                compact_value(&w["agg_tps"]),
+                                compact_value(&w["tg_tps"]),
+                                compact_value(&w["ttft_ms"]),
+                                compact_value(&w["cache_hit_pct"]),
+                            ])
+                        }))
+                    })
+                    .when(!failure.is_empty() && trial["status"] != "SKIP_PRED", |d| {
+                        let text = failure.clone();
+                        d.child(label(failure, 12., AMBER)).child(action(
+                            cx,
+                            "copy-trial-error",
+                            secondary_button("Copy error"),
+                            move |ui, _, cx| ui.copy_text(text.clone(), "Error copied.", cx),
+                        ))
+                    })
+                    .when_some((!notes.is_empty()).then_some(notes), |d, notes| {
+                        d.children(notes.into_iter().map(|note| {
+                            label(note.text, 13., if note.warning { AMBER } else { SOFT })
+                                .w_full()
+                                .min_w_0()
+                        }))
+                    })
+                    .child(config_json_block(&config, 220., "selected-trial-json")),
+            );
+        }
+        body
+    }
+
+    fn result_plan(
+        &self,
+        res: &crate::artifacts::ResultData,
+        run_folder: String,
+        cx: &Context<Self>,
+    ) -> Div {
+        let doc = &res.outcome;
+        let mut plan = panel().child(section_title("What Forge will test", preview_scope(doc)));
+        if doc["blocked"].is_string() {
+            plan = panel().child(section_title(
+                "Preview unavailable",
+                "Forge stopped before running any trials.",
+            ));
+        } else if doc.is_object() {
+            let rows = col()
+                .w_full()
+                .child(summary_line(
+                    "Model",
+                    format!(
+                        "{} · {}",
+                        compact_value(&doc["model"]),
+                        compact_value(&doc["quant"])
+                    ),
+                ))
+                .child(summary_line(
+                    "Workload",
+                    match doc["use_case"].as_str() {
+                        Some("agents") => format!(
+                            "Multiple agents · {} prompts",
+                            workload_label(&doc["fixtures"])
+                        ),
+                        Some("multi-user") => {
+                            format!("Multi-user · {} prompts", workload_label(&doc["fixtures"]))
+                        }
+                        _ => workload_label(&doc["fixtures"]),
+                    },
+                ))
+                .when_some(
+                    doc["workload"]
+                        .as_str()
+                        .and_then(super::optimize::workload_name),
+                    |d, name| d.child(summary_line("Benchmark preference", name.to_owned())),
+                )
+                .child(plan_field(doc, "gpu_topology", "GPU mode", "GPU modes"))
+                .when_some(
+                    doc["single_gpu"].as_u64().filter(|_| {
+                        doc["anchor"]["gpu_topology"].as_str().unwrap_or("single") == "single"
+                            || doc["candidates"].as_array().is_some_and(|rows| {
+                                rows.iter().any(|c| c["gpu_topology"] == "single")
+                            })
+                    }),
+                    |d, id| {
+                        d.child(summary_line(
+                            "One card",
+                            gpu_name(&doc["gpu_labels"], &id.to_string()),
+                        ))
+                    },
+                )
+                .child(plan_field(doc, "kv", "KV format", "KV formats"))
+                .when(doc["memory_context"].is_object(), |d| {
+                    let estimate = &doc["memory_context"];
+                    let text = if let Some(tokens) = estimate["tokens"].as_u64() {
+                        format!(
+                            "{} tokens · {} KV · {} GPU mode · {} MiB host RAM + {} MiB reserve{}",
+                            grouped_number(tokens),
+                            compact_value(&estimate["kv"]),
+                            compact_value(&estimate["gpu_topology"]),
+                            grouped_number(estimate["host_mib"].as_u64().unwrap_or_default()),
+                            compact_value(&estimate["reserve_mib"]),
+                            if estimate["ple_io"] == "ram" {
+                                " · table in RAM"
+                            } else {
+                                ""
+                            }
+                        )
+                    } else {
+                        format!("Unavailable. {}", compact_value(&estimate["reason"]))
+                    };
+                    d.child(summary_line("Without SSD spill", text))
+                })
+                .child(plan_field(
+                    doc,
+                    "max_context",
+                    "Context limit",
+                    "Context limits",
+                ))
+                .child(summary_line(
+                    if doc["candidates"].as_array().is_some_and(|v| !v.is_empty()) {
+                        "Profiles to test"
+                    } else {
+                        "Initial sample size"
+                    },
+                    compact_value(&doc["planned_configs"]),
+                ))
+                .when_some(doc["repetitions"].as_u64(), |d, reps| {
+                    d.child(summary_line(
+                        "Passes per profile",
+                        if reps >= 2 {
+                            format!(
+                                "{reps} initially, up to {} if speeds vary",
+                                reps.saturating_add(2)
+                            )
+                        } else {
+                            reps.to_string()
+                        },
+                    ))
+                })
+                .when_some(doc["placement_check"].as_str(), |rows, text| {
+                    rows.child(summary_line("GPU comparison", text.to_owned()))
+                })
+                .when_some(reference_text(&doc["reference"]), |rows, text| {
+                    rows.child(summary_line(
+                        "Starting reference (may differ from saved KV)",
+                        text,
+                    ))
+                });
+            let caveat = if doc["memory_context"]["tokens"].is_number() {
+                "Capacity is an estimate for one conversation. OS paging and other workloads can change it. Running the plan does not enforce this limit."
+            } else {
+                "Context is an estimate. Forge checks available memory again before benchmarking, so the tested limit can change."
+            };
+            plan = plan
+                .child(rows)
+                .child(label(caveat, 12., MUTED).w_full())
+                .child(self.settings_disclosure(cx));
+            if let Some(candidates) = doc["candidates"].as_array().filter(|c| !c.is_empty()) {
+                let changes = differences(&candidates.iter().collect::<Vec<_>>());
+                for (i, candidate) in candidates.iter().enumerate() {
+                    let title = if candidate["source"] == "saved" {
+                        "Saved settings".into()
+                    } else {
+                        format!("Candidate {}", i + 1)
+                    };
+                    plan = plan.child(
+                        col()
+                            .w_full()
+                            .gap(px(5.))
+                            .p(px(12.))
+                            .rounded(px(8.))
+                            .bg(rgb(WELL))
+                            .child(label(title, 13., ACCENT).font_family("BasaltSemibold"))
+                            .child(
+                                label(
+                                    if changes[i].is_empty() {
+                                        config_brief(&serde_json::json!({"config":candidate}))
+                                    } else {
+                                        changes[i].clone()
+                                    },
+                                    13.,
+                                    FG,
+                                )
+                                .w_full(),
+                            )
+                            .when(self.s.show_settings_detail, |d| {
+                                d.child(config_json_block(candidate, 200., ("plan-candidate", i)))
+                            }),
+                    );
+                }
+            } else if doc["anchor"].is_object() {
+                plan = plan.child(summary_line(
+                    "Starting settings",
+                    config_brief(&serde_json::json!({"config":doc["anchor"]})),
+                ));
+                if self.s.show_settings_detail {
+                    plan = plan.child(config_json_block(&doc["anchor"], 200., "plan-anchor-json"));
+                }
+            }
+            if self.s.show_settings_detail
+                && let Some(factors) = doc["factors"].as_array()
+            {
+                plan = plan.child(summary_line(
+                    "Sampling method",
+                    compact_value(&doc["orthogonal_array"]),
+                ));
+                plan = plan.child(
+                    label(
+                        if factors.iter().any(|f| f["sampled"].is_array()) {
+                            "Settings in the initial sample"
+                        } else {
+                            "Available settings · Forge samples combinations"
+                        },
+                        12.5,
+                        SOFT,
+                    )
+                    .mt(px(6.)),
+                );
+                for factor in factors {
+                    let name = factor["name"].as_str().unwrap_or("factor");
+                    let levels = factor
+                        .get("sampled")
+                        .unwrap_or(&factor["levels"])
+                        .as_array()
+                        .filter(|arr| !arr.is_empty())
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|v| setting_value(name, v))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_else(|| "Engine default".into());
+                    plan = plan.child(
+                        row()
+                            .w_full()
+                            .items_start()
+                            .gap(px(10.))
+                            .py(px(4.))
+                            .child(
+                                label(
+                                    factor["description"]
+                                        .as_str()
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(name)
+                                        .replace('_', " "),
+                                    11.5,
+                                    FG,
+                                )
+                                .w(px(225.))
+                                .flex_none(),
+                            )
+                            .child(mono(levels, 11.5, SOFT).flex_1().min_w_0()),
+                    );
+                }
+            }
+        } else {
+            plan = plan.child(label("No plan document was returned.", 13., MUTED));
+        }
+        plan = plan.child(
+            row()
+                .w_full()
+                .gap(px(8.))
+                .flex_wrap()
+                .when(doc.is_object(), |d| {
+                    d.child(action(
+                        cx,
+                        "plan-copy-json",
+                        secondary_button("Copy plan JSON"),
+                        {
+                            let text = json_pretty(doc);
+                            move |ui, _, cx| ui.copy_text(text.clone(), "Plan JSON copied.", cx)
+                        },
+                    ))
+                })
+                .when(!run_folder.is_empty(), |d| {
+                    let folder = run_folder.clone();
+                    d.child(action(
+                        cx,
+                        "plan-open-folder",
+                        secondary_button("Open run folder"),
+                        move |ui, _, cx| ui.open_path(std::path::Path::new(&folder), cx),
+                    ))
+                }),
+        );
+        plan
+    }
+
+    fn result_instant(
+        &self,
+        res: &crate::artifacts::ResultData,
+        run_folder: String,
+        cx: &Context<Self>,
+    ) -> Div {
+        let profile_path = res.config_path.as_ref().filter(|_| res.status == "done");
+        let doc = &res.outcome;
+        let valid = doc["valid"].as_bool();
+        let config_path = profile_path.map(|p| p.to_string_lossy().into_owned());
+        let config = if valid == Some(false) || res.status != "done" {
+            Value::Null
+        } else if !res.config.is_null() {
+            res.config.clone()
+        } else {
+            doc.get("config").cloned().unwrap_or(Value::Null)
+        };
+        let mut instant = if res.status == "done" && valid != Some(false) {
+            panel()
+                .child(section_title(
+                    "Instant profile",
+                    "Built from the hardware probe and fit check, with no benchmarks.",
+                ))
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .child(label("Engine configuration check", 13., MUTED))
+                        .child(if valid == Some(true) {
+                            status_badge("Passed", GREEN)
+                        } else {
+                            status_badge("Not reported", AMBER)
+                        }),
+                )
+        } else {
+            panel().child(section_title("Run files", "No instant profile was saved."))
+        };
+        if let Some(path) = &config_path {
+            instant = instant.child(label(
+                saved_limits(&config, &res.outcome["gpu_labels"]),
+                13.,
+                FG,
+            ));
+            instant = instant.child(mono(path.clone(), 11.5, SOFT).w_full().min_w_0());
+            if let Some(root) = res.request.as_ref().map(|r| &r.root) {
+                instant = instant.child(start_with_card(root, path, cx));
+            }
+        }
+        if config.is_object() {
+            instant = instant
+                .child(self.settings_disclosure(cx))
+                .when(self.s.show_settings_detail, |d| {
+                    d.child(config_json_block(&config, 280., "instant-config-json"))
+                });
+        }
+        let json_text = json_pretty(&config);
+        let path_text = config_path.clone().unwrap_or_default();
+        instant = instant.child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(px(8.))
+                .when(!path_text.is_empty(), |d| {
+                    let text = path_text.clone();
+                    d.child(action(
+                        cx,
+                        "instant-copy-path",
+                        secondary_button("Copy config path"),
+                        move |ui, _, cx| ui.copy_text(text.clone(), "Config path copied.", cx),
+                    ))
+                })
+                .when(config.is_object(), |d| {
+                    let text = json_text.clone();
+                    d.child(action(
+                        cx,
+                        "instant-copy-json",
+                        secondary_button("Copy config JSON"),
+                        move |ui, _, cx| ui.copy_text(text.clone(), "Config JSON copied.", cx),
+                    ))
+                })
+                .when(!run_folder.is_empty(), |d| {
+                    let folder = run_folder.clone();
+                    d.child(action(
+                        cx,
+                        "instant-open-folder",
+                        secondary_button("Open run folder"),
+                        move |ui, _, cx| ui.open_path(std::path::Path::new(&folder), cx),
+                    ))
+                }),
+        );
+        instant
+    }
+
     pub fn result_page(&self, width: Pixels, cx: &Context<Self>) -> Div {
         let Some(res) = &self.s.result else {
             return self.page_scroll(
@@ -1834,7 +2600,7 @@ impl Forge {
             can_verify,
             result_has_anomalies(res),
         );
-        let mut header_actions = row().gap(px(8.));
+        let mut header_actions = row().flex_wrap().gap(px(8.));
         if mode == Mode::Plan
             && res.outcome["blocked"].is_null()
             && res.status == "done"
@@ -1897,15 +2663,7 @@ impl Forge {
             header_actions = header_actions.child(action(
                 cx,
                 "result-verify",
-                primary_button(
-                    if self.s.verify.as_ref().is_some_and(|v| {
-                        v.report.as_ref().is_some_and(|r| !r.needs_review()) && v.error.is_none()
-                    }) {
-                        "Verified · Check again"
-                    } else {
-                        "Verify profile"
-                    },
-                ),
+                primary_button("Verify profile"),
                 |ui, window, cx| ui.ask_verify(false, window, cx),
             ));
         } else if actions.verifying {
@@ -1953,20 +2711,8 @@ impl Forge {
                     Mode::Instant => "The instant profile was generated without benchmarks.".into(),
                 })
         };
-        let toggle_output = action(
-            cx,
-            "result-toggle-log",
-            secondary_button(if self.s.show_log {
-                "Hide output"
-            } else {
-                "Show output"
-            }),
-            |ui, _, cx| {
-                ui.s.show_log = !ui.s.show_log;
-                cx.notify();
-            },
-        );
         let banner = panel()
+            .min_w_full()
             .bg(rgba((status_color << 8) | 0x0b))
             .border_color(rgba((status_color << 8) | 0x4d))
             .gap(px(6.))
@@ -1976,6 +2722,7 @@ impl Forge {
                     .items_start()
                     .w_full()
                     .gap(px(10.))
+                    .flex_wrap()
                     .child(
                         icon(if verifying {
                             "bulb"
@@ -2016,11 +2763,13 @@ impl Forge {
                                 ))
                             }),
                 )
+                .when(actions.verify || res.report_path.is_some(), |d| d.child(
+                row().gap(px(8.)).flex_wrap().when(width < px(1000.), |r|r.w_full())
                 .when(actions.verify, |d| d.child(action(
                     cx, "result-extended", secondary_button("Extended check"),
                     |ui, window, cx| ui.ask_verify(true, window, cx),
                 )))
-                .when_some(res.report_path.clone(), |d, report| d.child(action(cx, "result-report", secondary_button("Open report"), move |ui, _, cx| ui.open_path(&report,cx)))),
+                .when_some(res.report_path.clone(), |d, report| d.child(action(cx, "result-report", secondary_button("Open report"), move |ui, _, cx| ui.open_path(&report,cx)))))),
         );
 
         let run_folder = res
@@ -2035,801 +2784,311 @@ impl Forge {
             })
             .unwrap_or_default();
 
-        let mut body = col().w_full().gap(px(14.)).child(header).child(banner);
-        let log = std::path::Path::new(&run_folder).join("forge.log");
-        if !run_folder.is_empty() && log.is_file() {
-            body = body.child(
-                row()
-                    .flex_wrap()
-                    .gap(px(10.))
-                    .child(action(
-                        cx,
-                        "open-forge-log",
-                        secondary_button("Open diagnostics (JSON Lines)"),
-                        move |ui, _, cx| ui.open_path(&log, cx),
-                    ))
-                    .child(label(
-                        "Review hardware and model details before sharing this log.",
-                        12.,
-                        MUTED,
-                    )),
-            );
+        let tabs = ResultTab::tabs(mode).collect::<Vec<_>>();
+        let (tab, _, scroll) = tabs
+            .iter()
+            .copied()
+            .find(|t| t.0 == self.s.result_tab)
+            .unwrap_or(tabs[0]);
+        let nav = row()
+            .w_full()
+            .flex_wrap()
+            .gap(px(8.))
+            .children(tabs.into_iter().map(|(id, title, _)| {
+                super::optimize::choice_chip(cx, title, title.into(), id == tab, move |ui, _| {
+                    ui.s.result_tab = id
+                })
+            }));
+        let mut body = col().w_full().gap(px(14.));
+        if tab == ResultTab::Summary || res.status != "done" || verifying {
+            body = body.child(banner);
         }
-        if let Some(verify) = &self.s.verify {
-            body = body.child(verify_panel(verify));
+        if (profile_path.is_some() || res.checks.has_records()) && tab == ResultTab::Summary {
+            body = body.child(check_status(res, false));
         }
-
-        match mode {
-            Mode::Run => {
-                let use_cases = res.summary.get("use_cases").and_then(|v| v.as_object());
-                let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
-                if let Some(map) = use_cases {
-                    for name in crate::optimizer::ordered_use_cases(map.keys().cloned()) {
-                        if let Some(trials) = map.get(&name).and_then(|value| value.as_array()) {
-                            groups.push((name, trials.clone()));
+        if tab == ResultTab::Diagnostics {
+            body = body.child(self.result_diagnostics(res, &run_folder, cx));
+        } else if tab == ResultTab::Memory {
+            body = body.child(self.result_memory(res));
+        } else {
+            match mode {
+                Mode::Run => {
+                    let use_cases = res.summary.get("use_cases").and_then(|v| v.as_object());
+                    let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
+                    if let Some(map) = use_cases {
+                        for name in crate::optimizer::ordered_use_cases(map.keys().cloned()) {
+                            if let Some(trials) = map.get(&name).and_then(|value| value.as_array())
+                            {
+                                groups.push((name, trials.clone()));
+                            }
                         }
                     }
-                }
-                if groups.is_empty() {
-                    let trials = res
-                        .summary
-                        .get("trials")
-                        .or_else(|| res.outcome.get("trials"))
-                        .and_then(|v| v.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    if !trials.is_empty() {
-                        let uc = trials[0]["use_case"]
-                            .as_str()
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| {
-                                let raw = res
-                                    .request
-                                    .as_ref()
-                                    .map(|r| r.goal.as_str())
-                                    .unwrap_or("single");
-                                if raw == "auto" || raw == "all" {
-                                    "single".into()
-                                } else {
-                                    raw.into()
-                                }
-                            });
-                        groups.push((uc, trials));
+                    if groups.is_empty() {
+                        let trials = res
+                            .summary
+                            .get("trials")
+                            .or_else(|| res.outcome.get("trials"))
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        if !trials.is_empty() {
+                            let uc = trials[0]["use_case"]
+                                .as_str()
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| {
+                                    let raw = res
+                                        .request
+                                        .as_ref()
+                                        .map(|r| r.goal.as_str())
+                                        .unwrap_or("single");
+                                    if raw == "auto" || raw == "all" {
+                                        "single".into()
+                                    } else {
+                                        raw.into()
+                                    }
+                                });
+                            groups.push((uc, trials));
+                        }
                     }
-                }
 
-                let mut summary = groups.last().and_then(|(uc, trials)| {
-                    profile_summary(
-                        res,
-                        uc,
-                        trials,
-                        metric_key(uc),
-                        profile_path.is_some(),
-                        &goal,
-                    )
-                });
-                if summary.is_none() {
-                    // A stopped run has no summary. Show display-only picks from the ledger.
-                    let mut merged = groups.clone();
-                    include_history(&mut merged, &res.ledger);
-                    if let Some((uc, trials)) = merged.last() {
-                        summary = profile_summary(
-                            res,
-                            uc,
-                            trials,
-                            metric_key(uc),
-                            profile_path.is_some(),
-                            &goal,
-                        );
-                    }
-                }
-                let mut profile = panel();
-                let folder_button = (!run_folder.is_empty()).then(|| {
-                    let folder = run_folder.clone();
-                    action(
-                        cx,
-                        "config-open-folder",
-                        secondary_button("Open run folder"),
-                        move |ui, _, cx| ui.open_path(std::path::Path::new(&folder), cx),
-                    )
-                });
-                if let Some(path) = profile_path {
-                    let path_text = path.to_string_lossy().into_owned();
-                    let command = res.request.as_ref().map(|request| {
-                        let bin =
-                            crate::install::bin_path(std::path::Path::new(&request.root), "basalt");
-                        start_command(&bin.to_string_lossy(), &path_text)
-                    });
-                    let mut files = row().w_full().flex_wrap().gap(px(8.));
-                    profile = profile.child(section_title(
-                        "Saved profile",
-                        saved_limits(&res.config, &res.outcome["gpu_labels"]),
-                    ));
-                    if let Some(command) = &command {
-                        files = files.child(copy_start_button(command.clone(), cx));
-                    }
-                    let copy_path = path_text.clone();
-                    files = files.child(action(
-                        cx,
-                        "config-copy-path",
-                        secondary_button("Copy config path"),
-                        move |ui, _, cx| ui.copy_text(copy_path.clone(), "Config path copied.", cx),
-                    ));
-                    if !res.config.is_null() {
-                        let json_text = json_pretty(&res.config);
-                        files = files.child(action(
-                            cx,
-                            "config-copy-json",
-                            secondary_button("Copy config JSON"),
-                            move |ui, _, cx| {
-                                ui.copy_text(json_text.clone(), "Config JSON copied.", cx)
-                            },
-                        ));
+                    if tab == ResultTab::Trials {
+                        body = body.child(self.result_trials(res, groups, cx));
                     } else {
-                        profile = profile.child(label(
-                            "Could not read the saved configuration.",
-                            13.,
-                            AMBER,
-                        ));
-                    }
-                    files = files
-                        .children(folder_button)
-                        .child(self.settings_disclosure(cx));
-                    profile = profile.child(files);
-                    if self.s.show_settings_detail {
-                        profile = profile.child(
-                            mono(command.unwrap_or(path_text), 12., SECOND)
-                                .w_full()
-                                .min_w_0(),
-                        );
-                        if cfg!(windows) {
-                            profile = profile.child(label(
+                        let mut summary = groups.last().and_then(|(uc, trials)| {
+                            profile_summary(
+                                res,
+                                uc,
+                                trials,
+                                metric_key(uc),
+                                profile_path.is_some(),
+                                &goal,
+                                tab == ResultTab::Summary,
+                            )
+                        });
+                        if summary.is_none() {
+                            // A stopped run has no summary. Show display-only picks from the ledger.
+                            let mut merged = groups.clone();
+                            include_history(&mut merged, &res.ledger);
+                            if let Some((uc, trials)) = merged.last() {
+                                summary = profile_summary(
+                                    res,
+                                    uc,
+                                    trials,
+                                    metric_key(uc),
+                                    profile_path.is_some(),
+                                    &goal,
+                                    tab == ResultTab::Summary,
+                                );
+                            }
+                        }
+                        if let Some(summary) = summary {
+                            body = body.child(summary);
+                        } else if tab == ResultTab::Performance {
+                            body = body.child(label(
+                                "No successful measurements. Check Trials and Diagnostics.",
+                                13.,
+                                SOFT,
+                            ));
+                        }
+                        if tab == ResultTab::Summary {
+                            let mut profile = panel();
+                            let folder_button = (!run_folder.is_empty()).then(|| {
+                                let folder = run_folder.clone();
+                                action(
+                                    cx,
+                                    "config-open-folder",
+                                    secondary_button("Open run folder"),
+                                    move |ui, _, cx| {
+                                        ui.open_path(std::path::Path::new(&folder), cx)
+                                    },
+                                )
+                            });
+                            if let Some(path) = profile_path {
+                                let path_text = path.to_string_lossy().into_owned();
+                                let command = res.request.as_ref().map(|request| {
+                                    let bin = crate::install::bin_path(
+                                        std::path::Path::new(&request.root),
+                                        "basalt",
+                                    );
+                                    start_command(&bin.to_string_lossy(), &path_text)
+                                });
+                                let mut files = row().w_full().flex_wrap().gap(px(8.));
+                                profile = profile.child(section_title(
+                                    "Saved profile",
+                                    saved_limits(&res.config, &res.outcome["gpu_labels"]),
+                                ));
+                                if let Some(command) = &command {
+                                    files = files.child(copy_start_button(command.clone(), cx));
+                                }
+                                let copy_path = path_text.clone();
+                                files = files.child(action(
+                                    cx,
+                                    "config-copy-path",
+                                    secondary_button("Copy config path"),
+                                    move |ui, _, cx| {
+                                        ui.copy_text(copy_path.clone(), "Config path copied.", cx)
+                                    },
+                                ));
+                                if !res.config.is_null() {
+                                    let json_text = json_pretty(&res.config);
+                                    files = files.child(action(
+                                        cx,
+                                        "config-copy-json",
+                                        secondary_button("Copy config JSON"),
+                                        move |ui, _, cx| {
+                                            ui.copy_text(
+                                                json_text.clone(),
+                                                "Config JSON copied.",
+                                                cx,
+                                            )
+                                        },
+                                    ));
+                                } else {
+                                    profile = profile.child(label(
+                                        "Could not read the saved configuration.",
+                                        13.,
+                                        AMBER,
+                                    ));
+                                }
+                                files = files
+                                    .children(folder_button)
+                                    .child(self.settings_disclosure(cx));
+                                profile = profile.child(files);
+                                if self.s.show_settings_detail {
+                                    profile = profile.child(
+                                        mono(command.unwrap_or(path_text), 12., SECOND)
+                                            .w_full()
+                                            .min_w_0(),
+                                    );
+                                    if cfg!(windows) {
+                                        profile = profile.child(label(
                                 "Keep the leading & to run a quoted path in PowerShell.",
                                 12.,
                                 MUTED,
                             ));
-                        }
-                        if !res.config.is_null() {
-                            profile = profile.child(config_json_block(
-                                &res.config,
-                                240.,
-                                "saved-config-json",
-                            ));
-                        }
-                    }
-                } else {
-                    profile = profile
-                        .child(section_title("Run files", "No profile was saved."))
-                        .children(folder_button);
-                }
-                body = body.child(profile);
-                if let Some(summary) = summary {
-                    body = body.child(summary);
-                }
-
-                // Key facts in a responsive grid
-                let mut facts: Vec<Div> = Vec::new();
-                if show_decode_reference(&goal)
-                    && let Some(reference) =
-                        reference_text(&res.outcome["recommendation"]["reference"])
-                {
-                    facts.push(fact_card("Community reference",
+                                    }
+                                    if !res.config.is_null() {
+                                        profile = profile.child(config_json_block(
+                                            &res.config,
+                                            240.,
+                                            "saved-config-json",
+                                        ));
+                                    }
+                                }
+                            } else {
+                                profile = profile
+                                    .child(section_title("Run files", "No profile was saved."))
+                                    .children(folder_button);
+                            }
+                            body = body.child(profile);
+                        } else {
+                            // Key facts in a responsive grid
+                            let mut facts: Vec<Div> = Vec::new();
+                            if show_decode_reference(&goal)
+                                && let Some(reference) =
+                                    reference_text(&res.outcome["recommendation"]["reference"])
+                            {
+                                facts.push(fact_card("Community reference",
                         "Matched to the saved profile and decode workload. Context, drafting and engine versions can still differ.",
                         vec![reference]));
-                } else if show_decode_reference(&goal)
-                    && res.outcome["recommendation"].get("reference").is_some()
-                    && res.baseline["total_rows_for_model"].as_u64().unwrap_or(0) > 0
-                    && groups.last().is_some_and(|(_, ts)| {
-                        ts.iter()
-                            .any(|t| t["status"] == "OK" && t["waves"].is_null())
-                    })
-                {
-                    let kv = res.config["models"][0]["kv"].as_str().unwrap_or("default");
-                    let other_kv = groups
-                        .last()
-                        .and_then(|(_, rows)| {
-                            rows.iter().find_map(|row| row["reference"]["kv"].as_str())
-                        })
-                        .filter(|v| *v != kv);
-                    let explanation = match other_kv {
-                        Some(other) => format!(
-                            "A trial matched a reference with {other} KV. The saved profile uses {kv} KV."
-                        ),
-                        None => format!(
-                            "Preview uses the starting configuration. The saved profile uses {kv} KV. The workload, hardware, quantization and GPU mode must also match."
-                        ),
-                    };
-                    facts.push(fact_card(
-                        "Community reference",
-                        "No benchmark matched the saved profile.",
-                        vec![explanation],
-                    ));
-                }
-                let ceiling = if res.summary.get("ceiling").is_some_and(|v| v.is_object()) {
-                    &res.summary["ceiling"]
-                } else {
-                    &res.outcome["ceiling"]
-                };
-                if ceiling.is_object() && ceiling["ceiling_ctx"].as_u64().is_some() {
-                    let ceiling_ctx = ceiling["ceiling_ctx"].as_u64().unwrap_or(0);
-                    let recommended = ceiling["recommended_ctx"].as_u64().unwrap_or(0);
-                    let at_max = ceiling["at_model_max"].as_bool().unwrap_or(false);
-                    let tg = ceiling["tg_tps"].as_f64().unwrap_or(0.0);
-                    let measured = ceiling["measured"].as_bool().unwrap_or(tg > 0.0);
-                    if measured {
-                        facts.push(fact_card(
-                            "Context ceiling",
-                            "The probe checks fit separately. It does not change the saved context.",
-                            vec![format!(
-                            "Ceiling {} tokens{}{} · trial decode {:.1} t/s",
-                                crate::pages::run::fmt_ctx(ceiling_ctx),
-                                if at_max { " (model maximum)" } else { "" },
-                            if recommended == ceiling_ctx { String::new() } else { format!(" · with headroom {} tokens",grouped_number(recommended)) },
-                                tg
-                            )],
-                        ));
-                    }
-                }
-                if !facts.is_empty() {
-                    body = body.child(
-                        row()
-                            .w_full()
-                            .items_start()
-                            .flex_wrap()
-                            .gap(px(14.))
-                            .children(facts),
-                    );
-                }
-
-                include_history(&mut groups, &res.ledger);
-                if groups.is_empty() {
-                    body = body.child(panel().child(label(
-                        if matches!(res.status.as_str(), "cancelled" | "interrupted") {
-                            "The run stopped before a trial finished."
-                        } else {
-                            "No trials completed. See the output below for details."
-                        },
-                        13.,
-                        MUTED,
-                    )));
-                } else {
-                    for (idx, (uc, trials)) in groups.into_iter().enumerate() {
-                        body = body.child(self.trial_group(idx, uc, trials, cx));
-                    }
-                }
-                if let Some((uc, trial)) = &self.s.selected_trial {
-                    let id = trial["trial_id"].as_str().unwrap_or("—");
-                    let status = super::trial_status(trial["status"].as_str().unwrap_or("—"));
-                    let config = trial
-                        .get("config")
-                        .cloned()
-                        .unwrap_or_else(|| trial.clone());
-                    let failure = trial["error"].as_str().unwrap_or("").to_string();
-                    let notes: Vec<TrialNote> = self
-                        .s
-                        .result
-                        .as_ref()
-                        .and_then(|res| saved_trial_notes(res, uc, trial))
-                        .unwrap_or_else(|| legacy_trial_notes(trial))
-                        .into_iter()
-                        .filter(|note| failure.is_empty() || note.text != failure)
-                        .filter(|note| {
-                            !trial["waves"].is_array()
-                                || trial["warmup_note"].as_str() != Some(note.text.as_str())
-                        })
-                        .filter(|note| {
-                            !trial["waves"].is_array()
-                                || ![
-                                    "First batch ·",
-                                    "Warm, fresh input ·",
-                                    "Replay (unscored) ·",
-                                    "Fresh follow-up ·",
-                                ]
-                                .iter()
-                                .any(|prefix| note.text.starts_with(prefix))
-                        })
-                        .collect();
-                    body = body.child(
-                        panel()
-                            .child(section_title(
-                                format!("Selected trial {id} · {status} · {uc}"),
-                                match trial["spill_bytes"].as_u64().filter(|n| *n > 0) {
-                                    Some(bytes) => format!(
-                                        "{:.1} GiB of experts on disk · {} experts",
-                                        bytes as f64 / 1073741824.,
-                                        compact_value(&trial["spill_experts"])
-                                    ),
-                                    None => {
-                                        "The settings Forge recorded for this trial.".to_string()
-                                    }
-                                },
-                            ))
-                            .when_some(trial["waves"].as_array(), |d, waves| {
-                                let cells = |values: [String; 5]| {
-                                    row().gap(px(6.)).children(
-                                        values.into_iter().map(|s| label(s, 12., SOFT).flex_1()),
-                                    )
-                                };
-                                d.child(cells(
-                                    [
-                                        "Batch",
-                                        "Total t/s",
-                                        "Per stream t/s",
-                                        "First token (ms)",
-                                        "Cache hit (%)",
-                                    ]
-                                    .map(String::from),
-                                ))
-                                .children(
-                                    waves.iter().enumerate().map(|(i, w)| {
-                                        cells([
-                                            format!(
-                                                "{} · {}",
-                                                i + 1,
-                                                if w["phase"] == "replay" {
-                                                    "Replay (unscored)"
-                                                } else {
-                                                    w["phase"].as_str().unwrap_or("Fresh")
-                                                }
-                                            ),
-                                            compact_value(&w["agg_tps"]),
-                                            compact_value(&w["tg_tps"]),
-                                            compact_value(&w["ttft_ms"]),
-                                            compact_value(&w["cache_hit_pct"]),
-                                        ])
-                                    }),
-                                )
-                            })
-                            .when(!failure.is_empty() && trial["status"] != "SKIP_PRED", |d| {
-                                let text = failure.clone();
-                                d.child(label(failure, 12., AMBER)).child(action(
-                                    cx,
-                                    "copy-trial-error",
-                                    secondary_button("Copy error"),
-                                    move |ui, _, cx| {
-                                        ui.copy_text(text.clone(), "Error copied.", cx)
-                                    },
-                                ))
-                            })
-                            .when_some((!notes.is_empty()).then_some(notes), |d, notes| {
-                                d.children(notes.into_iter().map(|note| {
-                                    label(note.text, 13., if note.warning { AMBER } else { SOFT })
-                                        .w_full()
-                                        .min_w_0()
-                                }))
-                            })
-                            .child(config_json_block(&config, 220., "selected-trial-json")),
-                    );
-                }
-            }
-            Mode::Plan => {
-                let doc = &res.outcome;
-                let mut plan =
-                    panel().child(section_title("What Forge will test", preview_scope(doc)));
-                if doc["blocked"].is_string() {
-                    plan = panel().child(section_title(
-                        "Preview unavailable",
-                        "Forge stopped before running any trials.",
-                    ));
-                } else if doc.is_object() {
-                    let rows = col()
-                        .w_full()
-                        .child(summary_line(
-                            "Model",
-                            format!(
-                                "{} · {}",
-                                compact_value(&doc["model"]),
-                                compact_value(&doc["quant"])
-                            ),
-                        ))
-                        .child(summary_line(
-                            "Workload",
-                            match doc["use_case"].as_str() {
-                                Some("agents") => format!(
-                                    "Multiple agents · {} prompts",
-                                    workload_label(&doc["fixtures"])
-                                ),
-                                Some("multi-user") => format!(
-                                    "Multi-user · {} prompts",
-                                    workload_label(&doc["fixtures"])
-                                ),
-                                _ => workload_label(&doc["fixtures"]),
-                            },
-                        ))
-                        .when_some(
-                            doc["workload"]
-                                .as_str()
-                                .and_then(super::optimize::workload_name),
-                            |d, name| {
-                                d.child(summary_line("Benchmark preference", name.to_owned()))
-                            },
-                        )
-                        .child(plan_field(doc, "gpu_topology", "GPU mode", "GPU modes"))
-                        .when_some(
-                            doc["single_gpu"].as_u64().filter(|_| {
-                                doc["anchor"]["gpu_topology"].as_str().unwrap_or("single") == "single"
-                                    || doc["candidates"].as_array().is_some_and(|rows| {
-                                        rows.iter().any(|c| c["gpu_topology"] == "single")
-                                    })
-                            }),
-                            |d, id| d.child(summary_line("One card", gpu_name(&doc["gpu_labels"], &id.to_string()))),
-                        )
-                        .child(plan_field(doc, "kv", "KV format", "KV formats"))
-                        .when(doc["memory_context"].is_object(), |d| {
-                            let estimate = &doc["memory_context"];
-                            let text = if let Some(tokens) = estimate["tokens"].as_u64() {
-                                format!("{} tokens · {} KV · {} GPU mode · {} MiB host RAM + {} MiB reserve{}",
-                                    grouped_number(tokens), compact_value(&estimate["kv"]), compact_value(&estimate["gpu_topology"]),
-                                    grouped_number(estimate["host_mib"].as_u64().unwrap_or_default()), compact_value(&estimate["reserve_mib"]),
-                                    if estimate["ple_io"] == "ram" { " · table in RAM" } else { "" })
-                            } else {
-                                format!("Unavailable. {}", compact_value(&estimate["reason"]))
-                            };
-                            d.child(summary_line("Without SSD spill", text))
-                        })
-                        .child(plan_field(
-                            doc,
-                            "max_context",
-                            "Context limit",
-                            "Context limits",
-                        ))
-                        .child(summary_line(
-                            if doc["candidates"].as_array().is_some_and(|v| !v.is_empty()) {
-                                "Profiles to test"
-                            } else {
-                                "Initial sample size"
-                            },
-                            compact_value(&doc["planned_configs"]),
-                        ))
-                        .when_some(doc["repetitions"].as_u64(), |d, reps| {
-                            d.child(summary_line(
-                                "Passes per profile",
-                                if reps >= 2 {
-                                    format!(
-                                        "{reps} initially, up to {} if speeds vary",
-                                        reps.saturating_add(2)
-                                    )
-                                } else {
-                                    reps.to_string()
-                                },
-                            ))
-                        })
-                        .when_some(doc["placement_check"].as_str(), |rows, text| {
-                            rows.child(summary_line("GPU comparison", text.to_owned()))
-                        })
-                        .when_some(reference_text(&doc["reference"]), |rows, text| {
-                            rows.child(summary_line(
-                                "Starting reference (may differ from saved KV)",
-                                text,
-                            ))
-                        });
-                    let caveat = if doc["memory_context"]["tokens"].is_number() {
-                        "Capacity is an estimate for one conversation. OS paging and other workloads can change it. Running the plan does not enforce this limit."
-                    } else {
-                        "Context is an estimate. Forge checks available memory again before benchmarking, so the tested limit can change."
-                    };
-                    plan = plan
-                        .child(rows)
-                        .child(label(caveat, 12., MUTED).w_full())
-                        .child(self.settings_disclosure(cx));
-                    if let Some(candidates) = doc["candidates"].as_array().filter(|c| !c.is_empty())
-                    {
-                        let changes = differences(&candidates.iter().collect::<Vec<_>>());
-                        for (i, candidate) in candidates.iter().enumerate() {
-                            let title = if candidate["source"] == "saved" {
-                                "Saved settings".into()
-                            } else {
-                                format!("Candidate {}", i + 1)
-                            };
-                            plan = plan.child(
-                                col()
-                                    .w_full()
-                                    .gap(px(5.))
-                                    .p(px(12.))
-                                    .rounded(px(8.))
-                                    .bg(rgb(WELL))
-                                    .child(label(title, 13., ACCENT).font_family("BasaltSemibold"))
-                                    .child(
-                                        label(
-                                            if changes[i].is_empty() {
-                                                config_brief(
-                                                    &serde_json::json!({"config":candidate}),
-                                                )
-                                            } else {
-                                                changes[i].clone()
-                                            },
-                                            13.,
-                                            FG,
-                                        )
-                                        .w_full(),
-                                    )
-                                    .when(self.s.show_settings_detail, |d| {
-                                        d.child(config_json_block(
-                                            candidate,
-                                            200.,
-                                            ("plan-candidate", i),
-                                        ))
-                                    }),
-                            );
-                        }
-                    } else if doc["anchor"].is_object() {
-                        plan = plan.child(summary_line(
-                            "Starting settings",
-                            config_brief(&serde_json::json!({"config":doc["anchor"]})),
-                        ));
-                        if self.s.show_settings_detail {
-                            plan = plan.child(config_json_block(
-                                &doc["anchor"],
-                                200.,
-                                "plan-anchor-json",
-                            ));
-                        }
-                    }
-                    if self.s.show_settings_detail
-                        && let Some(factors) = doc["factors"].as_array()
-                    {
-                        plan = plan.child(summary_line(
-                            "Sampling method",
-                            compact_value(&doc["orthogonal_array"]),
-                        ));
-                        plan = plan.child(
-                            label(
-                                if factors.iter().any(|f| f["sampled"].is_array()) {
-                                    "Settings in the initial sample"
-                                } else {
-                                    "Available settings · Forge samples combinations"
-                                },
-                                12.5,
-                                SOFT,
-                            )
-                            .mt(px(6.)),
-                        );
-                        for factor in factors {
-                            let name = factor["name"].as_str().unwrap_or("factor");
-                            let levels = factor
-                                .get("sampled")
-                                .unwrap_or(&factor["levels"])
-                                .as_array()
-                                .filter(|arr| !arr.is_empty())
-                                .map(|arr| {
-                                    arr.iter()
-                                        .map(|v| setting_value(name, v))
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
+                            } else if show_decode_reference(&goal)
+                                && res.outcome["recommendation"].get("reference").is_some()
+                                && res.baseline["total_rows_for_model"].as_u64().unwrap_or(0) > 0
+                                && groups.last().is_some_and(|(_, ts)| {
+                                    ts.iter()
+                                        .any(|t| t["status"] == "OK" && t["waves"].is_null())
                                 })
-                                .unwrap_or_else(|| "Engine default".into());
-                            plan = plan.child(
-                                row()
-                                    .w_full()
-                                    .items_start()
-                                    .gap(px(10.))
-                                    .py(px(4.))
-                                    .child(
-                                        label(
-                                            factor["description"]
-                                                .as_str()
-                                                .filter(|s| !s.is_empty())
-                                                .unwrap_or(name)
-                                                .replace('_', " "),
-                                            11.5,
-                                            FG,
-                                        )
-                                        .w(px(225.))
-                                        .flex_none(),
-                                    )
-                                    .child(mono(levels, 11.5, SOFT).flex_1().min_w_0()),
-                            );
+                            {
+                                let kv =
+                                    res.config["models"][0]["kv"].as_str().unwrap_or("default");
+                                let other_kv = groups
+                                    .last()
+                                    .and_then(|(_, rows)| {
+                                        rows.iter().find_map(|row| row["reference"]["kv"].as_str())
+                                    })
+                                    .filter(|v| *v != kv);
+                                let explanation = match other_kv {
+                                    Some(other) => format!(
+                                        "A trial matched a reference with {other} KV. The saved profile uses {kv} KV."
+                                    ),
+                                    None => format!(
+                                        "Preview uses the starting configuration. The saved profile uses {kv} KV. The workload, hardware, quantization and GPU mode must also match."
+                                    ),
+                                };
+                                facts.push(fact_card(
+                                    "Community reference",
+                                    "No benchmark matched the saved profile.",
+                                    vec![explanation],
+                                ));
+                            }
+                            if !facts.is_empty() {
+                                body = body.child(
+                                    row()
+                                        .w_full()
+                                        .items_start()
+                                        .flex_wrap()
+                                        .gap(px(14.))
+                                        .children(facts),
+                                );
+                            }
                         }
                     }
-                } else {
-                    plan = plan.child(label("No plan document was returned.", 13., MUTED));
                 }
-                plan = plan.child(
-                    row()
-                        .w_full()
-                        .gap(px(8.))
-                        .flex_wrap()
-                        .when(doc.is_object(), |d| {
-                            d.child(action(
-                                cx,
-                                "plan-copy-json",
-                                secondary_button("Copy plan JSON"),
-                                {
-                                    let text = json_pretty(doc);
-                                    move |ui, _, cx| {
-                                        ui.copy_text(text.clone(), "Plan JSON copied.", cx)
-                                    }
-                                },
-                            ))
-                        })
-                        .when(!run_folder.is_empty(), |d| {
-                            let folder = run_folder.clone();
-                            d.child(action(
-                                cx,
-                                "plan-open-folder",
-                                secondary_button("Open run folder"),
-                                move |ui, _, cx| ui.open_path(std::path::Path::new(&folder), cx),
-                            ))
-                        }),
-                );
-                body = body.child(plan);
+                Mode::Plan => body = body.child(self.result_plan(res, run_folder, cx)),
+                Mode::Instant => body = body.child(self.result_instant(res, run_folder, cx)),
             }
-            Mode::Instant => {
-                let doc = &res.outcome;
-                let valid = doc["valid"].as_bool();
-                let config_path = profile_path.map(|p| p.to_string_lossy().into_owned());
-                let config = if valid == Some(false) || res.status != "done" {
-                    Value::Null
-                } else if !res.config.is_null() {
-                    res.config.clone()
-                } else {
-                    doc.get("config").cloned().unwrap_or(Value::Null)
-                };
-                let mut instant = if res.status == "done" && valid != Some(false) {
-                    panel()
-                        .child(section_title(
-                            "Instant profile",
-                            "Built from the hardware probe and fit check, with no benchmarks.",
-                        ))
-                        .child(
-                            row()
-                                .gap(px(8.))
-                                .child(label("Engine configuration check", 13., MUTED))
-                                .child(if valid == Some(true) {
-                                    status_badge("Passed", GREEN)
-                                } else {
-                                    status_badge("Not reported", AMBER)
-                                }),
-                        )
-                } else {
-                    panel().child(section_title("Run files", "No instant profile was saved."))
-                };
-                if let Some(path) = &config_path {
-                    instant = instant.child(label(
-                        saved_limits(&config, &res.outcome["gpu_labels"]),
-                        13.,
-                        FG,
-                    ));
-                    if let Some(date) = &res.extended_pass {
-                        instant = instant.child(label(
-                            format!("Extended check passed · {date}"),
-                            13.,
-                            GREEN,
-                        ));
-                    }
-                    instant = instant.child(mono(path.clone(), 11.5, SOFT).w_full().min_w_0());
-                    if let Some(root) = res.request.as_ref().map(|r| &r.root) {
-                        instant = instant.child(start_with_card(root, path, cx));
-                    }
-                }
-                if config.is_object() {
-                    instant = instant
-                        .child(self.settings_disclosure(cx))
-                        .when(self.s.show_settings_detail, |d| {
-                            d.child(config_json_block(&config, 280., "instant-config-json"))
-                        });
-                }
-                let json_text = json_pretty(&config);
-                let path_text = config_path.clone().unwrap_or_default();
-                instant = instant.child(
-                    row()
-                        .w_full()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .when(!path_text.is_empty(), |d| {
-                            let text = path_text.clone();
-                            d.child(action(
-                                cx,
-                                "instant-copy-path",
-                                secondary_button("Copy config path"),
-                                move |ui, _, cx| {
-                                    ui.copy_text(text.clone(), "Config path copied.", cx)
-                                },
-                            ))
-                        })
-                        .when(config.is_object(), |d| {
-                            let text = json_text.clone();
-                            d.child(action(
-                                cx,
-                                "instant-copy-json",
-                                secondary_button("Copy config JSON"),
-                                move |ui, _, cx| {
-                                    ui.copy_text(text.clone(), "Config JSON copied.", cx)
-                                },
-                            ))
-                        })
-                        .when(!run_folder.is_empty(), |d| {
-                            let folder = run_folder.clone();
-                            d.child(action(
-                                cx,
-                                "instant-open-folder",
-                                secondary_button("Open run folder"),
-                                move |ui, _, cx| ui.open_path(std::path::Path::new(&folder), cx),
-                            ))
-                        }),
-                );
-                body = body.child(instant);
-            }
-        }
 
-        if res.outcome.is_null()
-            && res.summary.is_null()
-            && res.config.is_null()
-            && res.status == "done"
-        {
-            body = body.child(panel().child(label(
-                "The optimizer finished, but Forge did not get a result. The output below may say why.",
+            if res.outcome.is_null()
+                && res.summary.is_null()
+                && res.config.is_null()
+                && res.status == "done"
+            {
+                body = body.child(panel().child(label(
+                "The optimizer finished, but Forge did not get a result. Diagnostics may say why.",
                 13.,
                 MUTED,
             )));
-        }
-
-        let mut log_panel = panel().child(
-            row()
-                .w_full()
-                .gap(px(10.))
-                .child(
-                    section_title(
-                        "Output",
-                        "The optimizer log. Copy it when you ask for help.",
-                    )
-                    .flex_1(),
-                )
-                .child(toggle_output),
-        );
-        if self.s.show_log {
-            if res.log_tail.trim().is_empty() {
-                log_panel = log_panel.child(label("No output was captured.", 13., MUTED));
-            } else {
-                let copy_log = res.log_tail.clone();
-                log_panel = log_panel.child(action(
-                    cx,
-                    "copy-result-log",
-                    secondary_button("Copy output"),
-                    move |ui, _, cx| ui.copy_text(copy_log.clone(), "Output copied.", cx),
-                ));
-                log_panel = log_panel.child(
-                    col()
-                        .id("result-log")
-                        .w_full()
-                        .max_h(px(300.))
-                        .overflow_y_scroll()
-                        .overflow_x_scroll()
-                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                        .p(px(10.))
-                        .rounded(px(8.))
-                        .bg(rgb(WELL))
-                        .border_1()
-                        .border_color(rgba(BORDER_SUBTLE))
-                        .child(
-                            mono(res.log_tail.clone(), 11., SECOND)
-                                .line_height(px(17.))
-                                .w_full()
-                                .min_w_0(),
-                        ),
-                );
-            }
-            if let Some(path) = &res.log_path
-                && path.is_file()
-            {
-                let log_path = path.clone();
-                log_panel = log_panel.child(action(
-                    cx,
-                    "result-open-log",
-                    secondary_button("Open full log"),
-                    move |ui, _, cx| ui.open_path(&log_path, cx),
-                ));
             }
         }
-        body = body.child(log_panel);
-
-        self.page_scroll("result-scroll", width, body)
+        col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .items_center()
+            .child(
+                col()
+                    .flex_none()
+                    .w_full()
+                    .max_w(px(1440.))
+                    .px(crate::app::content_padding(width))
+                    .pt(px(20.))
+                    .child(header)
+                    .child(nav),
+            )
+            .child(self.page_scroll(scroll, width, body).w_full())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{context_value, elapsed_text, recommendation};
+
+    #[test]
+    fn result_tabs_follow_run_mode() {
+        use crate::optimizer::Mode;
+        let titles = |mode| {
+            super::ResultTab::tabs(mode)
+                .map(|(_, title, _)| title)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            titles(Mode::Run),
+            ["Summary", "Performance", "Memory", "Trials", "Diagnostics"]
+        );
+        for mode in [Mode::Instant, Mode::Plan] {
+            assert_eq!(titles(mode), ["Summary", "Memory", "Diagnostics"]);
+        }
+    }
 
     #[test]
     fn profile_rates_distinguish_prefill_and_concurrent_streams() {
