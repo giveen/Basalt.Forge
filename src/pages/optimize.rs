@@ -1257,7 +1257,11 @@ impl Forge {
                         d.child(action(
                             cx,
                             "preview-plan",
-                            secondary_button("Preview plan"),
+                            secondary_button(if form.goal == Goal::MaxContext {
+                                "Preview capacity"
+                            } else {
+                                "Preview plan"
+                            }),
                             |ui, w, cx| ui.preview(w, cx),
                         ))
                     })
@@ -1287,6 +1291,9 @@ impl Forge {
                     .child(self.guide_link(cx, "goals", "Goals")),
             )
             .child(goal_grid)
+            .when(form.goal == Goal::MaxContext && form.mode != Mode::Instant, |d| {
+                d.child(label("Preview capacity estimates the largest context that fits in VRAM and system RAM without SSD spill. It does not load the model or limit later runs.", 12., SOFT).w_full())
+            })
             .when(form.goal == Goal::MultiUser, |d| {
                 d.child(
                     label(
@@ -1381,7 +1388,16 @@ impl Forge {
             .child(summary_row(
                 "GPU mode",
                 gpu_device(&form.pins)
-                    .map(|id| format!("GPU {id} only"))
+                    .map(|id| {
+                        self.s
+                            .report
+                            .as_ref()
+                            .and_then(|r| r.hardware["gpus"].get(id))
+                            .map_or_else(
+                                || format!("GPU {id} only"),
+                                |g| format!("GPU {id} · {}", crate::install::gpu_label(g)),
+                            )
+                    })
                     .unwrap_or_else(|| {
                         form.pins
                             .lines()

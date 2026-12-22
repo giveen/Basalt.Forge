@@ -50,6 +50,7 @@ pub struct ResultData {
     pub baseline: Value,
     pub config: Value,
     pub config_path: Option<PathBuf>,
+    pub extended_pass: Option<String>,
     pub report_path: Option<PathBuf>,
     pub log_path: Option<PathBuf>,
     pub log_tail: String,
@@ -145,6 +146,44 @@ pub fn load_request(dir: &Path) -> Option<RunRequest> {
     Some(request)
 }
 
+fn profile_version(path: &Path) -> Option<Value> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    Some(serde_json::json!([
+        path.file_name()?.to_str()?,
+        meta.len(),
+        modified
+    ]))
+}
+
+impl ResultData {
+    pub fn record_extended(&mut self, passed: bool) -> anyhow::Result<()> {
+        let dir = self
+            .log_path
+            .as_deref()
+            .and_then(Path::parent)
+            .ok_or_else(|| anyhow::anyhow!("Missing run folder"))?;
+        let path = self
+            .config_path
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("Missing profile"))?;
+        self.extended_pass = None;
+        let version =
+            profile_version(path).ok_or_else(|| anyhow::anyhow!("Profile unavailable"))?;
+        anyhow::ensure!(
+            self.config.is_object() && read_json(path) == self.config,
+            "Profile changed. Reopen the run and check again."
+        );
+        let date = passed.then(|| chrono::Local::now().format("%Y-%m-%d").to_string());
+        write_json_atomic(
+            &dir.join("extended-check.json"),
+            &serde_json::json!({"profile":version, "passed":date}),
+        )?;
+        self.extended_pass = date;
+        Ok(())
+    }
+}
+
 pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
     let dir = match dir.to_str() {
         Some(text) => PathBuf::from(crate::paths::strip_verbatim_text(text)),
@@ -177,7 +216,7 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
             && summary["trials"].is_array()
             && summary["use_cases"].is_object()
             && summary_time > snapshot_time);
-    let outcome = if recover {
+    let mut outcome = if recover {
         let mut recovered = summary.clone();
         // A summary is measurement data. Resolve actions from the run folder only.
         if let Some(fields) = recovered.as_object_mut() {
@@ -189,6 +228,18 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
         read_json(&snapshot_path)
     };
     let probe = read_json(&dir.join("probe.json"));
+    // For older runs, use only the adapters recorded by that run.
+    if outcome.is_object()
+        && !outcome["gpu_labels"].is_array()
+        && let Some(cards) = probe["hardware"]["gpus"].as_array()
+    {
+        outcome["gpu_labels"] = Value::Array(
+            cards
+                .iter()
+                .map(|gpu| Value::String(crate::install::gpu_label(gpu)))
+                .collect(),
+        );
+    }
     let baseline = read_json(&dir.join("baseline.json"));
     let request = load_request(&dir);
 
@@ -216,6 +267,12 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
         .as_ref()
         .map(|p| read_json(p))
         .unwrap_or(Value::Null);
+    let extended_pass = config_path.as_deref().and_then(|path| {
+        let stamp = read_json(&dir.join("extended-check.json"));
+        let date = stamp["passed"].as_str()?;
+        chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
+        (config.is_object() && stamp["profile"] == profile_version(path)?).then(|| date.to_owned())
+    });
     let mut report_path = outcome
         .get("html_path")
         .and_then(|v| v.as_str())
@@ -278,6 +335,7 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
         baseline,
         config,
         config_path,
+        extended_pass,
         report_path,
         log_path,
         log_tail,
@@ -450,6 +508,23 @@ mod tests {
         let newer = load_result(dir, Some(stale));
         assert_eq!(newer.outcome["valid"], true);
         assert!(newer.report_path.is_some());
+    }
+
+    #[test]
+    fn extended_pass_tracks_the_checked_profile() {
+        let temp = Temp::new("extended");
+        let dir = temp.path();
+        let path = dir.join("basalt_config.json");
+        write_json_atomic(&path, &json!({"models":[{}]})).unwrap();
+        let mut result = load_result(dir, None);
+        result.record_extended(true).unwrap();
+        assert!(load_result(dir, None).extended_pass.is_some());
+        result.record_extended(false).unwrap();
+        assert!(load_result(dir, None).extended_pass.is_none());
+        result.record_extended(true).unwrap();
+        write_json_atomic(&path, &json!({"models":[{"gpu":"1"}]})).unwrap();
+        assert!(load_result(dir, None).extended_pass.is_none());
+        assert!(result.record_extended(true).is_err());
     }
 
     #[test]

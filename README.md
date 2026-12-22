@@ -30,6 +30,8 @@ Forge includes the optimizer. You’ll need an existing Basalt installation, Pyt
 
 With **Quick** or **Full**, select **Preview plan** to see the proposed trials without running them. Choose **Run this plan** if the model and settings still match, or **Run optimizer** directly from Optimize. Forge asks for confirmation before a live benchmark. For consistent results, leave the GPU idle during the run.
 
+Choose **Max context → Preview capacity** to estimate the largest conversation that fits in GPU and system memory without SSD spill. Forge checks the selected model, allowed GPU layouts and KV formats, context cap and RAM reserve using Basalt's memory planner. It tests the upper limit first and searches in 1,024-token steps if needed. Models without a memory estimate show **Unavailable**. The preview does not constrain later benchmarks or prevent OS paging. Other workloads, vision inputs and concurrent conversations can reduce usable capacity.
+
 ![Choose a model, goal and optimization depth in Forge](docs/screenshots/02-optimize.png)
 
 [More screenshots](docs/screenshots) · [Comparing performance](docs/benchmarking.md) · [Build from source](#build-from-source)
@@ -184,7 +186,7 @@ On a result, trial rows with warnings or an unstable measurement show **Rerun tr
 
 Open **Show technical details** to inspect the saved configuration. For measured profiles, **Open report** opens the standalone HTML report. Select a trial to see its settings, warnings and individual measurements.
 
-Select **Verify profile** to start `basalt serve --config <profile>` and send short code, prose and chat prompts with reasoning off. Profiles with vision enabled also receive a small PNG. Forge checks that responses stream and shows time to first token and decode speed for each prompt. Decode speed counts tokens after the first. Use **Extended check** for sustained conversations and fixed answers. Verification leaves the run files unchanged. Opening a different result clears the check.
+Select **Verify profile** to start `basalt serve --config <profile>` and send short code, prose and chat prompts with reasoning off. Profiles with vision enabled also receive a small PNG. Forge checks that responses stream and shows time to first token and decode speed for each prompt. Decode speed counts tokens after the first. Use **Extended check** for sustained conversations and fixed answers. Forge saves the pass date in `extended-check.json` in the run folder. It appears on the Performance card while the profile is unchanged. A later completed extended check that misses a target clears the pass. Verification does not affect ranking.
 
 Runs are grouped by model path, most recent first. Forge initially shows five runs per model. Select **Show older runs** to reveal up to 20 more at a time, or select a model heading to collapse or expand its runs.
 

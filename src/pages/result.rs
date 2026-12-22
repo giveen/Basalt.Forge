@@ -962,6 +962,9 @@ fn profile_summary(
         ));
     }
     let mut card = panel().gap(px(10.)).child(header);
+    if saved && let Some(date) = &res.extended_pass {
+        card = card.child(label(format!("Extended check passed · {date}"), 13., GREEN));
+    }
     if let Some(trial) = winner {
         let mut badges = row()
             .w_full()
@@ -1012,9 +1015,22 @@ fn profile_summary(
             .then(|| res.config["models"][0]["max-context"].as_u64())
             .flatten();
         let limits = context_details(&info, saved_context);
-        card = card.child(label(info.reason.replace(" Select the trial for first-batch, warm and replay measurements.", ""), 13., FG).w_full())
+        let mut reason = info.reason.replace(
+            " Select the trial for first-batch, warm and replay measurements.",
+            "",
+        );
+        if let Some(note) = winner
+            .filter(|t| t["waves"].as_array().is_some_and(|waves| !waves.is_empty()))
+            .and_then(|t| t["warmup_note"].as_str())
+            .filter(|s| !s.is_empty())
+        {
+            reason = reason.replace(note, "");
+            reason
+                .push_str(" The first batch was slower. All fresh batches count toward the score.");
+        }
+        card = card.child(label(reason, 13., FG).w_full())
         .when(!limits.is_empty(), |d| d.child(label(limits, 12., SOFT).w_full()))
-        .when_some(info.memory_note, |d, note| d.child(label(note.to_owned(), 12., MUTED).w_full()))
+        .when_some(info.memory_note, |d, note| d.child(label(memory_label(note, &res.outcome["gpu_labels"]), 12., MUTED).w_full()))
         .when(!info.anomalies.is_empty(), |d| {
             d.child(label("What lowered confidence", 13., AMBER).font_family("BasaltMedium"))
                 .child(label(if info.anomalies.iter().any(|s| s.contains("Prefill")) {
@@ -1114,7 +1130,7 @@ fn verify_panel(verify: &crate::state::VerifyState) -> Div {
         );
     }
     if let Some(error) = &verify.error {
-        return card.child(
+        card = card.child(
             row()
                 .items_start()
                 .gap(px(8.))
@@ -1131,7 +1147,7 @@ fn verify_panel(verify: &crate::state::VerifyState) -> Div {
             .iter()
             .filter(|q| q.status == "passed")
             .count();
-        let (verdict, color) = if report.needs_review() {
+        let (verdict, color) = if !report.passed_extended() {
             ("Review results", AMBER)
         } else {
             ("Extended check passed", GREEN)
@@ -1302,7 +1318,28 @@ fn verify_panel(verify: &crate::state::VerifyState) -> Div {
     card
 }
 
-fn saved_limits(config: &Value) -> String {
+fn gpu_name(labels: &Value, id: &str) -> String {
+    id.parse::<usize>()
+        .ok()
+        .and_then(|i| labels.get(i))
+        .and_then(Value::as_str)
+        .map_or_else(|| format!("GPU {id}"), |name| format!("GPU {id} · {name}"))
+}
+
+fn memory_label(note: &str, labels: &Value) -> String {
+    let mut text = note.to_owned();
+    if let Some(cards) = labels.as_array() {
+        for i in 0..cards.len() {
+            text = text.replace(
+                &format!("GPU {i} had "),
+                &format!("{} had ", gpu_name(labels, &i.to_string())),
+            );
+        }
+    }
+    text
+}
+
+fn saved_limits(config: &Value, labels: &Value) -> String {
     let mut limits = Vec::new();
     if let Some(port) = config["server"]["port"].as_u64() {
         limits.push(format!("Serving port {port}"));
@@ -1312,7 +1349,12 @@ fn saved_limits(config: &Value) -> String {
     }
     if let Some(model) = config["models"][0].as_object() {
         if let Some(gpu) = model.get("gpu").and_then(Value::as_str) {
-            limits.push(format!("GPU {gpu}"));
+            limits.push(
+                gpu.split(',')
+                    .map(|id| gpu_name(labels, id.trim()))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
         }
         let vision = model.get("vision").and_then(Value::as_str).unwrap_or("off");
         limits.push(format!("Vision {vision}"));
@@ -1977,9 +2019,7 @@ impl Forge {
                 .when(actions.verify, |d| d.child(action(
                     cx, "result-extended", secondary_button("Extended check"),
                     |ui, window, cx| ui.ask_verify(true, window, cx),
-                ).tooltip(|_, cx| cx.new(|_| super::runs::PathTooltip {
-                    text: "Test sustained conversations and fixed answers. Vision profiles include an image. Results clear when you open another run.".into(),
-                }).into())))
+                )))
                 .when_some(res.report_path.clone(), |d, report| d.child(action(cx, "result-report", secondary_button("Open report"), move |ui, _, cx| ui.open_path(&report,cx)))),
         );
 
@@ -2101,8 +2141,10 @@ impl Forge {
                         start_command(&bin.to_string_lossy(), &path_text)
                     });
                     let mut files = row().w_full().flex_wrap().gap(px(8.));
-                    profile =
-                        profile.child(section_title("Saved profile", saved_limits(&res.config)));
+                    profile = profile.child(section_title(
+                        "Saved profile",
+                        saved_limits(&res.config, &res.outcome["gpu_labels"]),
+                    ));
                     if let Some(command) = &command {
                         files = files.child(copy_start_button(command.clone(), cx));
                     }
@@ -2273,6 +2315,10 @@ impl Forge {
                         .filter(|note| failure.is_empty() || note.text != failure)
                         .filter(|note| {
                             !trial["waves"].is_array()
+                                || trial["warmup_note"].as_str() != Some(note.text.as_str())
+                        })
+                        .filter(|note| {
+                            !trial["waves"].is_array()
                                 || ![
                                     "First batch ·",
                                     "Warm, fresh input ·",
@@ -2401,14 +2447,26 @@ impl Forge {
                         .child(plan_field(doc, "gpu_topology", "GPU mode", "GPU modes"))
                         .when_some(
                             doc["single_gpu"].as_u64().filter(|_| {
-                                doc["anchor"]["gpu_topology"] == "single"
+                                doc["anchor"]["gpu_topology"].as_str().unwrap_or("single") == "single"
                                     || doc["candidates"].as_array().is_some_and(|rows| {
                                         rows.iter().any(|c| c["gpu_topology"] == "single")
                                     })
                             }),
-                            |d, id| d.child(summary_line("One card", format!("GPU {id}"))),
+                            |d, id| d.child(summary_line("One card", gpu_name(&doc["gpu_labels"], &id.to_string()))),
                         )
                         .child(plan_field(doc, "kv", "KV format", "KV formats"))
+                        .when(doc["memory_context"].is_object(), |d| {
+                            let estimate = &doc["memory_context"];
+                            let text = if let Some(tokens) = estimate["tokens"].as_u64() {
+                                format!("{} tokens · {} KV · {} GPU mode · {} MiB host RAM + {} MiB reserve{}",
+                                    grouped_number(tokens), compact_value(&estimate["kv"]), compact_value(&estimate["gpu_topology"]),
+                                    grouped_number(estimate["host_mib"].as_u64().unwrap_or_default()), compact_value(&estimate["reserve_mib"]),
+                                    if estimate["ple_io"] == "ram" { " · table in RAM" } else { "" })
+                            } else {
+                                format!("Unavailable. {}", compact_value(&estimate["reason"]))
+                            };
+                            d.child(summary_line("Without SSD spill", text))
+                        })
                         .child(plan_field(
                             doc,
                             "max_context",
@@ -2445,7 +2503,15 @@ impl Forge {
                                 text,
                             ))
                         });
-                    plan = plan.child(rows).child(label("Context is an estimate. Forge checks available memory again before benchmarking, so the tested limit can change.",12.,MUTED).w_full()).child(self.settings_disclosure(cx));
+                    let caveat = if doc["memory_context"]["tokens"].is_number() {
+                        "Capacity is an estimate for one conversation. OS paging and other workloads can change it. Running the plan does not enforce this limit."
+                    } else {
+                        "Context is an estimate. Forge checks available memory again before benchmarking, so the tested limit can change."
+                    };
+                    plan = plan
+                        .child(rows)
+                        .child(label(caveat, 12., MUTED).w_full())
+                        .child(self.settings_disclosure(cx));
                     if let Some(candidates) = doc["candidates"].as_array().filter(|c| !c.is_empty())
                     {
                         let changes = differences(&candidates.iter().collect::<Vec<_>>());
@@ -2619,7 +2685,18 @@ impl Forge {
                     panel().child(section_title("Run files", "No instant profile was saved."))
                 };
                 if let Some(path) = &config_path {
-                    instant = instant.child(label(saved_limits(&config), 13., FG));
+                    instant = instant.child(label(
+                        saved_limits(&config, &res.outcome["gpu_labels"]),
+                        13.,
+                        FG,
+                    ));
+                    if let Some(date) = &res.extended_pass {
+                        instant = instant.child(label(
+                            format!("Extended check passed · {date}"),
+                            13.,
+                            GREEN,
+                        ));
+                    }
                     instant = instant.child(mono(path.clone(), 11.5, SOFT).w_full().min_w_0());
                     if let Some(root) = res.request.as_ref().map(|r| &r.root) {
                         instant = instant.child(start_with_card(root, path, cx));
@@ -2830,10 +2907,20 @@ mod tests {
     #[test]
     fn saved_limits_show_the_written_vision_mode() {
         assert_eq!(
-            super::saved_limits(&json!({"models":[{"vision":"dynamic"}]})),
+            super::saved_limits(&json!({"models":[{"vision":"dynamic"}]}), &json!(null)),
             "Vision dynamic"
         );
-        assert_eq!(super::saved_limits(&json!({"models":[{}]})), "Vision off");
+        assert_eq!(
+            super::saved_limits(&json!({"models":[{}]}), &json!(null)),
+            "Vision off"
+        );
+        assert_eq!(
+            super::saved_limits(
+                &json!({"models":[{"gpu":"1"}]}),
+                &json!(["A", "RTX 5060 Ti · Gigabyte"])
+            ),
+            "GPU 1 · RTX 5060 Ti · Gigabyte · Vision off"
+        );
     }
 
     #[test]

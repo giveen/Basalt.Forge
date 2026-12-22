@@ -54,6 +54,7 @@ from tools.optimize.drivers import (  # noqa: E402
 from tools.optimize.factors import (  # noqa: E402
     USE_CASES,
     FitVerdict,
+    memory_context,
     _filter_kv_levels,
     _vram_share_ratio,
     config_key,
@@ -1735,6 +1736,10 @@ basalt_preemptions_total 12
         result = cli.describe_selection(row, make_probe(), BaselineSummary("model", 0), "")
         self.assertEqual(result["confidence"], "Medium")
         self.assertIn(note, result["reason"])
+        row.update(waves=waves, ram_experts_mib=47420)
+        result = cli.describe_selection(row, make_probe(), BaselineSummary("model", 0), "")
+        self.assertNotIn(note, result["reason"])
+        self.assertIn("46.3 GiB", result["memory_note"])
         self.assertEqual(_batch_diagnostics(rates, 46.7, False, waves)[0], ["Prompt replay unavailable."])
         self.assertIsNone(_batch_diagnostics(rates[:-1] + [18.0], 46.7, True, waves)[1])
         for hit in (None, 75.5):
@@ -1999,6 +2004,43 @@ basalt_preemptions_total 12
 
 
 class FactorTests(unittest.TestCase):
+    def test_server_metrics_are_optional_and_only_record_placement(self):
+        from tools.optimize import drivers
+        for payload, expected in [
+            (b'{"engine":{"ram_experts_mib":47420,"spill_bytes":-2,"other":1}}', {"ram_experts_mib":47420}),
+            (b'{"engine":null}', {}), (b'not JSON', {}),
+        ]:
+            with patch.object(drivers, "_response", return_value=io.BytesIO(payload)):
+                self.assertEqual(drivers._server_placement(123, float("inf")), expected)
+        with patch.object(drivers, "_response", side_effect=TimeoutError):
+            self.assertEqual(drivers._server_placement(123, float("inf")), {})
+
+    def test_memory_context_respects_reserve_cap_and_pins(self):
+        probe = make_probe()
+        anchor = dict(kv="int8", ple_io="direct")
+        def check(cfg):
+            self.assertEqual(cfg["ple_io"], "ram")
+            ctx = cfg["max_context"]
+            host = dict(total=ctx * 1024**2, available=10240 * 1024**2, ple_mode="ram")
+            return FitVerdict(ok=True, verdict="ram", memory=dict(host=host, context=ctx, kv=cfg["kv"]))
+        fit = SimpleNamespace(check=check)
+        factors = [Factor("kv", ["fp16", "int8"])]
+        estimate = memory_context(probe, anchor, factors, {}, 0, fit)
+        self.assertEqual((estimate["tokens"], estimate["kv"]), (8192, "int8"))
+        capped = memory_context(probe, anchor, factors, {"kv":"fp16"}, 7500, fit)
+        self.assertEqual((capped["tokens"], capped["kv"]), (7500, "fp16"))
+        for pins in ({"ple_io":"direct"}, {"max_context":16384}, {"ram_reserve_mib":10240}):
+            self.assertIn("reason", memory_context(probe, anchor, factors, pins, 0, fit))
+
+    def test_memory_context_does_not_guess_on_missing_or_disk_backed_plans(self):
+        probe = make_probe()
+        host = dict(total=100, available=100 * 1024**3, ple_mode="ram")
+        for mem in ({}, {"host":host, "spill_bytes":1}, {"host":dict(host, ple_mode="direct")}):
+            def check(cfg):
+                return FitVerdict(ok=True, verdict="fits", memory=dict(mem, context=cfg["max_context"], kv="int8"))
+            estimate = memory_context(probe, {"kv":"int8"}, [], {}, 0, SimpleNamespace(check=check))
+            self.assertIn("reason", estimate)
+
     def test_two_level_design_samples_both_preferred_formats(self):
         machine = make_probe()
         machine.gpu_plan["kv"]["supported"] = ["fp16", "int8", "fp8", "nvfp4"]

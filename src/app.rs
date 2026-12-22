@@ -666,6 +666,7 @@ impl Forge {
         self.s.verify_serial = self.s.verify_serial.wrapping_add(1);
         let serial = self.s.verify_serial;
         self.s.verify = Some(VerifyState {
+            extended,
             serial,
             running: true,
             report: None,
@@ -1033,8 +1034,13 @@ impl Forge {
                     verify.running = false;
                     match result {
                         Ok(report) => {
+                            if verify.extended
+                                && let Some(res) = self.s.result.as_mut()
+                                && let Err(e) = res.record_extended(report.passed_extended())
+                            {
+                                verify.error = Some(format!("Could not save check status. {e}"));
+                            }
                             verify.report = Some(report);
-                            verify.error = None;
                         }
                         Err(e) => {
                             verify.report = None;
@@ -1080,7 +1086,22 @@ impl Forge {
         };
         let elapsed_secs = Some(active.started.elapsed().as_secs());
         let run_dir = PathBuf::from(&active.request.run_dir);
-        let parsed = serde_json::from_str::<Value>(stdout.trim()).unwrap_or(Value::Null);
+        let mut parsed = serde_json::from_str::<Value>(stdout.trim()).unwrap_or(Value::Null);
+        // Preserve visible indices and board identity when history is reopened on another machine.
+        if parsed.is_object()
+            && let Some(cards) = self
+                .s
+                .report
+                .as_ref()
+                .and_then(|r| r.hardware["gpus"].as_array())
+        {
+            parsed["gpu_labels"] = Value::Array(
+                cards
+                    .iter()
+                    .map(|g| Value::String(install::gpu_label(g)))
+                    .collect(),
+            );
+        }
         if !cancelled
             && code == Some(0)
             && active.request.mode == Mode::Plan

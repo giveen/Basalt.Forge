@@ -700,6 +700,19 @@ def _calibrate(port, model, target, reuse, coding, detailed, deadline):
     raise ValueError("Prompt calibration did not converge")
 
 
+def _server_placement(port, deadline):
+    """Read only startup placement. Older servers may not expose JSON metrics."""
+    try:
+        with _response(port, "/metrics", min(deadline, time.monotonic() + 2)) as resp:
+            engine = json.loads(resp.read()).get("engine")
+    except (OSError, http.client.HTTPException, RuntimeError, ValueError, AttributeError):
+        return {}
+    if not isinstance(engine, dict):
+        return {}
+    return {key: engine[key] for key in ("ram_experts_mib", "spill_bytes", "spill_experts")
+            if type(engine.get(key)) is int and engine[key] >= 0}
+
+
 def run_server_trial(
     engine_bin: str,
     model_path: str,
@@ -958,6 +971,7 @@ def run_server_trial(
             _remaining(deadline)
         return {
             "status": "OK",
+            **_server_placement(port, deadline),
             **extra,
             "tg_tps": med_s,
             "agg_tps": agg_tps,
