@@ -33,15 +33,18 @@ from .doe import (
 )
 from .drivers import HOST_MEMORY_ERROR, probe_context_ceiling, run_bench_trial, run_server_trial, validate_measurements
 from .factors import (
+    PREFERRED_KV,
     USE_CASES,
     Factor,
     FitCache,
     build_factor_space,
+    capacity_kv,
     config_key,
     config_to_basalt_config,
     config_to_engine_flags,
     config_to_server_flags,
     prefer_direct,
+    prefer_resident_kv,
     recommend_instant_config,
     shared_context,
     resolve_model_max_context,
@@ -265,6 +268,8 @@ def _build_anchor(
         elif (f.name, f.levels[0]) in (("pool_affinity", "default"), ("draft_experts", "auto")):
             # Omission lets Basalt adapt worker counts and draft slots to the machine.
             anchor[f.name] = f.levels[0]
+        elif f.name == "kv" and inst_seed.get("kv") in f.levels:
+            anchor[f.name] = inst_seed["kv"]
         elif f.name in baseline.anchor_config and baseline.anchor_config[f.name] in f.levels:
             anchor[f.name] = baseline.anchor_config[f.name]
         elif f.name in inst_seed and inst_seed[f.name] in f.levels:
@@ -280,13 +285,14 @@ def _build_anchor(
         largest = get_largest_context(mode_plan(probe, pins.get("gpu_topology", anchor.get("gpu_topology", "single"))))
         kv_f = next((f for f in factors if f.name == "kv"), None)
         if kv_f and "kv" not in pins:
-            best_kv = max(kv_f.levels, key=lambda k: int((largest.get(str(k)) or {}).get("starts", 0) or 0))
+            best_kv = capacity_kv(largest, kv_f.levels, pins.get("max_context", model_max), anchor["kv"])
             anchor["kv"] = best_kv
             kv_lim = int((largest.get(str(best_kv)) or {}).get("starts", 0) or model_max)
         else:
             kv_lim = int((largest.get(str(anchor.get("kv", ""))) or {}).get("starts", 0) or model_max)
         if "max_context" not in pins:
-            anchor["max_context"] = (min(model_max, kv_lim) // 1024) * 1024
+            target = min(model_max, kv_lim)
+            anchor["max_context"] = (target // 1024) * 1024 if target >= 1024 else target
     elif "max_context" in anchor and "max_context" not in pins:
         floor = min(uc.ctx_floor, resolve_model_max_context(probe, max_ctx_cap))
         anchor["max_context"] = max(int(anchor["max_context"]), floor)
@@ -319,6 +325,7 @@ def _quick_candidates(anchor, configs, probe, uc):
             cfg.get("gpu_topology") == anchor.get("gpu_topology"),
             ctx,
             resident,
+            cfg.get("kv") in PREFERRED_KV,
             # When increasing context, retain the model's recommended draft
             # strategy so we don't confound capacity and speculative speed.
             cfg.get("drafter") == anchor.get("drafter"),
@@ -345,7 +352,7 @@ def _auto_reference(candidate, baseline, probe):
     if "starts" in limits and candidate["max_context"] > limits["starts"]:
         return None
     if (match.early_stop_eligible and match.similarity >= 90 and match.kv == candidate.get("kv")
-            and match.gpu_mode == candidate.get("gpu_topology")
+            and match.gpu_mode == candidate.get("gpu_topology", "single")
             and match.decode_conv_tps > 0 and match.prefill_16k_tps > 0):
         return match
     return None
@@ -547,7 +554,15 @@ def _size_context(cfg, probe, uc, args, *, anchor=False):
     return dict(cfg, max_context=limit if anchor else min(limit, cfg.get("max_context", limit)))
 
 
-def _quick_plan(anchor, design, probe, uc, baseline, args):
+def _untested_placement(probe, uc):
+    if {"peer", "split"}.intersection(probe.valid_modes):
+        return " No second GPU was tested."
+    if uc.driver == "server" and "pool" in probe.valid_modes:
+        return " Pool mode can use the second card for this goal. It was not tested."
+    return " Basalt found no supported multi-GPU placement for this pack and goal."
+
+
+def _quick_plan(anchor, design, probe, uc, baseline, args, fit=None, levels=()):
     """Preview and execution must prioritize the same first two candidates."""
     if args.isolate:
         pins = _parse_pins(args.pin)
@@ -572,14 +587,21 @@ def _quick_plan(anchor, design, probe, uc, baseline, args):
         if not args.allow_lossy and (saved.get("relaxed_drafting") or saved.get("route_tail_skip")):
             raise ValueError("The saved profile uses lossy settings. Enable Allow lossy to compare it.")
         return first, [saved], None
-    choices = _quick_candidates(anchor, [_size_context(c, probe, uc, args) for c in design], probe, uc)
-    # At a fixed context compare only the cost of drafting. Preserve larger
-    # context candidates and explicitly pinned windows.
-    if (uc.name == "single" and probe.pack.has_drafter and anchor.get("spec", 0) > 1
-            and "spec" not in _parse_pins(args.pin)
-            and (not choices or choices[0].get("max_context", 0) <= anchor.get("max_context", 0))):
-        control = dict(anchor, spec=0)
-        choices = [control, *(c for c in choices if c != control)]
+    anchor = prefer_resident_kv(anchor, probe, levels, fit)
+    configs = [_size_context(c, probe, uc, args) for c in design]
+    # The sampled grid may never pair the long window with the original drafter.
+    if anchor.get("spec", 0) > 1:
+        draft = {k: anchor[k] for k in ("spec", "drafter", "suffix_draft") if k in anchor}
+        configs = [dict(c, **draft) if c.get("max_context", 0) > anchor.get("max_context", 0)
+                   else c for c in configs]
+    choices = _quick_candidates(anchor, configs, probe, uc)
+    if choices:
+        preferred = prefer_resident_kv(choices[0], probe, levels, fit)
+        if preferred != choices[0]:
+            choices = _quick_candidates(anchor, [preferred, *choices], probe, uc)
+            if preferred in choices:
+                choices.remove(preferred)
+                choices.insert(0, preferred)
     reference = None
     if (args.use_case == "auto" and args.workload == "auto" and uc.fixtures == "conv" and not args.max_runs and choices
             and choices[0].get("gpu_topology", "single") == anchor.get("gpu_topology", "single")
@@ -787,6 +809,7 @@ def _execute(ap, a):
                 parallel_override=a.parallel or None,
                 min_kv=a.min_kv,
                 fit_cache=None if inst_uc.name == "multi-user" else inst_fit,
+                pins=pins,
             )
             inst_cfg = _apply_pins(inst_cfg, pins, probe)
             inst_cfg = _apply_vision(inst_cfg, probe, a)
@@ -829,7 +852,8 @@ def _execute(ap, a):
                 factor_overrides=factor_overrides,
                 pins=pins,
             )
-            inst_cfg = recommend_instant_config(probe, baseline, USE_CASES["single"], fit_cache=inst_fit)
+            inst_cfg = recommend_instant_config(probe, baseline, USE_CASES["single"], fit_cache=inst_fit,
+                                                pins=pins, min_kv=a.min_kv, max_ctx_cap=a.max_ctx)
             inst_cfg = _apply_pins(inst_cfg, pins, probe)
             inst_cfg = _apply_vision(inst_cfg, probe, a)
             if inst_fit is not None:
@@ -887,7 +911,8 @@ def _execute(ap, a):
         ap.error("Compare requires Quick without advanced sweep options or targets.")
     if a.isolate and not quick_pair:
         ap.error("Controlled comparisons require Quick without advanced sweep options or targets.")
-    if not a.reps and (a.isolate or a.workload in ("coding", "chat", "service", "followup", "quality")
+    if not a.reps and (a.isolate or (quick_pair and a.use_case == "auto" and not a.compare_config)
+                       or a.workload in ("coding", "chat", "service", "followup", "quality")
                        or a.use_case in ("agents", "multi-user")):
         reps = 3
 
@@ -909,16 +934,22 @@ def _execute(ap, a):
             return replace(spec, fixtures="conv")
         return spec
 
+    resolved_model = str(Path(model_path).resolve())
+    fit_cache = None if a.no_fit_prune else FitCache(engine_bin, resolved_model, probe)
     if not do_run:
         uc = workload(uc_names[0])
         requested = "peer" if a.isolate == "gpu" else pins.get("gpu_topology")
         support = {mode: mode in probe.valid_modes for mode in ("peer", "split")
                    if not probe.mode_plans.get(mode, {}).get("inconclusive")}
         if a.json and requested in ("peer", "split") and requested not in probe.valid_modes:
-            reason = (f"Basalt could not check {requested} placement. Retry the preview."
-                      if requested not in support else
-                      f"Basalt cannot use {requested} with this pack on the detected GPUs. "
-                      "Choose Auto GPU mode and No comparison.")
+            if requested not in support:
+                reason = f"Basalt could not check {requested} placement. Retry the preview."
+            else:
+                detail = probe.mode_plans.get(requested, {}).get("error")
+                reason = f"Basalt cannot use {requested} with this pack on the detected GPUs."
+                if isinstance(detail, str) and detail.strip():
+                    reason = f"{requested.capitalize()} unavailable. " + detail.strip().rstrip(".") + "."
+                reason += " Choose No comparison." if a.isolate == "gpu" else " Set GPU mode to Auto."
             print(json.dumps(dict(mode="placement-blocked", valid=False, planned_configs=0,
                                   placement_support=support, blocked=reason)))
             return 0
@@ -934,7 +965,7 @@ def _execute(ap, a):
                 pins=pins,
             )
             inst_plan = recommend_instant_config(
-                probe, baseline, uc, max_ctx_cap=a.max_ctx, parallel_override=a.parallel or None, min_kv=a.min_kv
+                probe, baseline, uc, max_ctx_cap=a.max_ctx, parallel_override=a.parallel or None, min_kv=a.min_kv, pins=pins
             )
             anchor = _build_anchor(factors, pins, baseline, inst_plan, probe, uc, a.max_ctx)
             anchor = _size_context(anchor, probe, uc, a, anchor=True)
@@ -946,7 +977,8 @@ def _execute(ap, a):
         preview_candidates = []
         if quick_pair:
             try:
-                anchor, choices, reference = _quick_plan(anchor, cfgs, probe, uc, baseline, a)
+                levels = next((f.levels for f in factors if f.name == "kv"), ())
+                anchor, choices, reference = _quick_plan(anchor, cfgs, probe, uc, baseline, a, fit_cache, levels)
             except ValueError as exc:
                 ap.error(str(exc))
             planned = min(a.max_runs if a.max_runs > 0 else 2, 2, 1 + len(choices))
@@ -1040,8 +1072,6 @@ def _execute(ap, a):
     ledger.save_json("probe.json", probe.to_dict())
     ledger.save_json("baseline.json", baseline.to_dict())
 
-    resolved_model = str(Path(model_path).resolve())
-    fit_cache = None if a.no_fit_prune else FitCache(engine_bin, resolved_model, probe)
     cache = MeasurementCache(out_dir.resolve().parent / ".forge-cache", repo_root,
                              engine_bin, bench_bin, resolved_model, probe,
                              enabled=a.reuse_measurements and fit_cache is not None)
@@ -1302,13 +1332,12 @@ def _execute(ap, a):
             if len(probe.hardware.gpus) > 1:
                 attempted = [t for t in final_trials if (t.get("config") or {}).get("gpu_topology", "single") != "single"]
                 if not attempted:
-                    reason += (" No second GPU was tested." if probe.valid_modes else
-                               " Basalt found no supported multi-GPU placement for this pack.")
+                    reason += _untested_placement(probe, uc_final)
                 elif not any(t["status"] == "OK" for t in attempted):
                     reason += " No multi-GPU trial completed successfully."
                 elif a.isolate == "gpu" and not gpu_note:
                     if any(t["status"] == "OK" and t["config"].get("gpu_topology") == "single" for t in final_trials):
-                        reason += " Only one order ran because one-GPU residency was not confirmed."
+                        reason += " Only one order ran because Forge could not confirm the model fits on one card."
                     else:
                         reason += " One GPU did not complete the workload, so the reverse order was skipped."
                 elif not gpu_note:
@@ -1458,7 +1487,7 @@ def _execute(ap, a):
 
         # Anchor baseline trial first (pins > baseline > instant hardware config > flags.toml default > levels[0])
         inst_seed = recommend_instant_config(
-            probe, baseline, uc, max_ctx_cap=a.max_ctx, parallel_override=a.parallel or None, min_kv=a.min_kv
+            probe, baseline, uc, max_ctx_cap=a.max_ctx, parallel_override=a.parallel or None, min_kv=a.min_kv, pins=pins
         )
         anchor = _build_anchor(factors, pins, baseline, inst_seed, probe, uc, a.max_ctx)
         anchor = _size_context(anchor, probe, uc, a, anchor=True)
@@ -1472,7 +1501,8 @@ def _execute(ap, a):
         if quick_pair:
             _, design = select_orthogonal_array(factors, max_levels=max_levels, defaults=anchor)
             try:
-                first, quick_choices, reference = _quick_plan(anchor, design, probe, uc, baseline, a)
+                levels = next((f.levels for f in factors if f.name == "kv"), ())
+                first, quick_choices, reference = _quick_plan(anchor, design, probe, uc, baseline, a, fit_cache, levels)
             except ValueError as exc:
                 ap.error(str(exc))
         anchor_res = execute_cfg(first, uc, context)

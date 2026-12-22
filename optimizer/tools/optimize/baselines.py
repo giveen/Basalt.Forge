@@ -212,14 +212,15 @@ def _score_row(row: dict[str, Any], probe: ProbeResult) -> tuple[float, Baseline
         if r_vram > 0 and my_vram_gib > 0:
             score += 12.0 * (min(my_vram_gib, r_vram) / max(my_vram_gib, r_vram))
 
-    # Total VRAM across all GPUs & GPU count
+    # An idle second card must not lower a single-card reference's score.
     r_total_vram = sum(_number(g.get("vram_gib")) for g in gpus)
-    my_total_vram = probe.profile.total_vram_gib or (sum(g.vram_mib for g in hw.gpus) / 1024.0)
+    local_cards = [main_gpu] if hw.gpus and r_mode == "single" else hw.gpus
+    my_total_vram = sum(g.vram_mib for g in local_cards) / 1024.0
     if r_total_vram > 0 and my_total_vram > 0:
         score += 15.0 * (min(my_total_vram, r_total_vram) / max(my_total_vram, r_total_vram))
-    if r_ngpu == len(hw.gpus):
+    if r_ngpu == len(local_cards):
         score += 10.0
-    elif r_ngpu == 1 and len(hw.gpus) > 1:
+    elif r_ngpu == 1 and len(local_cards) > 1:
         score += 4.0
 
     # Quant match

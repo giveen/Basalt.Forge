@@ -390,9 +390,9 @@ impl Forge {
                 .w_full(),
             );
         } else if form.isolate == "gpu" {
-            options = options.child(label("Requires Auto GPU mode and peer support for this pack. Forge reverses the order only if one GPU fits and both trials are stable. Each load uses the same settings and defaults to three passes. Peer must beat one GPU by more than 3% in both orders.", 12., MUTED).w_full());
+            options = options.child(label("Forge uses Auto GPU mode for this comparison. Choose No comparison to restore your GPU settings. Peer must beat one GPU by more than 3% in both orders.", 12., MUTED).w_full());
         } else if !form.isolate.is_empty() {
-            options = options.child(label("Both trials use the same context and workload. The default is three passes. Clear pins for the setting being compared.",12.,MUTED).w_full());
+            options = options.child(label("Forge sets drafting automatically for this comparison. Choose No comparison to restore your drafting setting. Both trials use the same context and workload.",12.,MUTED).w_full());
         }
         if form.saved_comparison() && form.isolate.is_empty() {
             options = options
@@ -424,6 +424,16 @@ impl Forge {
     }
     fn gpu_modes(&self, cx: &Context<Self>) -> Div {
         let form = self.s.form.for_run(self.has_multiple_gpus(), false);
+        if form.isolate == "gpu" {
+            return col().child(
+                label(
+                    "Auto during One GPU vs peer. Choose No comparison to change GPU mode.",
+                    12.,
+                    MUTED,
+                )
+                .w_full(),
+            );
+        }
         let selected = form
             .pins
             .lines()
@@ -932,7 +942,7 @@ impl Forge {
                         .gap(px(6.))
                         .child(label("KV format", 12.5, SOFT))
                         .child(label(
-                            "Specific formats are fixed; Auto, Near lossless, and Any let Forge choose.",
+                            "Auto prefers int8 and nvfp4. Choose Near lossless to avoid nvfp4, or pick a format to keep it fixed.",
                             11.5,
                             MUTED,
                         ))
@@ -1411,7 +1421,11 @@ impl Forge {
         if form.pins.trim() != s.form.pins.trim() {
             summary = summary.child(
                 label(
-                    "Incompatible GPU pins are inactive for this hardware or goal.",
+                    match form.isolate.as_str() {
+                        "gpu" => "One GPU vs peer temporarily uses Auto GPU mode.",
+                        "spec" => "Drafting on vs off temporarily uses automatic drafting.",
+                        _ => "Incompatible GPU settings are inactive for this hardware or goal.",
+                    },
                     12.,
                     AMBER,
                 )

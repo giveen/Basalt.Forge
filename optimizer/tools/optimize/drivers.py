@@ -232,7 +232,7 @@ def run_bench_trial(
     info = doc.get("engine_info")
     if not isinstance(info, dict):
         info = {}
-    metrics: dict[str, float | int] = {}
+    metrics: dict[str, Any] = {}
     for key in ("spill_bytes", "spill_experts", "ram_experts_mib"):
         value = str(info.get(key, ""))
         if value.isascii() and value.isdigit():
@@ -284,6 +284,7 @@ def run_bench_trial(
             m_depth = re.search(r"(\d+)", test)
             depth = int(m_depth.group(1)) if m_depth else 0
             pp_by_depth.setdefault(depth, []).append({
+                "repetition": rep,
                 "tps": float(r.get("engine_tok_s", 0.0) or 0.0),
                 "tokens": float(r.get("prompt_tokens", 0.0) or 0.0),
                 "wall_s": float(r.get("wall_s", 0.0) or 0.0),
@@ -336,6 +337,16 @@ def run_bench_trial(
             anomalies.append(f"Missing {reps - len(samples)} of {reps} prefill measurements at {depth:,} tokens.")
         if rejected:
             anomalies.append(f"Rejected {rejected} prefill measurements at {depth:,} tokens.")
+        # A noisy-decode retry starts a new engine. Its first pass is cold again.
+        initial = [s for s in samples if s["repetition"] <= reps - additional]
+        if (len(initial) > 1 and not rejected
+                and sorted(s["repetition"] for s in initial) == list(range(1, reps - additional + 1))):
+            first, *warm = sorted(initial, key=lambda s: s["repetition"])
+            metrics.setdefault("first_pp_by_depth", {})[str(depth)] = round(first["tps"], 2)
+            metrics.setdefault("repeat_pp_by_depth", {})[str(depth)] = round(statistics.median(s["tps"] for s in warm), 2)
+            if len(warm) > 1 and not additional:
+                accepted = [s["tps"] for s in warm]
+                spread = _spread_pct(accepted, statistics.median(accepted))
         if spread > 15:
             rates = ", ".join(f"{rate:,.1f}" for rate in accepted)
             anomalies.append(f"Prefill at {depth:,} tokens varied by {spread:.1f}% across passes ({rates} t/s).")

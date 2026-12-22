@@ -84,6 +84,7 @@ USE_CASES: dict[str, UseCaseSpec] = {
 
 KV_QUALITY_ORDER = ("f32", "fp16", "int8", "fp8", "k8v5", "k8v4", "nvfp4", "q4_0")
 LOSSY_KV = {"nvfp4", "k8v4", "q4_0"}
+PREFERRED_KV = ("int8", "nvfp4")
 
 
 @dataclass
@@ -161,7 +162,7 @@ def _filter_kv_levels(
             has_more = any(int((largest.get(k) or {}).get("starts", 0) or 0) > best_nl_starts for k in no_f32 if k in LOSSY_KV)
             if has_more or (use_case_name in ("agents", "multi-user") and model_max >= 524288):
                 return no_f32
-        return near_lossless
+        return [k for k in no_f32 if k in near_lossless or k == "nvfp4"]
 
     if min_kv != "any":
         if min_kv in KV_QUALITY_ORDER:
@@ -171,8 +172,9 @@ def _filter_kv_levels(
                 supported = filtered
         else:
             near_lossless = [k for k in supported if k not in LOSSY_KV and k != "f32"]
-            if near_lossless:
-                supported = near_lossless
+            supported = near_lossless or [k for k in supported if k == "f32"]
+            if not supported:
+                raise ValueError("This pack has no near-lossless KV format. Choose Auto or another format.")
     return supported
 
 
@@ -277,7 +279,10 @@ def build_factor_space(
 
     # 2. KV cache format
     kv_levels = _filter_kv_levels(probe, min_kv, include_experimental, use_case_name=use_case.name, model_max=model_max)
-    if len(kv_levels) > 1:
+    # Two-level designs sample the default and its nearest neighbor.
+    if len(kv_levels) > 2 and all(k in kv_levels for k in PREFERRED_KV):
+        kv_levels = [*PREFERRED_KV, *(k for k in kv_levels if k not in PREFERRED_KV)]
+    if len(kv_levels) > 1 or kv_levels[0] in PREFERRED_KV or min_kv == "near-lossless":
         factors.append(Factor("kv", kv_levels, footprint_relevant=True, description="KV cache precision"))
 
     # 3. Context capacity
@@ -324,7 +329,7 @@ def build_factor_space(
             spec_levels = [4, 6]
         if default_spec > 0 and default_spec not in spec_levels:
             spec_levels.insert(0, default_spec)
-        if probe.pack.has_drafter and default_spec > 1:
+        if (pins or {}).get("spec") == 0 and default_spec > 0:
             spec_levels.append(0)
         if probe.gpu_plan.get("spec") == 0:
             spec_levels.insert(0, 0)
@@ -762,6 +767,36 @@ def config_key(cfg: dict[str, Any]) -> str:
     return hashlib.sha1(json.dumps(cfg, sort_keys=True).encode("utf-8")).hexdigest()[:12]
 
 
+def capacity_kv(largest, levels, target, preferred):
+    """Prefer usable context, then GPU residency, then INT8 and NVFP4."""
+    def rank(kv):
+        limits = largest.get(kv) or {}
+        usable = min(target, int(limits.get("starts") or 0))
+        resident = usable > 0 and int(limits.get("fits") or 0) >= usable
+        return usable, resident, kv == "int8", kv == "nvfp4", kv not in LOSSY_KV, kv == preferred
+
+    return max(levels, key=rank)
+
+
+def prefer_resident_kv(cfg, probe, levels, fit):
+    """Compare exact plans at the same context when a preferred KV spills."""
+    if fit is None or cfg.get("kv") not in PREFERRED_KV or not all(k in levels for k in PREFERRED_KV):
+        return cfg
+    ctx = cfg.get("max_context", 0)
+    if not ctx or ctx <= context_limits(probe, cfg).get("fits", ctx):
+        return cfg
+    other = dict(cfg, kv="nvfp4" if cfg["kv"] == "int8" else "int8")
+    if context_limits(probe, other).get("starts", 0) < ctx:
+        return cfg
+    current = fit.check(cfg)
+    if not current.ok or current.experts_on_gpu_share in (None, 1.0):
+        return cfg
+    alt = fit.check(other)
+    if alt.ok and alt.experts_on_gpu_share is not None and alt.experts_on_gpu_share > current.experts_on_gpu_share:
+        return other
+    return cfg
+
+
 def recommend_instant_config(
     probe: ProbeResult,
     baseline: BaselineSummary,
@@ -771,6 +806,7 @@ def recommend_instant_config(
     parallel_override: int | None = None,
     min_kv: str = "auto",
     fit_cache: FitCache | None = None,
+    pins: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Derive a safe, hardware-tailored config from probe + baseline with optional FitCache validation."""
     prof = probe.profile
@@ -791,19 +827,23 @@ def recommend_instant_config(
         elif verdict == "ram" and "peer" in probe.valid_modes:
             topo = "peer"
 
-    # KV: pick near-lossless by default, or compact on tight VRAM / high-ctx concurrent server
+    # Use the selected layout's limits before sizing the context.
+    pins = pins or {}
+    topo = pins.get("gpu_topology", topo)
     largest = get_largest_context(mode_plan(probe, topo))
     kv_levels = _filter_kv_levels(probe, min_kv, False, use_case_name=use_case.name, model_max=model_max)
     kv = baseline.recommended_kv if baseline.recommended_kv in kv_levels else (kv_levels[0] if kv_levels else "fp16")
-    if prof.vram_tier in ("tight", "mid") and "int8" in kv_levels:
-        kv = "int8"
+    if "kv" in pins:
+        kv = pins["kv"]
     elif use_case.name == "max-context":
-        kv = max(kv_levels, key=lambda k: int((largest.get(k) or {}).get("starts", 0) or 0))
-    elif use_case.driver == "server" and model_max >= 524288:
-        for pref in ("nvfp4", "int8", "fp8"):
-            if pref in kv_levels:
-                kv = pref
-                break
+        kv = capacity_kv(largest, kv_levels, pins.get("max_context", model_max), kv)
+    else:
+        preferred = [k for k in PREFERRED_KV if k in kv_levels and (largest.get(k) or {}).get("starts") != 0]
+        if preferred:
+            if use_case.driver == "server" or "max_context" in pins:
+                kv = capacity_kv(largest, preferred, pins.get("max_context", model_max), preferred[0])
+            else:
+                kv = preferred[0]
 
     kv_starts = int((largest.get(kv) or {}).get("starts", 0) or model_max)
     target_ctx = min(model_max, kv_starts)
@@ -860,20 +900,25 @@ def recommend_instant_config(
             cfg["vram_reserve_mib"] = 512 if probe.hardware.os_name in ("Windows", "WSL2") else 256
         else:
             cfg["vram_reserve_mib"] = 500
+    cfg.update(pins)
     if fit_cache is not None:
+        if "kv" not in pins:
+            cfg = prefer_resident_kv(cfg, probe, kv_levels, fit_cache)
         verdict = fit_cache.check(cfg)
         if not verdict.ok:
             why = verdict.why or "fit pruner rejected config"
             fitted = False
-            compact_order = [k for k in ("int8", "fp8", "nvfp4", "k8v4") if k in kv_levels and k != cfg["kv"]]
-            for alt_kv in compact_order:
+            alternatives = () if "kv" in pins else (*PREFERRED_KV, "fp8", "k8v4")
+            for alt_kv in alternatives:
+                if alt_kv not in kv_levels or alt_kv == cfg["kv"]:
+                    continue
                 cand = dict(cfg)
                 cand["kv"] = alt_kv
                 if fit_cache.check(cand).ok:
                     cfg = cand
                     fitted = True
                     break
-            if not fitted:
+            if not fitted and "max_context" not in pins:
                 ctx_try = int(cfg["max_context"])
                 while ctx_try > use_case.ctx_floor:
                     ctx_try = max(use_case.ctx_floor, ((ctx_try // 2) // 1024) * 1024)
