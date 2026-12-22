@@ -26,7 +26,7 @@ jobs:
             run_id=$(jq -r --arg sha "$GITHUB_SHA" '
               [.workflow_runs[] | select(
                 .head_sha == $sha and .head_branch == "main" and
-                .event == "push" and .conclusion == "success"
+                (.event == "push" or .event == "workflow_dispatch") and .conclusion == "success"
               )] | first | .id // empty' <<< "$runs")
             if [[ -n "$run_id" ]]; then
               echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
@@ -34,7 +34,7 @@ jobs:
             fi
             if jq -e --arg sha "$GITHUB_SHA" '
               any(.workflow_runs[]; .head_sha == $sha and
-                .head_branch == "main" and .event == "push" and
+                .head_branch == "main" and (.event == "push" or .event == "workflow_dispatch") and
                 .status == "completed" and .conclusion != "success")' <<< "$runs" > /dev/null; then
               echo "Main CI failed for $GITHUB_SHA" >&2
               exit 1
@@ -67,4 +67,5 @@ jobs:
         with:
           name: Basalt-Forge-${{ github.ref_name }}-release
           path: dist/*
+          retention-days: 3
           if-no-files-found: error

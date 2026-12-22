@@ -3,7 +3,22 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: &docs
+      - 'docs/**'
+      - '*.md'
   pull_request:
+    paths-ignore: *docs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: forge-ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RELEASE_BUILD: ${{ github.ref == 'refs/heads/main' }}
 
 jobs:
   rust:
@@ -12,14 +27,19 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: &runner >-
+      ${{ startsWith(matrix.os, 'ubuntu') &&
+          (github.ref == 'refs/heads/main' ||
+           (github.event.pull_request.head.repo.full_name == github.repository &&
+            github.event.pull_request.user.login == github.repository_owner)) &&
+          vars.FORGE_LINUX_RUNNER || matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential libxcb1-dev libxkbcommon-dev libxkbcommon-x11-0 squashfs-tools xvfb xdotool mesa-vulkan-drivers
@@ -33,6 +53,7 @@ jobs:
       - name: Run Rust tests
         run: cargo test
       - name: Build release binary
+        if: runner.os == 'Linux' || env.RELEASE_BUILD == 'true'
         run: cargo build --release --locked
       - name: Package Linux AppImage
         if: runner.os == 'Linux'
@@ -49,7 +70,7 @@ jobs:
             xdotool windowkill "$window"
           '
       - name: Open the Windows setup window
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && env.RELEASE_BUILD == 'true'
         shell: pwsh
         run: |
           $app = Start-Process -FilePath target/release/basalt-forge.exe -PassThru
@@ -73,14 +94,17 @@ jobs:
             if (!$app.HasExited) { Stop-Process -Id $app.Id }
           }
       - uses: actions/upload-artifact@v4
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && env.RELEASE_BUILD == 'true'
         with:
           name: Basalt-Forge-Linux-x64-portable
           path: target/release/basalt-forge
+          retention-days: 3
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
+        if: env.RELEASE_BUILD == 'true'
         with:
           name: Basalt-Forge-${{ runner.os }}-x64
+          retention-days: 3
           if-no-files-found: error
           path: ${{ runner.os == 'Linux' && 'target/Basalt-Forge-x86_64.AppImage' || 'target/release/basalt-forge.exe' }}
 
@@ -89,7 +113,7 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: *runner
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
