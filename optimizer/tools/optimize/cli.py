@@ -43,6 +43,7 @@ from .factors import (
     config_to_basalt_config,
     config_to_engine_flags,
     config_to_server_flags,
+    memory_context,
     prefer_direct,
     prefer_resident_kv,
     recommend_instant_config,
@@ -1019,6 +1020,8 @@ def _execute(ap, a):
             "candidates": preview_candidates,
             "factors": factor_plan,
         }
+        if uc.name == "max-context":
+            plan_doc["memory_context"] = memory_context(probe, anchor, factors, pins, a.max_ctx, fit_cache)
         if device is None:
             plan_doc["placement_support"] = support
         if a.isolate == "gpu":
@@ -1035,6 +1038,12 @@ def _execute(ap, a):
             print(json.dumps(plan_doc, indent=2))
         else:
             print(f"basalt-optimize (plan only, pass --run to execute)")
+            if estimate := plan_doc.get("memory_context"):
+                if "tokens" in estimate:
+                    print(f"Estimated without SSD spill: {estimate['tokens']:,} tokens, "
+                          f"{estimate['kv']} KV, {estimate['gpu_topology']} GPU mode.")
+                else:
+                    print("No SSD-free estimate. " + estimate["reason"])
             if plan_doc.get("placement_check"):
                 print(plan_doc["placement_check"])
             src_lbl = f" ({probe.pack.context_source})" if probe.pack.context_source else ""

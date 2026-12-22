@@ -215,6 +215,7 @@ pub struct ActiveRun {
 
 #[derive(Clone, Debug)]
 pub struct VerifyState {
+    pub extended: bool,
     pub serial: u64,
     pub running: bool,
     pub report: Option<VerifyReport>,

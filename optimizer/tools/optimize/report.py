@@ -412,7 +412,7 @@ def describe_selection(best, probe, baseline, reason):
     if best.get("community_target_met"):
         reason = "Native context reached at least 85% of matching community conversation and 16K prefill speeds. " + reason
     confidence = "Medium"
-    if best.get("warmup_note"):
+    if best.get("warmup_note") and not best.get("waves"):
         reason += " " + best["warmup_note"]
     if placement:
         memory_note = " ".join(filter(None, [memory_note, *placement]))
@@ -444,8 +444,6 @@ def describe_selection(best, probe, baseline, reason):
     if best.get("use_case") == "multi-user":
         reason += f" Context is per conversation ({selected:,} tokens). Concurrent requests share memory."
     spec = f" · spec={cfg['spec']}" if "spec" in cfg else ""
-    if best.get("waves"):
-        reason += f" Forge compared median total throughput across {best['valid_reps']} batches, excluding replay."
     vision = f" · Vision {cfg.get('vision', 'off')}" if probe.pack.has_vision or cfg.get("vision") else ""
     return dict(reason=f"{best['trial_id']} · {topology} GPU · {cfg.get('kv', 'default')} KV{spec}{vision}. {reason}",
                 reference=best.get("reference"), trial_id=best["trial_id"],

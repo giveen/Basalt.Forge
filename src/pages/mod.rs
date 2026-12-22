@@ -473,6 +473,8 @@ impl Forge {
             .w_full()
             .gap(px(10.))
             .child(label(format!("{action_name}?"), 18., FG).font_family("BasaltSemibold"))
+            .when(verify == Some(true), |d| d.child(label(
+                "Tests sustained conversations and fixed answers. Vision profiles include an image. Forge saves the pass date without changing the ranking.", 13., SOFT).w_full()))
             .when(verify.is_none(), |d| d.child(label(
                 format!(
                     "{model} · {} · {} · {}",

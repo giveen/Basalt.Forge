@@ -59,6 +59,16 @@ pub struct VerifyReport {
 }
 
 impl VerifyReport {
+    pub fn passed_extended(&self) -> bool {
+        !self.quality.is_empty()
+            && !self.service.is_empty()
+            && !self.needs_review()
+            && self
+                .service
+                .iter()
+                .all(|s| s.attempted > 0 && s.within_targets == s.attempted)
+    }
+
     pub fn needs_review(&self) -> bool {
         self.quality
             .iter()
@@ -191,8 +201,10 @@ mod tests {
         let mut report = parse_output(json, "", Some(0)).unwrap();
         assert!(report.needs_review());
         report.service[0].within_targets = 8;
+        assert!(report.passed_extended());
         assert!(!report.needs_review());
         report.quality[0].status = "unavailable".into();
+        assert!(!report.passed_extended());
         assert!(report.needs_review());
         report.quality[0].status = "passed".into();
         report.quality[0].baseline = Some("failed".into());

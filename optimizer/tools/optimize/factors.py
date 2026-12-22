@@ -114,6 +114,7 @@ class FitVerdict:
     experts_on_gpu_share: float | None = None
     host_ram_mib: int = 0
     placements: tuple = ()
+    memory: dict | None = None
 
 
 def _flag_supported_for_arch(flag_name: str, probe: ProbeResult) -> bool:
@@ -935,6 +936,69 @@ def recommend_instant_config(
     return cfg
 
 
+def memory_context(probe, anchor, factors, pins, cap, fit):
+    """Estimate the largest single-session window without disk-backed weights."""
+    if fit is None:
+        return {"reason": "Enable fit checks to estimate capacity."}
+    if pins.get("ple_io") == "direct":
+        return {"reason": "Direct table reads use disk. Remove the ple_io pin to check RAM capacity."}
+    choices = {f.name: f.levels for f in factors}
+    def options(name, default):
+        if name in pins:
+            return [pins[name]]
+        preferred = anchor.get(name, default)
+        return sorted(choices.get(name, [preferred]), key=lambda value: value != preferred)
+
+    ceiling = resolve_model_max_context(probe, cap)
+    if "max_context" in pins:
+        ceiling = min(ceiling, int(pins["max_context"]))
+    best = {}
+    reason = probe.gpu_plan.get("memory_reason") or "Basalt could not confirm a window within available GPU and system memory."
+    for mode in options("gpu_topology", "single"):
+        plan = mode_plan(probe, mode)
+        limits = get_largest_context(plan)
+        default_kv = (plan.get("memory") or {}).get("kv") or (plan.get("kv") or {}).get("default")
+        for kv in options("kv", default_kv):
+            top = min(ceiling, int((limits.get(kv) or {}).get("starts") or 0))
+            if top <= best.get("tokens", 0) or ("max_context" in pins and top != int(pins["max_context"])):
+                continue
+            cfg = dict(anchor, **pins)
+            cfg.update(gpu_topology=mode, kv=kv)
+            if probe.pack.has_ple:
+                cfg["ple_io"] = "ram"
+            reserve = int(cfg.get("ram_reserve_mib", _pack_reserve(probe) or 2048)) * 1024**2
+            # Test the model/cap boundary first, then search in 1,024-token steps.
+            low, high, target = best.get("tokens", 0) // 1024, (top - 1) // 1024, top
+            while target > best.get("tokens", 0):
+                verdict = fit.check(dict(cfg, max_context=target))
+                mem = verdict.memory or {}
+                host = mem.get("host") or {}
+                needed, available = host.get("total"), host.get("available")
+                if verdict.verdict in ("unknown", "error"):
+                    break
+                if verdict.ok and (mem.get("context") != target or mem.get("kv") != kv
+                                   or type(needed) is not int or type(available) is not int
+                                   or needed < 0 or available <= 0):
+                    break
+                if probe.hardware.ram_available_mib and available:
+                    available = min(available, probe.hardware.ram_available_mib * 1024**2)
+                if (verdict.ok and verdict.verdict in ("fits", "ram") and needed + reserve <= available
+                        and (not probe.pack.has_ple or host.get("ple_mode") == "ram")
+                        and host.get("ple_mode") != "direct" and not mem.get("spill_bytes")
+                        and not mem.get("spill") and not host.get("spill_bytes")):
+                    best = dict(tokens=target, kv=kv, gpu_topology=mode, host_mib=math.ceil(needed / 1024**2),
+                                reserve_mib=reserve // 1024**2, ple_io=cfg.get("ple_io"))
+                    low = target // 1024
+                else:
+                    high = min(high, (target - 1) // 1024)
+                if low >= high or "max_context" in pins:
+                    break
+                target = ((low + high + 1) // 2) * 1024
+            if best.get("tokens") == ceiling:
+                return best
+    return best or {"reason": reason}
+
+
 class FitCache:
     """Memoized --gpu-plan fit pruner keyed by exact emitted footprint flags."""
 
@@ -1018,6 +1082,7 @@ class FitCache:
         host_mib = int((mem.get("host") or {}).get("total", 0) or 0) // (1024 * 1024)
         return FitVerdict(
             ok=(verdict_str != "no"),
+            memory=mem,
             verdict=verdict_str,
             why=why,
             free_vram_min_mib=free_min,
