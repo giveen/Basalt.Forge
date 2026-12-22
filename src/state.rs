@@ -24,6 +24,15 @@ pub enum Page {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResultTab {
+    Summary,
+    Performance,
+    Memory,
+    Trials,
+    Diagnostics,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HardwareTab {
     Overview,
     MultiGpu,
@@ -231,11 +240,9 @@ pub struct ActiveRun {
 
 #[derive(Clone, Debug)]
 pub struct VerifyState {
+    pub environment: crate::checks::Environment,
     pub extended: bool,
     pub serial: u64,
-    pub running: bool,
-    pub report: Option<VerifyReport>,
-    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -310,6 +317,7 @@ pub struct ForgeState {
     pub history_offset: usize,
     pub active_run: Option<ActiveRun>,
     pub result: Option<ResultData>,
+    pub result_tab: ResultTab,
     pub selected_trial: Option<(String, Value)>,
     pub verify: Option<VerifyState>,
     pub verify_serial: u64,
@@ -391,6 +399,7 @@ impl Default for ForgeState {
             history_offset: 0,
             active_run: None,
             result: None,
+            result_tab: ResultTab::Summary,
             selected_trial: None,
             verify: None,
             verify_serial: 0,

@@ -51,6 +51,7 @@ pub struct ResultData {
     pub config: Value,
     pub config_path: Option<PathBuf>,
     pub extended_pass: Option<String>,
+    pub checks: crate::checks::Evidence,
     pub report_path: Option<PathBuf>,
     pub log_path: Option<PathBuf>,
     pub log_tail: String,
@@ -154,34 +155,6 @@ fn profile_version(path: &Path) -> Option<Value> {
         meta.len(),
         modified
     ]))
-}
-
-impl ResultData {
-    pub fn record_extended(&mut self, passed: bool) -> anyhow::Result<()> {
-        let dir = self
-            .log_path
-            .as_deref()
-            .and_then(Path::parent)
-            .ok_or_else(|| anyhow::anyhow!("Missing run folder"))?;
-        let path = self
-            .config_path
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("Missing profile"))?;
-        self.extended_pass = None;
-        let version =
-            profile_version(path).ok_or_else(|| anyhow::anyhow!("Profile unavailable"))?;
-        anyhow::ensure!(
-            self.config.is_object() && read_json(path) == self.config,
-            "Profile changed. Reopen the run and check again."
-        );
-        let date = passed.then(|| chrono::Local::now().format("%Y-%m-%d").to_string());
-        write_json_atomic(
-            &dir.join("extended-check.json"),
-            &serde_json::json!({"profile":version, "passed":date}),
-        )?;
-        self.extended_pass = date;
-        Ok(())
-    }
 }
 
 pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
@@ -336,6 +309,7 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
         config,
         config_path,
         extended_pass,
+        checks: crate::checks::Evidence::load(&dir),
         report_path,
         log_path,
         log_tail,
@@ -511,20 +485,125 @@ mod tests {
     }
 
     #[test]
+    fn profile_checks_survive_reopening_and_track_environment_changes() {
+        use crate::checks::{Check, Environment};
+        let temp = Temp::new("verification");
+        let dir = temp.path();
+        let model = dir.join("model.basalt");
+        let engine = crate::install::bin_path(dir, "basalt");
+        fs::create_dir_all(engine.parent().unwrap()).unwrap();
+        fs::write(&engine, "engine").unwrap();
+        fs::write(&model, "weights").unwrap();
+        write_json_atomic(&dir.join("forge-request.json"), &request(dir, dir, &model)).unwrap();
+        let config = dir.join("basalt_config.json");
+        write_json_atomic(
+            &config,
+            &json!({"models":[{"model":"model.basalt","gpu":"0"}]}),
+        )
+        .unwrap();
+        let mut res = load_result(dir, None);
+        let mut scan = crate::install::InstallReport {
+            root: dir.into(),
+            valid: true,
+            engine_version: "v1".into(),
+            hardware: json!({"driver":{"name":"550"},"gpus":[{"name":"GPU","board":"PCI 01","vram_mib":8192,"free_vram_mib":5000}]}),
+            ..Default::default()
+        };
+        let env = Environment::capture(&res, Some(&scan)).unwrap();
+        let check = Check {
+            date:"2026-01-02".into(),environment:env.clone(),error:None,
+            report:Some(serde_json::from_value(json!({
+                "prompts":[{"name":"Code","tokens":50}],
+                "quality":[{"name":"Retrieval","status":"passed"}],
+                "service":[{"concurrency":2,"elapsed_s":10.5,"attempted":8,"failed":0,"unstarted":0,
+                "followups":4,"within_targets":8,"ttft_target_s":2,"latency_target_s":10,
+                "goodput_rps":3.2,"aggregate_tps":120,"worst_tps":43}]
+            })).unwrap())
+        };
+        res.save_check(check.clone(), true).unwrap();
+        let mut basic = check.clone();
+        basic.report.as_mut().unwrap().quality.clear();
+        basic.report.as_mut().unwrap().service.clear();
+        res.save_check(basic, false).unwrap();
+        let mut res = load_result(dir, None);
+        let basic = res.checks.basic.as_ref().unwrap();
+        assert!(basic.passed(false));
+        assert!(!basic.passed(true));
+        assert_eq!(basic.report.as_ref().unwrap().prompts[0].tokens, 50);
+        let extended = res.checks.extended.as_ref().unwrap();
+        assert!(extended.passed(true));
+        scan.hardware["gpus"][0]["free_vram_mib"] = json!(200);
+        scan.hardware["gpus"][0]["pcie"] = json!("Gen 1");
+        assert!(
+            extended
+                .environment
+                .changes(Some(&Environment::capture(&res, Some(&scan)).unwrap()))
+                .is_empty()
+        );
+        scan.hardware["gpus"][0]["board"] = json!("PCI 02");
+        scan.hardware["driver"]["name"] = json!("555");
+        scan.engine_version = "v2".into();
+        let mut now = Environment::capture(&res, Some(&scan)).unwrap();
+        now.optimizer = "future".into();
+        let optimizer_change = format!("Forge optimizer ({} → future)", env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            env.changes(Some(&now)),
+            [
+                "Basalt engine (v1 → v2)",
+                optimizer_change.as_str(),
+                "driver (550 → 555)",
+                "GPU configuration"
+            ]
+        );
+        assert!(
+            !env.changes(Some(&Environment::capture(&res, None).unwrap()))
+                .is_empty()
+        );
+        fs::write(&model, "new weights").unwrap();
+        write_json_atomic(
+            &config,
+            &json!({"models":[{"model":"model.basalt","gpu":"1"}]}),
+        )
+        .unwrap();
+        assert!(Environment::capture(&res, Some(&scan)).is_err());
+        let mut reopened = load_result(dir, None);
+        reopened.refresh_checks(Some(&scan));
+        let changes = env.changes(reopened.checks.current.as_ref());
+        assert!(
+            changes.iter().any(|s| s == "profile contents")
+                && changes.iter().any(|s| s == "model pack")
+        );
+        res.save_check(
+            Check {
+                error: Some("server failed".into()),
+                report: None,
+                ..check
+            },
+            true,
+        )
+        .unwrap();
+        let failed = load_result(dir, None).checks.extended.unwrap();
+        assert!(!failed.passed(true));
+        assert_eq!(failed.error.as_deref(), Some("server failed"));
+        fs::write(dir.join("verification-basic.json"), "bad").unwrap();
+        let damaged = load_result(dir, None).checks;
+        assert!(damaged.unreadable && damaged.extended.is_some() && damaged.basic.is_none());
+    }
+
+    #[test]
     fn extended_pass_tracks_the_checked_profile() {
         let temp = Temp::new("extended");
         let dir = temp.path();
         let path = dir.join("basalt_config.json");
         write_json_atomic(&path, &json!({"models":[{}]})).unwrap();
-        let mut result = load_result(dir, None);
-        result.record_extended(true).unwrap();
+        write_json_atomic(
+            &dir.join("extended-check.json"),
+            &json!({"profile":profile_version(&path),"passed":"2026-01-01"}),
+        )
+        .unwrap();
         assert!(load_result(dir, None).extended_pass.is_some());
-        result.record_extended(false).unwrap();
-        assert!(load_result(dir, None).extended_pass.is_none());
-        result.record_extended(true).unwrap();
         write_json_atomic(&path, &json!({"models":[{"gpu":"1"}]})).unwrap();
         assert!(load_result(dir, None).extended_pass.is_none());
-        assert!(result.record_extended(true).is_err());
     }
 
     #[test]

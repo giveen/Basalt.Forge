@@ -191,7 +191,13 @@ On a result, trial rows with warnings or an unstable measurement show **Rerun tr
 
 Open **Show technical details** to inspect the saved configuration. For measured profiles, **Open report** opens the standalone HTML report. Select a trial to see its settings, warnings and individual measurements.
 
-Select **Verify profile** to start `basalt serve --config <profile>` and send short code, prose and chat prompts with reasoning off. Profiles with vision enabled also receive a small PNG. Forge checks that responses stream and shows time to first token and decode speed for each prompt. Decode speed counts tokens after the first. Use **Extended check** for sustained conversations and fixed answers. Forge saves the pass date in `extended-check.json` in the run folder. It appears on the Performance card while the profile is unchanged. A later completed extended check that misses a target clears the pass. Verification does not affect ranking.
+Select **Verify profile** to start `basalt serve --config <profile>` and send short code, prose and chat prompts with reasoning off. Profiles with vision enabled also receive a small PNG. Forge checks that responses stream and shows time to first token and decode speed for each prompt. Decode speed counts tokens after the first. Use **Extended check** for sustained conversations and fixed answers.
+
+**Summary** shows the saved settings, launch actions and check status. **Performance** explains the measured picks and confidence. **Memory** shows placement and context estimates. **Trials** lists individual measurements. **Diagnostics** contains verification details and optimizer output. Instant profiles and previews skip Performance and Trials.
+
+Forge saves the latest result of each check separately in `verification-basic.json` and `verification-extended.json` in the run folder, including timings, failures and the environment. Checks never change the ranking. A pass from an older `extended-check.json` is shown as historical.
+
+Reopening a run compares the profile SHA-256, model and engine file identities (path, size and modification time), Forge version, and the latest installation scan’s engine version, driver and ordered GPU configuration. Free VRAM and current PCIe speed fluctuate and are ignored. After hardware or driver changes, use **Hardware → Rescan** and verify the profile again. An incomplete scan cannot confirm a previous pass.
 
 In **Profiles & runs**, select a model, then choose a variant if more than one pack is available. Forge groups recognizable model names and sizes for browsing. For example, Qwen4-35B-A3B has separate MXFP8 and Unbound-NVFP4 variants. Check the full pack path above the runs to distinguish copies in different folders. Each path keeps its own history, newest first. Use **Older** and **Newer** to browse five runs at a time.
 

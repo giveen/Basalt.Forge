@@ -476,7 +476,7 @@ impl Forge {
             .gap(px(10.))
             .child(label(format!("{action_name}?"), 18., FG).font_family("BasaltSemibold"))
             .when(verify == Some(true), |d| d.child(label(
-                "Tests sustained conversations and fixed answers. Vision profiles include an image. Forge saves the pass date without changing the ranking.", 13., SOFT).w_full()))
+                "Tests sustained conversations and fixed answers. Vision profiles include an image. Forge saves the results without changing the ranking.", 13., SOFT).w_full()))
             .when(verify.is_none(), |d| d.child(label(
                 format!(
                     "{model} · {} · {} · {}",
@@ -539,7 +539,7 @@ impl Forge {
     fn stop_and_close_view(&self, cx: &Context<Self>) -> Div {
         let (title, body) = match self.s.active_run.as_ref() {
             Some(run) => ("A run is in progress", stop_message(run.request.mode, true)),
-            None if self.s.verify.as_ref().is_some_and(|v| v.running) => (
+            None if self.s.verify.is_some() => (
                 "A profile check is in progress",
                 "Stop the profile check and close Forge?",
             ),
@@ -588,8 +588,7 @@ impl Forge {
                             "stop-and-close-confirm",
                             danger_button(
                                 match (
-                                    self.s.active_run.is_some()
-                                        || self.s.verify.as_ref().is_some_and(|v| v.running),
+                                    self.s.active_run.is_some() || self.s.verify.is_some(),
                                     dirty,
                                 ) {
                                     (true, true) => "Stop, discard and close",

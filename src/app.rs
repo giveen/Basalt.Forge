@@ -671,18 +671,24 @@ impl Forge {
                 return;
             }
         };
+        let environment = match crate::checks::Environment::capture(res, self.s.report.as_ref()) {
+            Ok(env) => env,
+            Err(e) => {
+                self.notice(format!("Cannot verify profile. {e}"), true);
+                return;
+            }
+        };
         let totals_cleanup: Vec<_> = verify::totals_files(&config_path, &root)
             .into_iter()
             .filter(|path| !path.exists())
             .collect();
         self.s.verify_serial = self.s.verify_serial.wrapping_add(1);
         let serial = self.s.verify_serial;
+        self.s.result_tab = crate::state::ResultTab::Diagnostics;
         self.s.verify = Some(VerifyState {
+            environment,
             extended,
             serial,
-            running: true,
-            report: None,
-            error: None,
         });
         self.clear_notice();
         self.notice("Checking the saved profile…", false);
@@ -697,11 +703,7 @@ impl Forge {
         match process::spawn_streaming(&python, &args, &root, tx, None) {
             Ok(control) => self.verify_control = Some((request.id, control)),
             Err(error) => {
-                if let Some(state) = self.s.verify.as_mut() {
-                    state.running = false;
-                    state.error = Some(error);
-                }
-                cx.notify();
+                self.finish_check(Err(error), cx);
                 return;
             }
         }
@@ -774,6 +776,11 @@ impl Forge {
             self.s.guide_return = Some(self.s.page);
         }
         self.s.page = page;
+        if page == Page::Result
+            && let Some(res) = self.s.result.as_mut()
+        {
+            res.refresh_checks(self.s.report.as_ref());
+        }
         if page == Page::Optimize
             && !self.s.settings.root.is_empty()
             && self.s.models_root
@@ -940,6 +947,9 @@ impl Forge {
                         let valid = report.valid;
                         let root_string = report.root.to_string_lossy().into_owned();
                         self.s.report = Some(report);
+                        if let Some(res) = &mut self.s.result {
+                            res.refresh_checks(self.s.report.as_ref());
+                        }
                         self.s.placement = None;
                         if valid {
                             self.s.settings.root = root_string.clone();
@@ -961,6 +971,9 @@ impl Forge {
                     }
                     Err(e) => {
                         self.s.report = None;
+                        if let Some(res) = self.s.result.as_mut() {
+                            res.refresh_checks(None);
+                        }
                         self.s.install_error = Some(e);
                     }
                 }
@@ -1062,49 +1075,50 @@ impl Forge {
                     cx.notify();
                     return;
                 }
-                self.verify_control = None;
-                if let Some(verify) = self.s.verify.as_mut() {
-                    verify.running = false;
-                    match result {
-                        Ok(report) => {
-                            if verify.extended
-                                && let Some(res) = self.s.result.as_mut()
-                                && let Err(e) = res.record_extended(report.passed_extended())
-                            {
-                                verify.error = Some(format!("Could not save check status. {e}"));
-                            }
-                            verify.report = Some(report);
-                        }
-                        Err(e) => {
-                            verify.report = None;
-                            verify.error = Some(e);
-                        }
-                    }
-                }
-                let error = self
-                    .s
-                    .verify
-                    .as_ref()
-                    .and_then(|verify| verify.error.clone());
-                if let Some(error) = error {
-                    self.notice(format!("Profile check failed: {error}"), true);
-                } else if self
-                    .s
-                    .verify
-                    .as_ref()
-                    .and_then(|v| v.report.as_ref())
-                    .is_some_and(|r| r.needs_review())
-                {
-                    self.notice(
-                        "Check finished. Review the service targets and answer checks.",
-                        true,
-                    );
-                } else {
-                    self.notice("Profile check finished.", false);
-                }
-                cx.notify();
+                self.finish_check(result, cx);
             }
         }
+    }
+
+    fn finish_check(
+        &mut self,
+        result: Result<verify::VerifyReport, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.verify_control = None;
+        let (Some(verify), Some(res)) = (self.s.verify.take(), self.s.result.as_mut()) else {
+            return;
+        };
+        res.refresh_checks(self.s.report.as_ref());
+        let (report, mut error) = match result {
+            Ok(report) => (Some(report), None),
+            Err(error) => (None, Some(error)),
+        };
+        if res.checks.current.as_ref() != Some(&verify.environment) && error.is_none() {
+            error = Some("Profile or environment changed during verification. Reopen the run and check again.".into());
+        }
+        let check = crate::checks::Check {
+            date: chrono::Local::now()
+                .format("%Y-%m-%d %H:%M:%S %:z")
+                .to_string(),
+            environment: verify.environment,
+            report,
+            error,
+        };
+        let passed = check.passed(verify.extended);
+        let message = if let Some(error) = &check.error {
+            format!("Profile check failed: {error}")
+        } else if passed {
+            "Profile check finished.".into()
+        } else {
+            "Check finished. Review the service targets and answer checks.".into()
+        };
+        if let Err(e) = res.save_check(check, verify.extended) {
+            self.notice(format!("Could not save check results. {e}"), true);
+        } else {
+            self.notice(message, !passed);
+        }
+        cx.notify();
     }
 
     fn finish_run(
@@ -1290,7 +1304,10 @@ impl Forge {
             self.s.show_log = !matches!(updated.status.as_str(), "done" | "blocked");
             self.reset_verify();
             let run_dir = PathBuf::from(&updated.dir);
-            self.s.result = Some(artifacts::load_result(&run_dir, Some(updated)));
+            self.s.result_tab = crate::state::ResultTab::Summary;
+            let mut result = artifacts::load_result(&run_dir, Some(updated));
+            result.refresh_checks(self.s.report.as_ref());
+            self.s.result = Some(result);
         }
         cx.notify();
     }
@@ -1812,7 +1829,9 @@ impl Forge {
             return;
         };
         let dir = record.dir.clone();
-        let result = artifacts::load_result(Path::new(&dir), Some(record));
+        let mut result = artifacts::load_result(Path::new(&dir), Some(record));
+        result.refresh_checks(self.s.report.as_ref());
+        self.s.result_tab = crate::state::ResultTab::Summary;
         self.s.show_log = !matches!(result.status.as_str(), "done" | "blocked");
         self.s.show_settings_detail = false;
         self.s.selected_trial = None;

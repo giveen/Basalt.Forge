@@ -450,6 +450,9 @@ pub fn checked_run_folder(record: &RunRecord) -> Result<&Path> {
                             | "forge-output.log"
                             | "forge.log"
                             | "forge-result.json"
+                            | "extended-check.json"
+                            | "verification-basic.json"
+                            | "verification-extended.json"
                             | "basalt_config.json"
                             | "baseline.json"
                             | "probe.json"
@@ -656,6 +659,13 @@ mod tests {
     fn trash_requires_matching_request_and_only_forge_files() {
         let temp = Temp::new("folder-guard");
         let mut run = disposable_run(&temp);
+        for name in [
+            "extended-check.json",
+            "verification-basic.json",
+            "verification-extended.json",
+        ] {
+            fs::write(Path::new(&run.dir).join(name), "{}").unwrap();
+        }
         assert_eq!(checked_run_folder(&run).unwrap(), Path::new(&run.dir));
         let mut mismatched = run.clone();
         mismatched.created = "other".into();

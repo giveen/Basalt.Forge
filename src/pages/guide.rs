@@ -23,7 +23,7 @@ const GUIDE: &[Category] = &[
             Topic {
                 key: "Using a profile",
                 question: "How do I verify and use a saved profile?",
-                answer: "Open Profiles & runs, choose a completed run and copy its start command. Verify profile tries the saved settings on a local server. Check results stay on screen until you change runs. Stop other GPU workloads before testing.",
+                answer: "Open a profile in Profiles & runs. Stop competing GPU workloads and choose Verify profile for a short local test or Extended check for service and answer checks. Summary shows the latest result of each type. Diagnostics keeps the measurements. If the model, profile, software or GPUs change, rescan Hardware and check again. Copy command starts Basalt when you run it in a terminal.",
             },
         ],
     },

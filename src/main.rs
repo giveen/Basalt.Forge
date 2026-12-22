@@ -3,6 +3,7 @@
 mod app;
 mod artifacts;
 mod builtin_optimizer;
+mod checks;
 #[allow(dead_code)]
 mod input;
 mod install;

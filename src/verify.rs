@@ -1,7 +1,7 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PromptResult {
     pub name: String,
     #[serde(default)]
@@ -16,7 +16,7 @@ pub struct PromptResult {
     pub reasoning_tokens: u64,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ServiceResult {
     pub concurrency: u64,
     pub elapsed_s: f64,
@@ -35,7 +35,7 @@ pub struct ServiceResult {
     pub median_latency_ms: Option<f64>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct QualityResult {
     pub name: String,
     pub status: String,
@@ -44,7 +44,7 @@ pub struct QualityResult {
     pub reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct VerifyReport {
     #[serde(default)]
     pub model: String,
