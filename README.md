@@ -122,11 +122,13 @@ For Auto and Single stream, default Quick measures conversation and prefill. Sel
 <details>
 <summary>GPU selection, memory, ports and expert settings</summary>
 
+In **Settings → Optimize**, turn on **Customize optimization**, **Expert settings** or both, then select **Save settings**. Both sections start hidden. Hiding a section keeps its current overrides. Optimize warns when hidden options differ from the defaults.
+
 **Customize optimization** groups performance targets, concurrency, hardware and memory, model features and comparisons. The available controls follow the selected goal, pack and depth. A hidden preference becomes available again when you return to a compatible configuration.
 
 **Expert settings** groups search limits, safety, pins, logging and measurement reuse. **Reset to defaults** restores the saved depth and preferences and clears other overrides. It keeps the current pack and goal.
 
-**Settings → Optimization defaults** stores the depth, logging, measurement reuse and RAM and VRAM reserves for new profiles. Leave a reserve blank for automatic selection. An explicit value in MiB becomes a pin. To specify the same setting in an expert pin or factor instead, clear the reserve field. Saved profiles and resumed runs keep their original settings.
+**Settings → Optimize → Optimization defaults** stores the depth, logging, measurement reuse and RAM and VRAM reserves for new profiles. Leave a reserve blank for automatic selection. An explicit value in MiB becomes a pin. To specify the same setting in an expert pin or factor instead, clear the reserve field. Saved profiles and resumed runs keep their original settings.
 
 **Saved profile port** applies to Instant and Optimize. Leave it blank to save 8080 when it is free, or a random free loopback port when it is not. The result page shows the saved port. Enter a port from 1 to 65535 to require it (`--serve-port N`). If that port is busy, Forge preserves the previous profile. A port can become occupied after saving. In that case append `--port N` to the Basalt start command. Trial and verification servers always use temporary ports.
 

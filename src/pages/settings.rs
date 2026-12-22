@@ -1,5 +1,6 @@
-use crate::app::Forge;
+use crate::app::{Forge, content_padding};
 use crate::picker::PickerMode;
+use crate::state::SettingsTab;
 use crate::theme::*;
 use gpui::prelude::*;
 use gpui::*;
@@ -139,7 +140,12 @@ impl Forge {
         };
         let header = self.page_header(
             "Settings",
-            "Installation, folders and defaults for new profiles.".into(),
+            if dirty {
+                "Unsaved changes. Save applies to all tabs."
+            } else {
+                "Choose what appears in Optimize and manage your Basalt setup."
+            }
+            .into(),
             Some(
                 row()
                     .gap(px(8.))
@@ -155,6 +161,47 @@ impl Forge {
                     .into_any_element(),
             ),
         );
+        let active = self.s.settings_tab;
+        let tabs = [
+            (SettingsTab::Optimize, "Optimize"),
+            (SettingsTab::Installation, "Installation"),
+            (SettingsTab::Folders, "Folders"),
+            (SettingsTab::About, "About"),
+        ];
+        let navigation = row()
+            .w_full()
+            .flex_wrap()
+            .gap(px(8.))
+            .children(tabs.into_iter().map(|(tab, name)| {
+                super::optimize::choice_chip(cx, name, name.into(), tab == active, move |ui, _| {
+                    ui.s.settings_tab = tab
+                })
+            }));
+        let (id, content) = match active {
+            SettingsTab::Optimize => ("settings-optimize", self.optimize_settings(cx)),
+            SettingsTab::Installation => ("settings-install", self.install_settings(cx)),
+            SettingsTab::Folders => ("settings-folders", self.folder_settings(cx)),
+            SettingsTab::About => ("settings-about", self.about_settings(cx)),
+        };
+        col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .items_center()
+            .child(
+                col()
+                    .w_full()
+                    .flex_none()
+                    .max_w(px(1440.))
+                    .px(content_padding(width))
+                    .pt(px(24.))
+                    .child(header)
+                    .child(navigation),
+            )
+            .child(self.page_scroll(id, width, content).w_full())
+    }
+
+    fn install_settings(&self, cx: &Context<Self>) -> Div {
         let check_button: AnyElement = if self.s.validating {
             disabled_button("Checking…").into_any_element()
         } else {
@@ -195,16 +242,7 @@ impl Forge {
                     .gap(px(8.))
                     .flex_wrap()
                     .items_center()
-                    .child(check_button)
-                    .when(dirty, |d| {
-                        d.child(
-                            row()
-                                .gap(px(6.))
-                                .ml(px(2.))
-                                .child(div().size(px(5.)).rounded(px(999.)).bg(rgb(AMBER)))
-                                .child(label("Unsaved changes", 12., AMBER)),
-                        )
-                    }),
+                    .child(check_button),
             );
         if self.s.validating {
             install_panel = install_panel.child(
@@ -343,6 +381,14 @@ impl Forge {
                 MUTED,
             ));
 
+        col()
+            .w_full()
+            .gap(px(10.))
+            .child(install_panel)
+            .child(python_panel)
+    }
+
+    fn folder_settings(&self, cx: &Context<Self>) -> Div {
         let models_panel = panel()
             .gap(px(10.))
             .child(section_title(
@@ -402,6 +448,14 @@ impl Forge {
                 ],
             ));
 
+        col()
+            .w_full()
+            .gap(px(10.))
+            .child(models_panel)
+            .child(runs_panel)
+    }
+
+    fn optimize_settings(&self, cx: &Context<Self>) -> Div {
         use super::optimize::{checkbox_row, choice_chip, field_pair};
         use crate::settings::Depth;
         let defaults = &self.s.settings.defaults;
@@ -410,11 +464,18 @@ impl Forge {
             (Depth::Quick, "Quick"),
             (Depth::Full, "Full"),
         ];
+        let visibility = panel()
+            .gap(px(8.))
+            .child(section_title("Show in Optimize", "Choose which optional sections appear below the optimization depth. Hiding a section keeps its current values."))
+            .child(checkbox_row(cx, 10, "Customize optimization", defaults.show_customize,
+                |ui, _| ui.s.settings.defaults.show_customize = !ui.s.settings.defaults.show_customize))
+            .child(checkbox_row(cx, 11, "Expert settings", defaults.show_expert,
+                |ui, _| ui.s.settings.defaults.show_expert = !ui.s.settings.defaults.show_expert));
         let preferences = panel()
             .gap(px(10.))
             .child(section_title(
                 "Optimization defaults",
-                "Override these for individual runs in Optimize.",
+                "Defaults for new profiles. You can override them for individual runs.",
             ))
             .child(
                 row()
@@ -459,6 +520,14 @@ impl Forge {
                 )
                 .w_full(),
             );
+        col()
+            .w_full()
+            .gap(px(10.))
+            .child(visibility)
+            .child(preferences)
+    }
+
+    fn about_settings(&self, _cx: &Context<Self>) -> Div {
         let about_panel = panel()
             .gap(px(10.))
             .child(section_title("About", concat!("Basalt Forge ", env!("CARGO_PKG_VERSION"))))
@@ -475,20 +544,7 @@ impl Forge {
             ));
 
         #[cfg(target_os = "linux")]
-        let about_panel = with_launcher(about_panel, cx);
-        self.page_scroll(
-            "settings-scroll",
-            width,
-            col()
-                .w_full()
-                .gap(px(10.))
-                .child(header)
-                .child(preferences)
-                .child(install_panel)
-                .child(models_panel)
-                .child(runs_panel)
-                .child(python_panel)
-                .child(about_panel),
-        )
+        let about_panel = with_launcher(about_panel, _cx);
+        about_panel
     }
 }

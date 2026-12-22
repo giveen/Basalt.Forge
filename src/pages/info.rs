@@ -3,7 +3,7 @@ use super::*;
 const TOPICS: &[(&str, &str)] = &[
     (
         "Getting started",
-        "Select a .basalt pack in Optimize. Use Get packs for a download command or Choose folder for an existing collection. Rescan clears the current selection. Try Auto and Quick for your first run. Forge saves a separate profile and leaves your active basalt_config.json unchanged.",
+        "Select a .basalt pack in Optimize. Use Get packs for a download command or Choose folder for an existing collection. Rescan clears the current selection. Try Auto and Quick for your first run. In Settings → Optimize, enable Customize optimization or Expert settings for more controls. Forge saves a separate profile and leaves your active basalt_config.json unchanged.",
     ),
     (
         "Using a profile",
@@ -378,7 +378,7 @@ impl Forge {
             cx,
             "hardware-settings",
             secondary_button("Install settings"),
-            |ui, w, cx| ui.navigate(Page::Settings, w, cx),
+            |ui, w, cx| ui.open_install_settings(w, cx),
         ));
         self.page_scroll("hardware-scroll", width, page)
     }

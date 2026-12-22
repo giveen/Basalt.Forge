@@ -350,7 +350,7 @@ impl Forge {
                         .border_color(rgba(BORDER_SUBTLE))
                         .hover(|d| d.bg(rgb(HOVER)))
                         .child(div().size(px(7.)).rounded(px(4.)).bg(rgb(status_color))),
-                    |ui, window, cx| ui.navigate(Page::Settings, window, cx),
+                    |ui, window, cx| ui.open_install_settings(window, cx),
                 )),
             )
         } else {
@@ -395,7 +395,7 @@ impl Forge {
                                 .gap(px(4.))
                                 .child(icon("folder").size(px(11.)))
                                 .child(label("Change install", 11.5, SECOND)),
-                            |ui, window, cx| ui.navigate(Page::Settings, window, cx),
+                            |ui, window, cx| ui.open_install_settings(window, cx),
                         )),
                 );
             side.child(footer)
