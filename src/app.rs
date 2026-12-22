@@ -740,6 +740,11 @@ impl Forge {
         cx.notify();
     }
 
+    pub fn open_install_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.s.settings_tab = SettingsTab::Installation;
+        self.navigate(Page::Settings, window, cx);
+    }
+
     pub fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if page == Page::Run && self.s.active_run.is_none() {
             return;
@@ -1989,6 +1994,7 @@ impl Forge {
         let old = self.s.saved_settings.defaults.clone();
         let new = self.s.settings.defaults.clone();
         if let Err(e) = new.reserves.validate() {
+            self.s.settings_tab = SettingsTab::Optimize;
             self.notice(e, true);
             cx.notify();
             return;
@@ -2002,10 +2008,12 @@ impl Forge {
         )) && !self.s.report.as_ref().is_some_and(|r| {
             install::report_matches(r, &self.s.settings.root, &self.s.settings.python)
         }) {
+            self.s.settings_tab = SettingsTab::Installation;
             self.notice("Check the new install successfully before saving.", true);
             return;
         }
         if let Err(e) = fs::create_dir_all(Path::new(&self.s.settings.runs_dir)) {
+            self.s.settings_tab = SettingsTab::Folders;
             self.notice(format!("Cannot create output folder: {e}"), true);
             return;
         }

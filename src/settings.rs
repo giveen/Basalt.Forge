@@ -78,6 +78,8 @@ impl Reserves {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    pub show_customize: bool,
+    pub show_expert: bool,
     pub depth: Depth,
     pub logging: bool,
     pub reuse: bool,
@@ -727,6 +729,7 @@ mod tests {
         let path = temp.path().join("settings.json");
         let settings = Settings {
             defaults: Preferences {
+                show_expert: true,
                 logging: true,
                 ..Default::default()
             },
@@ -753,6 +756,22 @@ mod tests {
         assert_eq!(loaded.model_path, settings.model_path);
         assert_eq!(loaded.last_model_dir, settings.last_model_dir);
         assert_eq!(loaded.window, settings.window);
+    }
+
+    #[test]
+    fn optional_sections_are_independent_and_do_not_change_run_defaults() {
+        let original: Settings = serde_json::from_str(r#"{"defaults":{"logging":true}}"#).unwrap();
+        assert!(!original.defaults.show_customize && !original.defaults.show_expert);
+        for (custom, expert) in [(true, false), (false, true), (true, true)] {
+            let mut changed = original.clone();
+            changed.defaults.show_customize = custom;
+            changed.defaults.show_expert = expert;
+            assert!(!original.form_matches(&changed));
+            let saved: Settings =
+                serde_json::from_value(serde_json::to_value(&changed).unwrap()).unwrap();
+            assert!(changed.form_matches(&saved));
+            assert_eq!(saved.defaults.form(), original.defaults.form());
+        }
     }
 
     #[test]

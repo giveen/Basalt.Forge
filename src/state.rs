@@ -23,6 +23,14 @@ pub enum Page {
     Settings,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsTab {
+    Optimize,
+    Installation,
+    Folders,
+    About,
+}
+
 pub fn page_after_result_delete(page: Page) -> Option<Page> {
     (page == Page::Result).then_some(Page::Runs)
 }
@@ -255,6 +263,7 @@ pub enum AppEvent {
 
 pub struct ForgeState {
     pub page: Page,
+    pub settings_tab: SettingsTab,
     pub settings: Settings,
     pub saved_settings: Settings,
     pub unseen_run: bool,
@@ -329,6 +338,7 @@ impl Default for ForgeState {
     fn default() -> Self {
         Self {
             page: Page::Setup,
+            settings_tab: SettingsTab::Optimize,
             settings: Settings::default(),
             saved_settings: Settings::default(),
             unseen_run: false,

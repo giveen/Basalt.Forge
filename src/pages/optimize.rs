@@ -877,7 +877,7 @@ impl Forge {
             ))
         };
         let mut customize = section("custom", "Customize optimization", changed);
-        if s.sections.contains("custom") {
+        if defaults.show_customize && s.sections.contains("custom") {
             let performance = col()
                 .gap(px(8.))
                 .child(label("Maximum context (tokens)", 12.5, SOFT))
@@ -997,7 +997,7 @@ impl Forge {
             }
         }
         let mut advanced = section("expert", "Expert settings", expert_count);
-        if s.sections.contains("expert") {
+        if defaults.show_expert && s.sections.contains("expert") {
             if bench {
                 let search = col()
                     .gap(px(8.))
@@ -1162,8 +1162,11 @@ impl Forge {
         col()
             .w_full()
             .gap(px(14.))
-            .child(customize)
-            .child(advanced)
+            .when(defaults.show_customize, |d| d.child(customize))
+            .when(defaults.show_expert, |d| d.child(advanced))
+            .when((!defaults.show_customize && changed > 0) || (!defaults.show_expert && expert_count > 0), |d| {
+                d.child(label("Hidden options have changes. Show them in Settings → Optimize to review them, or reset to defaults.", 12., AMBER).w_full())
+            })
             .when(
                 changed + expert_count > 0
                     || form.full != initial.full
@@ -1453,7 +1456,7 @@ impl Forge {
                 cx,
                 "summary-settings",
                 secondary_button("Install settings"),
-                |ui, w, cx| ui.navigate(Page::Settings, w, cx),
+                |ui, w, cx| ui.open_install_settings(w, cx),
             ));
         }
         let main_col = col()
@@ -1512,7 +1515,7 @@ fn custom_changes(f: &crate::optimizer::FormOptions, d: &crate::optimizer::FormO
     [
         f.pins.lines().any(|s| {
             s.split_once('=')
-                .is_some_and(|(key, _)| key.trim() == "gpu_topology")
+                .is_some_and(|(key, _)| matches!(key.trim(), "gpu_topology" | "gpu_device"))
         }),
         f.max_ctx != d.max_ctx,
         f.parallel != d.parallel,
