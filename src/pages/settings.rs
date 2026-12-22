@@ -261,17 +261,7 @@ impl Forge {
         }
         if let Some(report) = &self.s.report {
             let open = self.s.install_details.unwrap_or(!report.valid);
-            let passed = report
-                .checks
-                .iter()
-                .filter(|check| matches!(check.status, crate::install::CheckStatus::Ok))
-                .count();
-            let warnings = report
-                .checks
-                .iter()
-                .filter(|check| matches!(check.status, crate::install::CheckStatus::Warn))
-                .count();
-            let failures = report.checks.len() - passed - warnings;
+            let (passed, warnings, failures) = report.check_counts();
             let (status_label, status_color) = if report.valid {
                 ("READY", GREEN)
             } else {

@@ -34,6 +34,22 @@ pub struct InstallReport {
     pub live_ready: bool,
 }
 
+impl InstallReport {
+    pub fn check_counts(&self) -> (usize, usize, usize) {
+        let passed = self
+            .checks
+            .iter()
+            .filter(|c| c.status == CheckStatus::Ok)
+            .count();
+        let warnings = self
+            .checks
+            .iter()
+            .filter(|c| c.status == CheckStatus::Warn)
+            .count();
+        (passed, warnings, self.checks.len() - passed - warnings)
+    }
+}
+
 pub fn exe_suffix() -> &'static str {
     if cfg!(target_os = "windows") {
         ".exe"
@@ -210,19 +226,19 @@ fn configure_command(_cmd: &mut Command) {
     }
 }
 
-pub fn scan_vision(
+pub fn scan_metadata(
     report: &InstallReport,
     packs: &mut [crate::models::ModelPack],
-) -> std::io::Result<()> {
+) -> std::io::Result<crate::models::PackMap> {
     use std::process::Stdio;
     if packs.is_empty() {
-        return Ok(());
+        return Ok(Default::default());
     }
     let mut cmd = Command::new(&report.python);
     configure_command(&mut cmd);
     let mut child = cmd
         .arg(crate::builtin_optimizer::script_path(&report.optimizer))
-        .arg("--scan-vision")
+        .arg("--scan-metadata")
         .arg("--basalt-root")
         .arg(&report.root)
         .stdin(Stdio::piped())
@@ -232,14 +248,18 @@ pub fn scan_vision(
     let sent = serde_json::to_writer(child.stdin.take().unwrap(), &paths);
     let output = child.wait_with_output()?;
     sent?;
-    let flags: Vec<Option<bool>> = serde_json::from_slice(&output.stdout)?;
+    let flags: Vec<Option<crate::models::PackIdentity>> = serde_json::from_slice(&output.stdout)?;
     if !output.status.success() || flags.len() != packs.len() {
         return Err(std::io::Error::other("Incomplete model metadata"));
     }
-    for (pack, flag) in packs.iter_mut().zip(flags) {
-        pack.has_vision = flag;
+    let mut scanned = crate::models::PackMap::new();
+    for (pack, metadata) in packs.iter_mut().zip(flags) {
+        if let Some(identity) = metadata {
+            pack.has_vision = identity.has_vision;
+            scanned.insert(pack.path.clone(), identity);
+        }
     }
-    Ok(())
+    Ok(scanned)
 }
 
 fn is_text_file_busy(error: &std::io::Error) -> bool {
@@ -422,49 +442,80 @@ fn smi_read(smi: &Path, args: &[&str]) -> Option<String> {
     None
 }
 
-fn peer_reads(gpus: &[Value], matrix: &str) -> (Option<bool>, Vec<String>) {
-    let ids: Vec<_> = gpus
-        .iter()
-        .filter_map(|gpu| gpu["index"].as_u64())
-        .collect();
-    let mut pairs = Vec::new();
-    let mut statuses = Vec::new();
+// Keep directed results, including gaps, in Basalt's visible device order.
+fn peer_matrix<'a>(gpus: &[Value], matrix: &'a str) -> Vec<Vec<Option<&'a str>>> {
+    let mut cells = vec![vec![None; gpus.len()]; gpus.len()];
+    let position = |id| {
+        gpus.iter()
+            .position(|gpu| gpu["index"].as_u64() == Some(id))
+    };
+    let mut columns = Vec::new();
     for line in matrix.lines() {
+        // nvidia-smi may underline the heading with terminal escape codes.
+        let line = line
+            .trim()
+            .trim_start_matches("\x1b[4m")
+            .trim_end_matches("\x1b[0m");
         let mut row = line.split_whitespace();
-        let Some(from) = row
+        if row.clone().nth(1).is_some_and(|s| s.starts_with("GPU")) {
+            columns = row
+                .map(|s| s.strip_prefix("GPU")?.parse::<u64>().ok())
+                .collect();
+            continue;
+        }
+        let Some(source) = row
             .next()
             .and_then(|s| s.strip_prefix("GPU"))
-            .and_then(|s| s.parse::<u64>().ok())
+            .and_then(|s| s.parse().ok())
+            .and_then(position)
         else {
             continue;
         };
-        let Some(source) = ids.iter().position(|&id| id == from) else {
-            continue;
-        };
         for (to, status) in row.enumerate() {
-            let Some(target) = ids.iter().position(|&id| id == to as u64) else {
-                continue;
+            let id = if columns.is_empty() {
+                Some(to as u64)
+            } else {
+                columns.get(to).copied().flatten()
             };
-            if source == target {
-                continue;
+            if let Some(target) = id.and_then(position)
+                && source != target
+                && peer_description(status).is_some()
+            {
+                cells[source][target] = Some(status);
             }
-            let description = match status {
-                "OK" => "supported",
-                "NS" => "unsupported",
-                "CNS" => "unsupported by chipset",
-                "GNS" => "unsupported by GPU",
-                "TNS" => "unsupported by topology",
-                _ => continue,
-            };
-            statuses.push(status);
-            pairs.push(format!("GPU {source} → GPU {target}   {description}"));
+        }
+    }
+    cells
+}
+
+pub fn peer_description(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "OK" => "supported",
+        "NS" => "unsupported",
+        "CNS" => "unsupported by chipset",
+        "GNS" => "unsupported by GPU",
+        "TNS" => "unsupported by topology",
+        "DR" => "disabled by driver setting",
+        _ => return None,
+    })
+}
+
+fn peer_reads(gpus: &[Value], matrix: &str) -> (Option<bool>, Vec<String>) {
+    let mut pairs = Vec::new();
+    let mut supported = 0;
+    for (source, row) in peer_matrix(gpus, matrix).iter().enumerate() {
+        for (target, code) in row.iter().enumerate() {
+            if let Some(description) = code.and_then(peer_description) {
+                supported += usize::from(*code == Some("OK"));
+                pairs.push(format!("GPU {source} → GPU {target}   {description}"));
+            }
         }
     }
     if gpus.len() > 1 && pairs.len() == gpus.len() * (gpus.len() - 1) {
-        if statuses.iter().all(|s| *s == "OK") {
+        if supported == pairs.len() {
             return (Some(true), vec![]);
         }
-        if statuses.iter().all(|s| *s != "OK") {
+        if supported == 0 {
             return (Some(false), vec![]);
         }
     }
@@ -528,9 +579,13 @@ fn hardware_snapshot(mut doc: Value) -> Value {
         if let Some(gpus) = doc["gpus"].as_array().filter(|g| g.len() > 1)
             && let Some(matrix) = smi_read(&smi, &["topo", "-p2p", "r"])
         {
-            let (uniform, pairs) = peer_reads(gpus, &matrix);
-            doc["uniform_peer_reads"] = uniform.into();
-            doc["peer_reads"] = pairs.into();
+            if gpus.len() >= 3 {
+                doc["peer_matrix"] = serde_json::json!(peer_matrix(gpus, &matrix));
+            } else {
+                let (uniform, pairs) = peer_reads(gpus, &matrix);
+                doc["uniform_peer_reads"] = uniform.into();
+                doc["peer_reads"] = pairs.into();
+            }
         }
     }
     doc
@@ -950,9 +1005,26 @@ mod tests {
         assert_eq!(uniform, None);
         assert_eq!(
             pairs,
-            ["GPU 1 → GPU 0   unsupported", "GPU 0 → GPU 1   supported"]
+            ["GPU 0 → GPU 1   supported", "GPU 1 → GPU 0   unsupported"]
         );
     }
+    #[test]
+    fn directed_peer_matrix_preserves_unknown_and_reordered_cards() {
+        let cards = [4, 0, 2].map(|index| serde_json::json!({"index":index}));
+        let raw = "\x1b[4mGPU0 GPU2 GPU4\x1b[0m\nGPU0 X OK CNS\nGPU2 U X OK\nGPU4 NS DR X\n";
+        assert_eq!(
+            peer_matrix(&cards, raw),
+            vec![
+                vec![None, Some("NS"), Some("DR")],
+                vec![Some("CNS"), None, Some("OK")],
+                vec![Some("OK"), None, None],
+            ]
+        );
+        let partial = peer_matrix(&cards, "GPU0 X NS OK");
+        assert_eq!(partial[1], [None, None, Some("OK")]);
+        assert!(partial[0].iter().all(Option::is_none));
+    }
+
     #[test]
     fn multi_gpu_peer_reads_require_complete_results() {
         let gpus = [

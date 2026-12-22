@@ -1,3 +1,5 @@
+mod gpu;
+mod guide;
 mod info;
 mod optimize;
 mod result;
