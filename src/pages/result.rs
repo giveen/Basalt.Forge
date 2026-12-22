@@ -2362,8 +2362,8 @@ impl Forge {
                     panel().child(section_title("What Forge will test", preview_scope(doc)));
                 if doc["blocked"].is_string() {
                     plan = panel().child(section_title(
-                        "No trials planned",
-                        "Return to Optimize to check the settings.",
+                        "Preview unavailable",
+                        "Forge stopped before running any trials.",
                     ));
                 } else if doc.is_object() {
                     let rows = col()

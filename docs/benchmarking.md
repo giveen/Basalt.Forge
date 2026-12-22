@@ -85,6 +85,20 @@ Full search checks up to two individual settings after each sweep, starting from
 
 CLI examples include `--quick --use-case single --workload conv --isolate gpu`, `--quick --use-case single --workload struct --isolate spec` and `--quick --use-case agents --workload coding`.
 
+## Forge 0.3.4 validation
+
+Quick Auto ran on Linux with Basalt 0.10.0 and an RTX 5090 at 475 W. A desktop RTX 5060 Ti was also visible. All six trials used the 5090 alone. Each profile ran three conversation and prefill passes with advanced logging and measurement reuse off. Both candidates kept the same drafting settings for each pack.
+
+| Pack | Selected KV | Configured context | Spec | Median decode (t/s) | First prefill (t/s) | Later prefill median (t/s) |
+|---|---|---:|---:|---:|---:|---:|
+| Qwen4 35B A3B Unbound NVFP4 | NVFP4 | 1,048,576 | 8 | 772.15 | 41,899.5 | 41,175.3 |
+| Inkling 2 Mini NVFP4 MX8 | NVFP4 | 1,048,576 | 16 | 381.21 | 19,002.4 | 18,810.3 |
+| Gemma 4 26B A4B NVFP4 F8 | FP16 | 262,144 | 7 | 493.05 | 22,603.0 | 22,309.9 |
+
+Qwen4 decoded at 784.03 t/s with the 16,384-token candidate. Its longer profile stayed within the 3% selection margin and used about 12.9 GiB more host memory for experts at startup. For Inkling, a separate matched comparison at 1,048,576 tokens reduced startup expert RAM from 9,908 MiB with INT8 to 3,148 MiB with NVFP4. Gemma supported FP16 and FP8 only.
+
+Each selected profile processed a 16,384-token prefill. The configured windows were not filled. These runs did not measure long-prompt decode, output quality, concurrent clients or other hardware. NVFP4 is lossy.
+
 ## Forge 0.3.3 validation
 
 New Quality runs accept simple Markdown wrappers around an otherwise exact answer. When retrying a previous run, Forge retains the original scoring rule for all candidates. Start a new run to use the new rule. Older Forge versions cannot read scoring versions, so avoid retrying a newer Quality run after downgrading.

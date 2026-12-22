@@ -1261,8 +1261,13 @@ impl Forge {
         if let Some(mode) = requested_placement(&f)
             && self.placement_supported(mode) == Some(false)
         {
+            let action = if f.isolate == "gpu" {
+                "Choose No comparison"
+            } else {
+                "Set GPU mode to Auto"
+            };
             return Err(format!(
-                "Basalt cannot use {mode} for this pack. Select Auto GPU mode and No comparison, or rescan Hardware."
+                "Basalt cannot use {mode} for this pack. {action} or rescan Hardware."
             ));
         }
         Ok(f)

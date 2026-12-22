@@ -95,13 +95,23 @@ Every invocation includes `--basalt-root <root> --model <pack> --json --use-case
 | Preview plan | `--plan-only` with `--quick` or `--full` |
 | Run optimizer | `--run --out <run> --config-out <run>/basalt_config.json --html <run>/report.html` with `--quick` or `--full` |
 
-Quick normally compares two distinct configurations per goal with one repetition each. Auto and Single stream use two passes per profile when the pack contains an n-gram table and the pack size exceeds available RAM. Results show first-pass speed and the median of later passes separately. The overall median still determines the score. When the second candidate offers no extra context, Quick can compare a detected drafter against speculation off at the same settings. Pin `spec` to keep a specific window.
+Quick normally compares two distinct configurations per goal. Auto runs three passes per profile. Single stream normally runs one pass, or two when the pack contains an n-gram table and exceeds available RAM. Repeated measurements show first-pass speed and the median of later passes separately for decode and each prefill depth. The overall median still determines the score. With at least two later passes, Forge checks those passes for prefill variation separately from startup.
+
+Forge prefers drafting when Basalt enables it. Quick keeps the same drafter, speculative window and suffix drafting settings as it increases context. Use **Drafting on vs off** for an explicit comparison or pin `spec=0` to disable drafting.
+
+**Auto KV** starts with INT8 when available. NVFP4 is the next choice and can take priority for concurrent workloads when it keeps more context in GPU memory. NVFP4 is lossy. Choose **Near lossless** to exclude it or select a specific format to keep it fixed.
+
+When experts would spill into system RAM, Quick checks both eligible formats at the same context and prefers the one that keeps more experts on the GPUs. This comparison requires fit checks and an expert count from Basalt. Ties keep the original format.
+
+Max context uses Basalt’s estimates for the selected GPU mode. It counts capacity up to your context limit. When formats offer the same usable context, Forge prefers one that keeps the model in GPU memory, then INT8 and NVFP4.
 
 Max context measures prefill at 16K, 32K and 64K. Forge shortens prompts when needed to leave 2,048 tokens free, so choose at least 67,584 tokens for the full 64K test. The selected trial shows each measured depth. The conversation decode fixture is separate from these prefill tests.
 
 Quick can try replacement candidates after failures. It can miss a faster configuration. Select **Exhaustive sweep** with Quick to run the wider one-repetition search. Explicit targets, screening, confirmation, custom levels, factor overrides or multiple iterations also enable the wider search. Full uses three repetitions and confirmation.
 
 Auto can test native context first when a community run scores at least 90% similarity. The reference must match the model, quantization, GPU layout, operating system, GPU mode and KV format. Forge checks reported power limits, requires a compatible engine release and a run from the past 90 days, and checks agreement between independent contributors. Older or incomplete rows can still guide the search. Quick stops early only if both conversation and 16K prefill reach 85% of the reference without measurement warnings.
+
+Forge scores one-card references against the GPU running the model. Other installed cards do not affect that score.
 
 For Auto and Single stream, default Quick measures conversation and prefill. Select Full, Exhaustive sweep or an explicit repetition count to include prose and long structured generation. An explicit context below 10,240 tokens also omits structured generation to leave room for its prompt. The HTML report lists the fixtures. Compare throughput only across matching workloads.
 
@@ -145,6 +155,8 @@ Forge measures its first candidate and the saved settings with the same context,
 The optimizer CLI accepts `--quick --use-case single --compare-config /path/to/profile.json`. The reported disk size describes expert placement at startup. It does not measure how many bytes were read during decoding.
 
 **GPU mode → Auto** starts with one GPU when Basalt reports that the model fits. When both placements succeed and the model fits on one card, Forge requires more than 3% higher throughput with no instability warnings on either trial before recommending extra GPUs. It compares total throughput for concurrent workloads and decode speed for single-stream workloads. Explicit GPU pins and capacity fallbacks still work. Choose **One GPU vs peer** to measure the difference at matching settings.
+
+In the desktop app, **One GPU vs peer** temporarily sets GPU mode, card selection and shares to Auto. **Drafting on vs off** temporarily ignores the `spec` pin. Choose **No comparison** to restore those settings.
 
 **Fastest** and **Longest tested** show the measured leaders even when the single-GPU preference changes the Balanced pick or saved profile. A single trial can win several categories. Forge shows that trial once. For a longer serving context, choose the Max context goal and check the saved limit after benchmarking.
 

@@ -206,6 +206,12 @@ def _retry_note(reason: Any) -> str:
     return f"Re-run of {old}. The earlier trial stopped before it finished."
 
 
+def _prefill_passes(trial):
+    for depth, rate in trial.get("repeat_pp_by_depth", {}).items():
+        first = trial["first_pp_by_depth"][depth]
+        yield f"Prefill at {int(depth):,} tokens averaged {first:,.1f} t/s on the first pass. Later median {rate:,.1f} t/s."
+
+
 def trial_notes(trial: dict[str, Any]) -> list[dict[str, Any]]:
     """One ordered list of trial notes for both HTML and Forge."""
     notes: list[dict[str, Any]] = []
@@ -292,6 +298,8 @@ def trial_notes(trial: dict[str, Any]) -> list[dict[str, Any]]:
     if trial.get("pp_by_depth"):
         add("Prefill " + ", ".join(f"at {int(depth):,} tokens {speed:,.2f} t/s"
                                     for depth, speed in trial["pp_by_depth"].items()))
+    for note in _prefill_passes(trial):
+        add(note)
     if trial.get("repeat_tg_tps"):
         add(f"First pass {trial['first_tg_tps']:.2f} t/s, repeat median {trial['repeat_tg_tps']:.2f} t/s.")
     if trial.get("error"):
@@ -421,12 +429,18 @@ def describe_selection(best, probe, baseline, reason):
     if best.get("repeat_tg_tps"):
         reason += (f" First pass {best['first_tg_tps']:.2f} t/s, "
                    f"repeat median {best['repeat_tg_tps']:.2f} t/s.")
+    for note in _prefill_passes(best):
+        reason += " " + note
     topology = cfg.get("gpu_topology", "single")
     if topology in ("peer", "split"):
         single = context_limits(probe, dict(cfg, gpu_topology="single")).get("fits")
         if single is not None and resident is not None and single < selected <= resident:
-            reason = (f"At {selected:,} tokens Basalt estimates that experts fit across cards "
-                      f"but exceed one card’s resident limit of {single:,} tokens. " + reason)
+            if single == 0:
+                reason = (f"Basalt estimates that this model’s experts don’t fit on one card "
+                          f"but fit across cards at {selected:,} tokens. " + reason)
+            else:
+                reason = (f"At {selected:,} tokens Basalt estimates that experts fit across cards "
+                          f"but exceed one card’s resident limit of {single:,} tokens. " + reason)
     if best.get("use_case") == "multi-user":
         reason += f" Context is per conversation ({selected:,} tokens). Concurrent requests share memory."
     spec = f" · spec={cfg['spec']}" if "spec" in cfg else ""

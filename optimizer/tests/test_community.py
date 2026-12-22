@@ -60,6 +60,15 @@ class CommunityTests(unittest.TestCase):
         self.assertEqual((match.confidence, match.independent_sources), ("medium", 1))
         self.assertLessEqual(match.similarity, 100)
 
+    def test_single_card_score_ignores_idle_cards(self):
+        self.probe.hardware.gpus[1].vram_mib = 32768
+        self.probe.profile.total_vram_gib = 64
+        auto = self.match({}).top_matches[0]
+        self.assertTrue(auto.early_stop_eligible)
+        self.probe.hardware.gpus.pop()
+        self.probe.profile = classify_hardware(self.probe.hardware)
+        self.assertEqual(auto.similarity, self.match({}).top_matches[0].similarity)
+
     def test_incomparable_rows_remain_hints(self):
         for change in [
             {"date": "2026-01-01"}, {"date": "2026-12-17"}, {"date": None},

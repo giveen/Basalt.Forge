@@ -35,7 +35,7 @@ const TOPICS: &[(&str, &str)] = &[
     ),
     (
         "Comparison",
-        "Choose Quick to isolate GPU placement or drafting. Clear pins for the setting under test. Peer must beat one GPU by more than 3% in both load orders when one card fits. For a saved JSON profile, use Auto or Single stream and leave the comparison switch on Default. Only open trusted profiles.",
+        "Choose Quick to compare GPU placement or drafting. Forge temporarily sets the option under test to Auto. Choose No comparison to restore your settings. Peer must beat one GPU by more than 3% in both load orders when one card fits. For a saved JSON profile, use Auto or Single stream with No comparison. Only open trusted profiles.",
     ),
     (
         "Vision and KV",

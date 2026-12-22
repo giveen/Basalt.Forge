@@ -416,7 +416,12 @@ fn validate(opts: &FormOptions) -> Result<(Numbers, Pairs, Pairs), String> {
                 "spec" => k == "spec",
                 _ => false,
             }) {
-                return Err("Clear the pin for the setting you want to compare.".into());
+                return Err(if opts.isolate == "gpu" {
+                    "One GPU vs peer needs Auto GPU mode and automatic GPU shares."
+                } else {
+                    "Drafting on vs off needs automatic drafting. Remove spec from Expert settings."
+                }
+                .into());
             }
         }
     }
@@ -483,15 +488,19 @@ impl FormOptions {
         if text_only {
             f.vision = Vision::Off;
         }
-        if !multi_gpu || !matches!(self.goal, Goal::Agents | Goal::MultiUser) {
+        let pool_allowed = multi_gpu && matches!(self.goal, Goal::Agents | Goal::MultiUser);
+        if !pool_allowed || !f.isolate.is_empty() {
             f.pins = self
                 .pins
                 .lines()
                 .filter(|line| {
                     !line.split_once('=').is_some_and(|(k, v)| {
-                        (k.trim() == "gpu_topology"
-                            && ((!multi_gpu && matches!(v.trim(), "peer" | "split" | "pool"))
-                                || v.trim() == "pool"))
+                        (f.isolate == "gpu"
+                            && matches!(k.trim(), "gpu_topology" | "gpu_share" | "gpu_device"))
+                            || (f.isolate == "spec" && k.trim() == "spec")
+                            || (k.trim() == "gpu_topology"
+                                && ((!multi_gpu && matches!(v.trim(), "peer" | "split"))
+                                    || (!pool_allowed && v.trim() == "pool")))
                             || (!multi_gpu && matches!(k.trim(), "gpu_share" | "gpu_device"))
                     })
                 })
@@ -1315,6 +1324,35 @@ mod tests {
         assert_eq!(source.for_run(true, false), source);
         assert_eq!(source.vision, Vision::Dynamic);
         assert_eq!(source.parallel, "6");
+    }
+
+    #[test]
+    fn comparisons_temporarily_release_only_the_compared_settings() {
+        for mode in [Mode::Plan, Mode::Run] {
+            let mut form = FormOptions {
+                mode,
+                goal: Goal::Agents,
+                isolate: "gpu".into(),
+                pins: "gpu_topology=single\ngpu_device=1\nspec=4\nkv=int8".into(),
+                ..Default::default()
+            };
+            let original = form.pins.clone();
+            let gpu = form.for_run(true, false);
+            assert_eq!(gpu.pins, "spec=4\nkv=int8");
+            validate_options(&gpu).unwrap();
+            form.isolate = "spec".into();
+            let spec = form.for_run(true, false);
+            assert_eq!(spec.pins, "gpu_topology=single\ngpu_device=1\nkv=int8");
+            validate_options(&spec).unwrap();
+            form.isolate.clear();
+            assert_eq!(form.for_run(true, false).pins, original);
+            form.isolate = "gpu".into();
+            form.pins = "gpu_topology=peer\ngpu_share=2,1\nkv=int8".into();
+            assert_eq!(form.for_run(true, false).pins, "kv=int8");
+            form.isolate = "spec".into();
+            form.pins = "gpu_topology=pool\nspec=4".into();
+            assert_eq!(form.for_run(true, false).pins, "gpu_topology=pool");
+        }
     }
 
     #[test]

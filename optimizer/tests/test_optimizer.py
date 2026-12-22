@@ -213,7 +213,7 @@ class QuickComparisonTests(unittest.TestCase):
         self.assertNotIn("draft-experts", config_to_basalt_config(anchor, "test", p)["models"][0])
         self.assertIn("--draft-experts", config_to_engine_flags(dict(anchor, draft_experts=32), p))
 
-    def test_quick_spec_control_and_large_table_repetitions(self):
+    def test_quick_prefers_drafting_unless_explicitly_comparing_or_pinned(self):
         p = make_probe()
         p.pack.has_drafter = True
         p.pack.total_bytes = 150 << 30
@@ -224,6 +224,16 @@ class QuickComparisonTests(unittest.TestCase):
         plan = json.loads(stdout.getvalue())
         first, control = plan["candidates"]
         self.assertEqual(plan["repetitions"], 2)
+        self.assertEqual(first["spec"], 7)
+        self.assertGreater(control["spec"], 1)
+        with patch.object(cli, "probe_system", return_value=p), contextlib.redirect_stdout(io.StringIO()) as stdout:
+            cli.main(["test.basalt", "--json", "--plan-only", "--quick", "--use-case", "single",
+                      "--max-ctx", "4096", "--pin", "spec=0"])
+        self.assertTrue(all(c["spec"] == 0 for c in json.loads(stdout.getvalue())["candidates"]))
+        with patch.object(cli, "probe_system", return_value=p), contextlib.redirect_stdout(io.StringIO()) as stdout:
+            cli.main(["test.basalt", "--json", "--plan-only", "--quick", "--use-case", "single",
+                      "--max-ctx", "4096", "--isolate", "spec"])
+        first, control = json.loads(stdout.getvalue())["candidates"]
         self.assertEqual(first["spec"], 7)
         self.assertEqual(control, dict(first, spec=0))
         self.assertNotEqual(cli.FitCache("engine", "model", p).cache_key(first),
@@ -736,6 +746,7 @@ class QuickComparisonTests(unittest.TestCase):
         baseline = BaselineSummary("Test", 1, top_matches=[match])
         candidate = dict(gpu_topology="single", max_context=262144, kv="int8")
         self.assertIs(cli._auto_reference(candidate, baseline, make_probe()), match)
+        self.assertIs(cli._auto_reference(dict(max_context=262144, kv="int8"), baseline, make_probe()), match)
         for change in [dict(kv="fp16"), dict(gpu_topology="peer"), dict(max_context=16384)]:
             self.assertIsNone(cli._auto_reference(candidate | change, baseline, make_probe()))
         trial = dict(status="OK", fixtures="conv", tg_tps=180, pp_by_depth={"16384": 9000})
@@ -894,6 +905,14 @@ class QuickComparisonTests(unittest.TestCase):
                 self.assertTrue(Path(doc["config_path"]).is_file())
             return calls, doc
 
+    def test_quick_auto_collects_first_and_two_warm_passes(self):
+        _, plan = self.run_cli("--use-case", "auto", plan=True)
+        _, doc = self.run_cli("--use-case", "auto", "--no-probe-ceiling")
+        self.assertEqual(plan["repetitions"], 3)
+        self.assertEqual([t["valid_reps"] for t in doc["trials"]], [3, 3])
+        _, explicit = self.run_cli("--use-case", "auto", "--reps", "1", plan=True)
+        self.assertEqual(explicit["repetitions"], 1)
+
     def test_agent_resume_keeps_original_prompt_budget(self):
         with tempfile.TemporaryDirectory() as tmp:
             _, result = self.run_cli("--out", tmp, "--use-case", "agents")
@@ -999,15 +1018,28 @@ class QuickComparisonTests(unittest.TestCase):
             self.assertIn("Re-measuring t000 as t001", row["retry_reason"])
             self.assertIn("40%", row["retry_reason"])
 
+    def test_untested_pool_only_applies_to_server_goals(self):
+        machine = make_probe()
+        machine.valid_modes = ["pool"]
+        for name in ("single", "max-context"):
+            self.assertIn("no supported multi-GPU", cli._untested_placement(machine, USE_CASES[name]))
+        for name in ("agents", "multi-user"):
+            self.assertIn("Pool mode", cli._untested_placement(machine, USE_CASES[name]))
+        machine.valid_modes.append("peer")
+        self.assertIn("No second GPU", cli._untested_placement(machine, USE_CASES["single"]))
+
     def test_unsupported_peer_preview_is_actionable_without_trials(self):
         machine = make_probe()
         machine.valid_modes = []
+        machine.mode_plans["peer"] = {"error": "gpu-mode peer: it runs on one card"}
         with patch.object(cli, "probe_system", return_value=machine), contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(cli.main(["test.basalt", "--json", "--plan-only", "--quick", "--use-case",
                                        "single", "--isolate", "gpu"]), 0)
         result = json.loads(output.getvalue())
         self.assertEqual(result["planned_configs"], 0)
         self.assertIn("peer", result["blocked"])
+        self.assertIn("it runs on one card. Choose No comparison.", result["blocked"])
+        self.assertNotIn("Auto GPU mode", result["blocked"])
         self.assertFalse(result["placement_support"]["peer"])
         self.assertFalse(result["valid"])
         self.assertNotIn("anchor", result)
@@ -1269,6 +1301,27 @@ class QuickComparisonTests(unittest.TestCase):
         self.assertEqual(cli._quick_candidates(anchor, choices, make_probe(), USE_CASES["single"]),
                          [choices[2], choices[1]])
 
+    def test_quick_extends_draft_and_compares_partial_gpu_residency(self):
+        p = make_probe()
+        p.gpu_plan["memory"]["largest_context"]["nvfp4"] = {"starts": 262144, "fits": 131072}
+        anchor = dict(gpu_topology="single", max_context=16384, drafter="dflash2", spec=8,
+                      suffix_draft=3, kv="int8", ple_io="ram")
+        long = dict(anchor, max_context=262144, spec=0, drafter="mtp", suffix_draft=5, ple_io="direct")
+        args = SimpleNamespace(isolate="", compare_config="", use_case="single")
+        shares = {"int8": .377, "nvfp4": .8122}
+        fit = SimpleNamespace(check=lambda c: FitVerdict(ok=True, verdict="ram",
+                                                          experts_on_gpu_share=shares[c["kv"]]))
+        def choose(levels):
+            _, choices, _ = cli._quick_plan(anchor, [long], p, USE_CASES["single"], None, args, fit, levels)
+            return choices[0]
+        expected = dict(anchor, max_context=262144, ple_io="direct")
+        self.assertEqual(choose(["int8", "nvfp4"]), dict(expected, kv="nvfp4"))
+        self.assertEqual(choose(["int8"]), expected)
+        for share in (None, .377, .1):
+            shares["nvfp4"] = share
+            self.assertEqual(choose(["int8", "nvfp4"]), expected)
+        self.assertEqual(long["spec"], 0)
+
     def test_long_context_retains_recommended_draft_strategy(self):
         anchor = dict(gpu_topology="single", max_context=16384, drafter="dflash2", spec=8)
         longer = dict(anchor, max_context=131072)
@@ -1290,6 +1343,7 @@ class PrefillClampTests(unittest.TestCase):
             trial = run_bench_trial("bench", "test.basalt", {"max_context": 16384},
                                     make_probe(), USE_CASES["single"], reps=2)
         self.assertEqual(trial["pp_tps"], 7341)
+        self.assertNotIn("repeat_pp_by_depth", trial)
         self.assertTrue(any("Rejected 1 prefill" in s for s in trial["anomalies"]))
         self.assertFalse(any("70,000" in s for s in trial["anomalies"]))
         self.assertTrue(any("14,336 tokens varied" in s and "5,036.0, 9,646.0 t/s" in s
@@ -1355,12 +1409,18 @@ print('{"results": []}')
     def test_first_and_repeat_rates_do_not_depend_on_row_order(self):
         rows = [{"repetition": i, "test": "tg conv", "tokens": n, "decode_ms": 1000}
                 for i, n in [(2, 80), (1, 50), (3, 90)]]
+        rows.extend({"repetition": i, "test": "pp16384", "engine_tok_s": n, "prompt_tokens": 16384}
+                    for i, n in [(2, 40900), (1, 31000), (3, 40700)])
         with patch("tools.optimize.drivers.subprocess.run") as run:
             run.return_value = subprocess.CompletedProcess([], 0, json.dumps({"results": rows}), "")
             result = run_bench_trial("bench", "model", {}, make_probe(), USE_CASES["single"], reps=3)
         self.assertEqual(result["first_tg_tps"], 50)
         self.assertEqual(result["repeat_tg_tps"], 85)
         self.assertEqual(result["tg_tps"], 80)
+        self.assertEqual(result["first_pp_by_depth"], {"16384": 31000})
+        self.assertEqual(result["repeat_pp_by_depth"], {"16384": 40800})
+        self.assertEqual(result["pp_tps"], 40700)
+        self.assertFalse(any("Prefill" in note for note in result["anomalies"]))
 
     def test_bench_command_uses_clamped_depths(self) -> None:
         stdout = json.dumps({"engine_info": {"spill_bytes": "52409671680", "spill_experts": "4720"},
@@ -1939,6 +1999,82 @@ basalt_preemptions_total 12
 
 
 class FactorTests(unittest.TestCase):
+    def test_two_level_design_samples_both_preferred_formats(self):
+        machine = make_probe()
+        machine.gpu_plan["kv"]["supported"] = ["fp16", "int8", "fp8", "nvfp4"]
+        machine.gpu_plan["memory"]["largest_context"]["nvfp4"] = {"starts": 524288, "fits": 262144}
+        baseline = BaselineSummary("", 0)
+        for name, expected in [("single", "int8"), ("max-context", "nvfp4"), ("agents", "nvfp4")]:
+            goal = USE_CASES[name]
+            cfg = cli.recommend_instant_config(machine, baseline, goal)
+            factors = cli.build_factor_space(machine, baseline, goal)
+            anchor = cli._build_anchor(factors, {}, baseline, cfg, machine, goal, 0)
+            self.assertEqual(anchor["kv"], expected)
+            _, design = cli.select_orthogonal_array(factors, max_levels=2, defaults=anchor)
+            self.assertEqual({c["kv"] for c in design}, {"int8", "nvfp4"})
+
+    def test_instant_fit_retries_nvfp4_and_respects_fixed_kv(self):
+        machine = make_probe()
+        machine.gpu_plan["kv"]["supported"] = ["fp16", "int8", "fp8", "nvfp4"]
+        fit = SimpleNamespace(check=lambda cfg: FitVerdict(ok=cfg["kv"] == "nvfp4", verdict="test"))
+        args = (machine, BaselineSummary("", 0), USE_CASES["single"])
+        self.assertEqual(cli.recommend_instant_config(*args, fit_cache=fit)["kv"], "nvfp4")
+        with self.assertRaisesRegex(RuntimeError, "no fitting config"):
+            cli.recommend_instant_config(*args, fit_cache=fit, pins={"kv": "int8"})
+
+    def test_preferred_kv_respects_support_quality_and_community_hints(self):
+        machine = make_probe()
+        baseline = BaselineSummary("", 0, recommended_kv="fp16", anchor_config={"kv": "fp16"})
+        goal = USE_CASES["single"]
+        for formats, floor, expected in [
+            (["fp16", "nvfp4", "int8"], "auto", "int8"),
+            (["fp16", "nvfp4"], "auto", "nvfp4"),
+            (["fp16", "nvfp4"], "near-lossless", "fp16"),
+            (["int8"], "auto", "int8"),
+            (["fp16", "fp8"], "auto", "fp16"),
+        ]:
+            with self.subTest(formats=formats, floor=floor):
+                machine.gpu_plan["kv"]["supported"] = formats
+                cfg = cli.recommend_instant_config(machine, baseline, goal, min_kv=floor)
+                factors = cli.build_factor_space(machine, baseline, goal, min_kv=floor)
+                anchor = cli._build_anchor(factors, {}, baseline, cfg, machine, goal, 0)
+                self.assertEqual(cfg["kv"], expected)
+                self.assertEqual(anchor["kv"], expected)
+        machine.gpu_plan["kv"]["supported"] = ["nvfp4"]
+        with self.assertRaisesRegex(ValueError, "no near-lossless"):
+            cli.build_factor_space(machine, baseline, goal, min_kv="near-lossless")
+
+    def test_zero_single_card_limit_explains_expert_placement(self):
+        machine = make_probe()
+        machine.mode_plans["peer"] = {"memory": {"largest_context": {"int8": {"fits": 65536}}}}
+        best = trial("first", config={"gpu_topology": "peer", "kv": "int8"})
+        result = cli.describe_selection(best, machine, BaselineSummary("", 0), "")
+        self.assertIn("experts don’t fit on one card", result["reason"])
+        self.assertNotIn("limit of 0", result["reason"])
+
+    def test_max_context_uses_selected_cards_and_respects_caps_and_pins(self):
+        machine = make_probe()
+        machine.profile.vram_tier = "mid"
+        machine.mode_plans["peer"] = {"memory": {"largest_context": {
+            "fp16": {"starts": 131072, "fits": 32768},
+            "int8": {"starts": 65536, "fits": 65536},
+        }}}
+        baseline = BaselineSummary("", 0, recommended_kv="fp16")
+        goal = USE_CASES["max-context"]
+        for cap, forced, expected in [(0, None, "fp16"), (65536, None, "int8"),
+                                      (32768, None, "int8"), (65536, "fp16", "fp16")]:
+            with self.subTest(cap=cap, forced=forced):
+                pins = {"gpu_topology": "peer"}
+                if forced:
+                    pins["kv"] = forced
+                cfg = cli.recommend_instant_config(machine, baseline, goal, max_ctx_cap=cap, pins=pins)
+                factors = cli.build_factor_space(machine, baseline, goal, max_ctx_cap=cap, pins=pins)
+                anchor = cli._build_anchor(factors, pins, baseline, cfg, machine, goal, cap)
+                for choice in (cfg, anchor):
+                    self.assertEqual(choice["kv"], expected)
+                    self.assertEqual(choice["max_context"], cap or 131072)
+                    self.assertEqual(choice["gpu_topology"], "peer")
+
     def test_engine_flags_and_basalt_config_match_config(self) -> None:
         probe = make_probe()
         cfg = {
