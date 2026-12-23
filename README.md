@@ -278,6 +278,10 @@ The Rust tests run without a display. Optimizer tests need NumPy and run without
 
 </details>
 
+## Testing and feedback
+
+Special thanks to [Geoff Goss (@ringleader3)](https://github.com/ringleader3) and Candy, his local AI assistant, for testing Forge on [Windows](https://github.com/giveen/Basalt.Forge/issues/61) and [Linux](https://github.com/giveen/Basalt.Forge/issues/70). Geoff ran the app, reviewed the findings and filed the issues. Candy helped test new builds and write up the results. Their [dual-GPU testing](https://github.com/giveen/Basalt.Forge/issues/63) helped us make it easier to tell two identical cards apart.
+
 ## Credits and licenses
 
 - Fonts: Geist, Geist Mono, and Basalt display fonts. See `assets/fonts/OFL.txt` for the SIL Open Font License notice.
