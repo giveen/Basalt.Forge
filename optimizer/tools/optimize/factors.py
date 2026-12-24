@@ -270,13 +270,30 @@ def build_factor_space(
     if len(topo_levels) > 1:
         factors.append(Factor("gpu_topology", topo_levels, footprint_relevant=True, description="GPU placement mode"))
         if any(m in topo_levels for m in ("peer", "split")) and len(probe.hardware.gpus) >= 2:
-            cards = prof.split_gpus if (pins or {}).get("gpu_topology") == "split" or "peer" not in topo_levels else prof.peer_gpus
-            n_cards = len(cards.split(","))
-            equal_str = ",".join(["1"] * n_cards)
-            ratio_str = _vram_share_ratio(probe, cards)
-            share_levels = ["auto", equal_str]
-            if ratio_str not in share_levels:
-                share_levels.append(ratio_str)
+            override = (factor_overrides or {}).get("gpu_topology")
+            if override:
+                selected_topos = set(override if isinstance(override, (list, tuple, set)) else [override])
+            elif pins and "gpu_topology" in pins:
+                selected_topos = {pins["gpu_topology"]}
+            else:
+                selected_topos = set(topo_levels)
+            share_levels = ["auto"]
+            for mode in ("peer", "split"):
+                if mode not in selected_topos:
+                    continue
+                cards = prof.peer_gpus if mode == "peer" else prof.split_gpus
+                n_cards = len(cards.split(","))
+                if n_cards < 2:
+                    continue
+                for level in (",".join(["1"] * n_cards), _vram_share_ratio(probe, cards)):
+                    if level not in share_levels:
+                        share_levels.append(level)
+            if len(share_levels) == 1:
+                cards = prof.split_gpus if (pins or {}).get("gpu_topology") == "split" or "peer" not in topo_levels else prof.peer_gpus
+                n_cards = len(cards.split(","))
+                for level in (",".join(["1"] * n_cards), _vram_share_ratio(probe, cards)):
+                    if level not in share_levels:
+                        share_levels.append(level)
             factors.append(Factor("gpu_share", share_levels, footprint_relevant=True, description="Multi-GPU relative shares"))
 
     # 2. KV cache format

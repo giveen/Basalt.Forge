@@ -358,6 +358,80 @@ class QuickComparisonTests(unittest.TestCase):
         self.assertEqual(result["placement_support"], {"peer:1,0": True})
         self.assertEqual(result["peer_devices"], "1,0")
 
+    def test_peer_comparison_ignores_leading_zeros_but_keeps_order(self):
+        machine = make_probe()
+        machine.profile.peer_gpus = "0,2"
+        cfg = dict(gpu_topology="peer", kv="fp16", max_context=4096)
+        doc = cli.config_to_basalt_config(cfg, "test.basalt", machine)
+        self.assertEqual(doc["models"][0]["gpu"], "0,2")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "profile.json"
+            path.write_text(json.dumps(doc))
+            cli._comparison_candidate(path, "test.basalt", cfg, machine, {"peer_devices": "00,2"})
+            with self.assertRaisesRegex(ValueError, "peer_devices"):
+                cli._comparison_candidate(path, "test.basalt", cfg, machine, {"peer_devices": "2,0"})
+
+    def test_share_levels_follow_topology_factor_overrides(self):
+        machine = make_probe()
+        machine.hardware.gpus.append(GpuInfo(2, "Test GPU 2", "qwen35moe", 32768, h2d_gbps=25.0))
+        machine.profile.peer_gpus = "0,2"
+        machine.profile.split_gpus = "0,1,2"
+        baseline = BaselineSummary("", 0)
+        uc = USE_CASES["single"]
+        split_levels = next(
+            f.levels for f in cli.build_factor_space(
+                machine, baseline, uc, factor_overrides={"gpu_topology": ["split"]})
+            if f.name == "gpu_share")
+        self.assertIn("1,1,1", split_levels)
+        cli.build_factor_space(
+            machine, baseline, uc, factor_overrides={"gpu_topology": ["split"]},
+            pins={"gpu_share": "1,1,1"})
+        both = cli.build_factor_space(
+            machine, baseline, uc, factor_overrides={"gpu_topology": ["peer", "split"]})
+        levels = next(f.levels for f in both if f.name == "gpu_share")
+        self.assertIn("1,1", levels)
+        self.assertIn("1,1,1", levels)
+
+    def test_resume_rejects_a_changed_automatic_peer_group(self):
+        first = make_probe()
+        second = make_probe()
+        second.profile.peer_gpus = "0,2"
+        calls = []
+
+        def measure(_bench, _model, config, _probe, uc, **kwargs):
+            calls.append(config)
+            return {"status": "OK", "tg_tps": 100.0, "pp_tps": 1500.0,
+                    "pp_by_depth": {"16384": 1500}, "fixtures": "conv",
+                    "context": config.get("max_context", 8192),
+                    "valid_reps": kwargs["reps"]}
+
+        base = ["test.basalt", "--json", "--run", "--quick", "--use-case", "single",
+                "--no-fit-prune", "--no-probe-ceiling", "--pin", "gpu_topology=peer"]
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(cli, "run_bench_trial", side_effect=measure),
+            patch.object(cli, "_validate_config", return_value=True),
+        ):
+            with patch.object(cli, "probe_system", return_value=first):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    code = cli.main([*base, "--max-runs", "1", "--community-dir", tmp, "--out", tmp])
+                self.assertEqual(code, 0)
+            path = Path(tmp) / "trials.jsonl"
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            rows[0]["anomalies"] = ["Throughput varied by 40%."]
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            with patch.object(cli, "probe_system", return_value=second):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    code = cli.main([*base, "--community-dir", tmp, "--resume", tmp,
+                                     "--retry-flagged"])
+                self.assertEqual(code, 2)
+                self.assertIn("Automatic peer placement changed", json.loads(out.getvalue())["error"])
+            self.assertEqual(len(calls), 1)
+            summary = json.loads((Path(tmp) / "summary.json").read_text())
+            self.assertEqual(summary["trials"][0]["trial_id"], "t001")
+
     def test_one_card_uses_the_visible_index_in_plans_flags_and_saved_profiles(self):
         machine = make_probe()
         with patch.object(probe, "_probe_hardware", return_value=machine.hardware), \

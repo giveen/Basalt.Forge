@@ -91,6 +91,29 @@ fn requested_placement(form: &FormOptions) -> Option<&str> {
         .filter(|v| matches!(*v, "peer" | "split"))
 }
 
+// Keep a run on the group its placement preview showed instead of probing again.
+fn bind_previewed_peer_group(options: &mut FormOptions, cards: &str) {
+    if options.mode != Mode::Run
+        || requested_placement(options) != Some("peer")
+        || optimizer::peer_devices(&options.pins).is_some()
+        || cards.split(',').count() < 2
+        || options.factors.lines().any(|line| {
+            line.split_once('=')
+                .is_some_and(|(k, _)| k.trim() == "gpu_topology")
+        })
+    {
+        return;
+    }
+    let mut bound = options.clone();
+    if !bound.pins.is_empty() {
+        bound.pins.push('\n');
+    }
+    bound.pins.push_str(&format!("peer_devices={cards}"));
+    if optimizer::validate_options(&bound).is_ok() {
+        *options = bound;
+    }
+}
+
 pub struct Forge {
     pub s: ForgeState,
     pub inputs: HashMap<&'static str, Entity<Input>>,
@@ -1441,13 +1464,23 @@ impl Forge {
             }
         };
         let model_buf = PathBuf::from(&model.path);
-        let options = match self.run_options(model.has_vision == Some(false)) {
+        let mut options = match self.run_options(model.has_vision == Some(false)) {
             Ok(f) => f,
             Err(err) => {
                 self.notice(err, true);
                 return;
             }
         };
+        if let Some(cards) = self
+            .s
+            .placement
+            .as_ref()
+            .filter(|(model, _)| model == &self.s.settings.model_path)
+            .filter(|(_, info)| info["peer"].as_bool() == Some(true))
+            .and_then(|(_, info)| info["peer_devices"].as_str())
+        {
+            bind_previewed_peer_group(&mut options, cards);
+        }
         let runs_base = PathBuf::from(&self.s.settings.runs_dir);
         let request = match optimizer::prepare_request(
             &report.root,
@@ -2508,6 +2541,40 @@ mod tests {
         assert_eq!(super::requested_placement(&form), None);
         form.pins.push_str("\ngpu_topology = split");
         assert_eq!(super::requested_placement(&form), Some("split"));
+    }
+
+    #[test]
+    fn run_binds_the_previewed_automatic_peer_group() {
+        let options = |pins: &str, factors: &str, mode: super::Mode| {
+            let mut options = super::FormOptions {
+                mode,
+                pins: pins.into(),
+                factors: factors.into(),
+                ..Default::default()
+            };
+            super::bind_previewed_peer_group(&mut options, "0,2");
+            options
+        };
+        assert_eq!(
+            options("gpu_topology=peer", "", super::Mode::Run).pins,
+            "gpu_topology=peer\npeer_devices=0,2"
+        );
+        assert_eq!(
+            options("gpu_topology=peer\npeer_devices=2,0", "", super::Mode::Run).pins,
+            "gpu_topology=peer\npeer_devices=2,0"
+        );
+        assert_eq!(
+            options("gpu_topology=peer", "", super::Mode::Plan).pins,
+            "gpu_topology=peer"
+        );
+        assert_eq!(
+            options("gpu_topology=split", "", super::Mode::Run).pins,
+            "gpu_topology=split"
+        );
+        assert_eq!(
+            options("gpu_topology=peer", "gpu_topology=split", super::Mode::Run).pins,
+            "gpu_topology=peer"
+        );
     }
 
     use super::{

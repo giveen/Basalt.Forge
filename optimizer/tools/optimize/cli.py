@@ -475,6 +475,44 @@ def _load_morris(raw: Any) -> list[MorrisEffect]:
     return effects
 
 
+def _card_ids(raw: Any) -> list[int] | None:
+    if not isinstance(raw, str):
+        return None
+    parts = raw.split(",")
+    if not parts or any(not part for part in parts):
+        return None
+    try:
+        return [int(part) for part in parts]
+    except ValueError:
+        return None
+
+
+def _auto_peer_group_changed(previous_probe: dict[str, Any], probe, pins: dict[str, Any],
+                             factor_overrides: dict[str, list[Any]]) -> str | None:
+    topology = pins.get("gpu_topology")
+    if topology:
+        automatic_peer = topology == "peer"
+    elif "gpu_topology" in factor_overrides:
+        automatic_peer = "peer" in (factor_overrides.get("gpu_topology") or [])
+    else:
+        automatic_peer = "peer" in probe.valid_modes
+    if not automatic_peer:
+        return None
+    prior_profile = previous_probe.get("profile")
+    if not isinstance(prior_profile, dict):
+        return None
+    prior_group = prior_profile.get("peer_gpus")
+    if not isinstance(prior_group, str) or not prior_group:
+        return None
+    prior_modes = previous_probe.get("valid_modes")
+    prior_supported = "peer" in prior_modes if isinstance(prior_modes, list) else None
+    supported = "peer" in probe.valid_modes
+    if prior_group == probe.profile.peer_gpus and prior_supported in (None, supported):
+        return None
+    return (f"Automatic peer placement changed from GPU {prior_group} to GPU {probe.profile.peer_gpus}. "
+            "Start a new run to keep earlier trials with the card group that measured them.")
+
+
 def _comparison_candidate(path, model, anchor, probe, pins):
     """Import only settings Forge can preserve through a config round trip."""
     try:
@@ -509,8 +547,10 @@ def _comparison_candidate(path, model, anchor, probe, pins):
     if reserve:
         cfg["ram_reserve_mib"] = reserve
     for key, value in pins.items():
-        if key == "peer_devices" and entry.get("gpu") == value and cfg["gpu_topology"] == "peer":
-            continue
+        if key == "peer_devices" and cfg["gpu_topology"] == "peer":
+            cards = _card_ids(value)
+            if cards is not None and _card_ids(entry.get("gpu")) == cards:
+                continue
         if key == "gpu_device" and entry.get("gpu") == str(value) and cfg["gpu_topology"] == "single":
             continue
         if cfg.get(key) != value:
@@ -1102,6 +1142,18 @@ def _execute(ap, a):
     if a.workload == "quality" and grading and grading not in ({1}, {2}):
         ap.error("This run contains incompatible answer scores. Start a new Quality run.")
     quality_version = 1 if grading == {1} else 2
+    if previous and peer_selection is None:
+        probe_path = out_dir / "probe.json"
+        try:
+            prior_probe = json.loads(probe_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            prior_probe = None
+        if isinstance(prior_probe, dict):
+            changed = _auto_peer_group_changed(prior_probe, probe, pins, factor_overrides)
+            if changed:
+                print(json.dumps({"error": changed}) if a.json else f"error: {changed}",
+                      file=sys.stdout if a.json else sys.stderr)
+                return 2
     ledger.save_json("probe.json", probe.to_dict())
     ledger.save_json("baseline.json", baseline.to_dict())
 
