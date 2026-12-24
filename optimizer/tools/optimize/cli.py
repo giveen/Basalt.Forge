@@ -44,6 +44,7 @@ from .factors import (
     config_to_engine_flags,
     config_to_server_flags,
     memory_context,
+    normalize_gpu_share,
     prefer_direct,
     prefer_resident_kv,
     recommend_instant_config,
@@ -495,7 +496,9 @@ def _auto_peer_group_changed(previous_probe: dict[str, Any], probe, pins: dict[s
     elif "gpu_topology" in factor_overrides:
         automatic_peer = "peer" in (factor_overrides.get("gpu_topology") or [])
     else:
-        automatic_peer = "peer" in probe.valid_modes
+        prior_modes = previous_probe.get("valid_modes")
+        automatic_peer = ("peer" in probe.valid_modes
+                          or (isinstance(prior_modes, list) and "peer" in prior_modes))
     if not automatic_peer:
         return None
     prior_profile = previous_probe.get("profile")
@@ -509,8 +512,21 @@ def _auto_peer_group_changed(previous_probe: dict[str, Any], probe, pins: dict[s
     supported = "peer" in probe.valid_modes
     if prior_group == probe.profile.peer_gpus and prior_supported in (None, supported):
         return None
-    return (f"Automatic peer placement changed from GPU {prior_group} to GPU {probe.profile.peer_gpus}. "
-            "Start a new run to keep earlier trials with the card group that measured them.")
+    if prior_group != probe.profile.peer_gpus:
+        return (f"Automatic peer placement changed from GPU {prior_group} to GPU {probe.profile.peer_gpus}. "
+                "Start a new run to keep earlier trials with the card group that measured them.")
+    return (f"Automatic peer placement changed (Peer support was {prior_supported}, now {supported}). "
+            "Start a new run to keep earlier trials with the placement that measured them.")
+
+
+def _used_peer_placement(trials: list[dict[str, Any]]) -> bool:
+    return any(isinstance(row.get("config"), dict)
+               and row["config"].get("gpu_topology") == "peer" for row in trials)
+
+
+def _peer_probe_inconclusive(probe) -> bool:
+    plan = probe.mode_plans.get("peer") if isinstance(probe.mode_plans, dict) else None
+    return isinstance(plan, dict) and bool(plan.get("inconclusive"))
 
 
 def _comparison_candidate(path, model, anchor, probe, pins):
@@ -1049,13 +1065,15 @@ def _execute(ap, a):
             if reference:
                 oa_name = "Auto · native context first, second profile if below community target"
             preview_candidates = [anchor, *choices[:max(0, planned - 1)]]
-            preview_candidates = [_apply_vision(c, probe, a) for c in preview_candidates]
+            preview_candidates = [normalize_gpu_share(_apply_vision(c, probe, a), probe)
+                                  for c in preview_candidates]
             anchor = preview_candidates[0]
         else:
-            anchor = _apply_vision(anchor, probe, a)
+            anchor = normalize_gpu_share(_apply_vision(anchor, probe, a), probe)
         # Show which levels the initial design actually uses. Extra columns
         # beyond the array's capacity stay fixed until a later refinement.
-        design = preview_candidates or [_size_context(c, probe, uc, a) for c in cfgs]
+        design = preview_candidates or [
+            normalize_gpu_share(_size_context(c, probe, uc, a), probe) for c in cfgs]
         factor_plan = []
         for factor in factors:
             sampled = []
@@ -1142,20 +1160,39 @@ def _execute(ap, a):
     if a.workload == "quality" and grading and grading not in ({1}, {2}):
         ap.error("This run contains incompatible answer scores. Start a new Quality run.")
     quality_version = 1 if grading == {1} else 2
-    if previous and peer_selection is None:
-        probe_path = out_dir / "probe.json"
+    probe_path = out_dir / "probe.json"
+    prior_probe: dict[str, Any] | None = None
+    if previous and probe_path.is_file():
         try:
-            prior_probe = json.loads(probe_path.read_text(encoding="utf-8"))
+            loaded_probe = json.loads(probe_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            prior_probe = None
-        if isinstance(prior_probe, dict):
-            changed = _auto_peer_group_changed(prior_probe, probe, pins, factor_overrides)
-            if changed:
-                print(json.dumps({"error": changed}) if a.json else f"error: {changed}",
-                      file=sys.stdout if a.json else sys.stderr)
-                return 2
-    ledger.save_json("probe.json", probe.to_dict())
-    ledger.save_json("baseline.json", baseline.to_dict())
+            loaded_probe = None
+        if isinstance(loaded_probe, dict):
+            prior_probe = loaded_probe
+    peer_inconclusive = _peer_probe_inconclusive(probe)
+    if isinstance(prior_probe, dict) and peer_selection is None and peer_inconclusive:
+        prior_profile = prior_probe.get("profile")
+        prior_modes = prior_probe.get("valid_modes")
+        prior_group = prior_profile.get("peer_gpus") if isinstance(prior_profile, dict) else None
+        if (isinstance(prior_modes, list) and "peer" in prior_modes
+                and isinstance(prior_group, str) and "," in prior_group):
+            # Keep the last verified Peer placement when this probe could not confirm one.
+            probe.profile.peer_gpus = prior_group
+            if "peer" not in probe.valid_modes:
+                probe.valid_modes.append("peer")
+            prior_plans = prior_probe.get("mode_plans")
+            if isinstance(prior_plans, dict) and isinstance(prior_plans.get("peer"), dict):
+                probe.mode_plans["peer"] = prior_plans["peer"]
+    if (isinstance(prior_probe, dict) and peer_selection is None
+            and _used_peer_placement(previous)):
+        changed = _auto_peer_group_changed(prior_probe, probe, pins, factor_overrides)
+        if changed:
+            print(json.dumps({"error": changed}) if a.json else f"error: {changed}",
+                  file=sys.stdout if a.json else sys.stderr)
+            return 2
+    if not (isinstance(prior_probe, dict) and peer_inconclusive):
+        ledger.save_json("probe.json", probe.to_dict())
+        ledger.save_json("baseline.json", baseline.to_dict())
 
     cache = MeasurementCache(out_dir.resolve().parent / ".forge-cache", repo_root,
                              engine_bin, bench_bin, resolved_model, probe,
@@ -1234,6 +1271,7 @@ def _execute(ap, a):
             cfg = _size_context(cfg, probe, uc, a)
         if not retry_key or confirm:
             cfg = _apply_vision(cfg, probe, a)
+        cfg = normalize_gpu_share(cfg, probe)
         ckey = retry_key or config_key({"config": cfg, "context": context})
         existing = ledger.get(ckey)
         reusable = (not a.compare_config and not a.isolate and not confirm and existing is not None
