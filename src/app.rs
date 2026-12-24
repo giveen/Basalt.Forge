@@ -1330,6 +1330,9 @@ impl Forge {
     }
 
     pub fn needs_placement_preview(&self, form: &FormOptions) -> bool {
+        if let Some(cards) = optimizer::peer_devices(&form.pins) {
+            return self.placement_supported(&format!("peer:{cards}")) != Some(true);
+        }
         requested_placement(form).is_some_and(|mode| self.placement_supported(mode).is_none())
     }
 
@@ -1338,6 +1341,7 @@ impl Forge {
         f.reserve_memory(&self.s.reserves)?;
         optimizer::validate_options(&f)?;
         if let Some(mode) = requested_placement(&f)
+            && optimizer::peer_devices(&f.pins).is_none()
             && self.placement_supported(mode) == Some(false)
         {
             let action = if f.isolate == "gpu" {

@@ -294,6 +294,70 @@ class QuickComparisonTests(unittest.TestCase):
             self.assertEqual(pack.expert_types, [16, 17, 19, 22])
             self.assertEqual(pack.quant, "IQ1_M")
 
+    def test_mixed_peer_selection_uses_the_installed_planner(self):
+        machine = make_probe()
+        machine.hardware.gpus = [
+            GpuInfo(0, "5070", "12.0", 12288),
+            GpuInfo(1, "2080 Ti", "7.5", 11264),
+            GpuInfo(2, "3060", "8.6", 12288),
+        ]
+        attempts = []
+
+        def plan(engine, model, args):
+            if "peer" in args:
+                attempts.append(args[1])
+                if "1" in args[1].split(","):
+                    return {"error": "2080 Ti is sm_75"}
+            return {"error": "", "devices": args[1]}
+
+        with (patch.object(probe, "_probe_hardware", return_value=machine.hardware),
+              patch.object(probe, "_run_cmd", return_value=(0, "", "")),
+              patch.object(probe, "_probe_pack", return_value=machine.pack),
+              patch.object(probe, "_run_gpu_plan", side_effect=plan)):
+            result = probe.probe_system("a.basalt", "engine", "bench", "device", ".")
+            self.assertEqual(attempts, ["0,2,1", "0,2", "0,1"])
+            self.assertIn("peer", result.valid_modes)
+            self.assertEqual(result.mode_plans["peer"]["rejected"], {"1": "2080 Ti is sm_75"})
+            self.assertEqual(result.profile.split_gpus, "0")
+            self.assertEqual(len(result.hardware.gpus), 3)
+            cfg = {"gpu_topology": "peer"}
+            self.assertEqual(config_to_engine_flags(cfg, result)[:4], ["--gpu", "0,2", "--gpu-mode", "peer"])
+            self.assertEqual(config_to_basalt_config(cfg, "a.basalt", result)["models"][0]["gpu"], "0,2")
+            for ids in ([0], [0, 0], [0, 3], [0, True]):
+                with self.assertRaisesRegex(ValueError, "visible peer"):
+                    probe.probe_system("a.basalt", "engine", "bench", "device", ".", peer_devices=ids)
+            attempts.clear()
+            manual = probe.probe_system("a.basalt", "engine", "bench", "device", ".", peer_devices=[2, 0, 1])
+            self.assertEqual(attempts, ["2,0,1"])
+            self.assertNotIn("peer", manual.valid_modes)
+            self.assertEqual(manual.profile.main_gpu, 2)
+
+    def test_peer_group_must_pass_together(self):
+        for last in ({"error": ""}, {"error": "only one peer"}, {"error": "timeout", "inconclusive": True}):
+            profile = probe.HardwareProfile(peer_gpus="0,2,3,1")
+            replies = [{"error": "bad group"}, {"devices": "0,2"}, {"devices": "0,3"},
+                       {"error": "unsupported"}, last]
+            with patch.object(probe, "_run_gpu_plan", side_effect=replies) as check:
+                plan = probe._peer_plan("engine", Path("a.basalt"), profile, False)
+                self.assertEqual(check.call_args.args[2][1], "0,2,3")
+                if last.get("inconclusive"):
+                    self.assertTrue(plan["inconclusive"])
+                else:
+                    self.assertEqual(profile.peer_gpus, "0,2" if last["error"] else "0,2,3")
+                    self.assertFalse(plan.get("error"))
+
+    def test_peer_pin_preserves_order_and_scopes_preview_support(self):
+        machine = make_probe()
+        machine.profile.peer_gpus = "1,0"
+        machine.valid_modes = ["peer"]
+        with patch.object(cli, "probe_system", return_value=machine) as run, contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cli.main(["test.basalt", "--json", "--plan-only", "--quick", "--use-case",
+                                       "single", "--pin", "gpu_topology=peer", "--pin", "peer_devices=1,0"]), 0)
+        result = json.loads(output.getvalue())
+        self.assertEqual(run.call_args.kwargs["peer_devices"], [1, 0])
+        self.assertEqual(result["placement_support"], {"peer:1,0": True})
+        self.assertEqual(result["peer_devices"], "1,0")
+
     def test_one_card_uses_the_visible_index_in_plans_flags_and_saved_profiles(self):
         machine = make_probe()
         with patch.object(probe, "_probe_hardware", return_value=machine.hardware), \

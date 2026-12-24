@@ -455,8 +455,7 @@ impl Forge {
                 .enumerate()
                 .filter(|(_, (_, mode))| {
                     (*mode != "pool" || matches!(form.goal, Goal::Agents | Goal::MultiUser))
-                        && (!matches!(*mode, "peer" | "split")
-                            || self.placement_supported(mode) != Some(false))
+                        && (*mode != "split" || self.placement_supported(mode) != Some(false))
                 })
                 .map(|(i, (name, mode))| {
                     choice_chip(
@@ -474,10 +473,67 @@ impl Forge {
                 }),
         );
         let mut options = col().gap(px(6.)).child(modes);
-        if self.placement_supported("peer") == Some(false)
-            || self.placement_supported("split") == Some(false)
-        {
+        if self.placement_supported("split") == Some(false) {
             options=options.child(label("Basalt ruled out some GPU modes for this pack. Rescan Hardware to check again.",12.,MUTED).w_full());
+        }
+        if selected == "peer"
+            && let Some(cards) = self
+                .s
+                .report
+                .as_ref()
+                .and_then(|r| r.hardware["gpus"].as_array())
+        {
+            let manual = crate::optimizer::peer_devices(&form.pins);
+            let preview = self
+                .s
+                .placement
+                .as_ref()
+                .filter(|(model, _)| model == &self.s.settings.model_path && manual.is_none())
+                .map(|(_, info)| info);
+            let devices = manual.or_else(|| preview?["peer_devices"].as_str());
+            options = options.child(label("Select the primary GPU first, then its peers. Select Peer again for automatic selection.",12.,MUTED).w_full());
+            if manual.is_none() && self.placement_supported("peer") == Some(false) {
+                options = options.child(
+                    label(
+                        "Automatic placement failed. Select cards manually or choose Auto.",
+                        12.,
+                        MUTED,
+                    )
+                    .w_full(),
+                );
+            }
+            for (index, gpu) in cards.iter().enumerate() {
+                let position =
+                    devices.and_then(|ids| ids.split(',').position(|id| id.parse() == Ok(index)));
+                let role = match position {
+                    Some(0) => "Primary",
+                    Some(_) => "Peer",
+                    None if devices.is_some() => "Excluded",
+                    None => "Automatic",
+                };
+                let name = crate::install::gpu_label(gpu);
+                options = options.child(choice_chip(
+                    cx,
+                    ("peer-device", index),
+                    format!("GPU {index} · {name} · {role}"),
+                    position.is_some(),
+                    move |ui, cx| {
+                        let pins = toggle_peer(&ui.s.form.pins, index);
+                        ui.s.form.pins = pins.clone();
+                        ui.set_input("pins", &pins, cx);
+                        cx.notify();
+                    },
+                ));
+                if let Some(reason) =
+                    preview.and_then(|info| info["rejected"][index.to_string()].as_str())
+                {
+                    options = options.child(label(reason.to_owned(), 12., MUTED).w_full());
+                }
+            }
+            if let Some(reason) = preview.and_then(|info| info["group_error"].as_str()) {
+                options =
+                    options.child(label(format!("Using one peer. {reason}"), 12., MUTED).w_full());
+            }
         }
         if selected == "single"
             && let Some(cards) = self
@@ -1514,8 +1570,9 @@ impl Forge {
 fn custom_changes(f: &crate::optimizer::FormOptions, d: &crate::optimizer::FormOptions) -> usize {
     [
         f.pins.lines().any(|s| {
-            s.split_once('=')
-                .is_some_and(|(key, _)| matches!(key.trim(), "gpu_topology" | "gpu_device"))
+            s.split_once('=').is_some_and(|(key, _)| {
+                matches!(key.trim(), "gpu_topology" | "gpu_device" | "peer_devices")
+            })
         }),
         f.max_ctx != d.max_ctx,
         f.parallel != d.parallel,
@@ -1564,13 +1621,31 @@ fn gpu_device(pins: &str) -> Option<usize> {
         .rfind(|(k, _)| k.trim() == "gpu_device")
         .and_then(|(_, v)| v.trim().parse().ok())
 }
+fn toggle_peer(pins: &str, index: usize) -> String {
+    let mut ids: Vec<_> = crate::optimizer::peer_devices(pins)
+        .into_iter()
+        .flat_map(|v| v.split(','))
+        .collect();
+    let id = index.to_string();
+    if ids.contains(&id.as_str()) {
+        ids.retain(|v| *v != id);
+    } else {
+        ids.push(&id);
+    }
+    let mut pins = with_gpu_mode(pins, "peer");
+    if !ids.is_empty() {
+        pins.push_str(&format!("\npeer_devices={}", ids.join(",")));
+    }
+    pins
+}
+
 fn with_gpu_mode(pins: &str, mode: &str) -> String {
     let mut lines = pins
         .lines()
         .filter(|line| {
-            !line
-                .split_once('=')
-                .is_some_and(|(key, _)| matches!(key.trim(), "gpu_topology" | "gpu_device"))
+            !line.split_once('=').is_some_and(|(key, _)| {
+                matches!(key.trim(), "gpu_topology" | "gpu_device" | "peer_devices")
+            })
         })
         .map(str::to_owned)
         .collect::<Vec<_>>();
@@ -1582,6 +1657,19 @@ fn with_gpu_mode(pins: &str, mode: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn peer_selection_preserves_order_and_resets_with_mode() {
+        let first = super::toggle_peer("kv=int8", 2);
+        let pair = super::toggle_peer(&first, 0);
+        assert_eq!(pair, "kv=int8\ngpu_topology=peer\npeer_devices=2,0");
+        assert_eq!(super::toggle_peer(&pair, 0), first);
+        assert_eq!(
+            super::with_gpu_mode(&pair, "peer"),
+            "kv=int8\ngpu_topology=peer"
+        );
+        assert_eq!(super::with_gpu_mode(&pair, ""), "kv=int8");
+    }
+
     #[test]
     fn download_targets_the_selected_folder_and_quotes_it() {
         assert_eq!(

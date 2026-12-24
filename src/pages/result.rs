@@ -2214,6 +2214,34 @@ impl Forge {
                 )
                 .child(plan_field(doc, "gpu_topology", "GPU mode", "GPU modes"))
                 .when_some(
+                    doc["peer_devices"]
+                        .as_str()
+                        .filter(|_| plan_values(doc, "gpu_topology").contains("Peer")),
+                    |d, ids| {
+                        let cards = ids
+                            .split(',')
+                            .map(|id| gpu_name(&doc["gpu_labels"], id))
+                            .collect::<Vec<_>>()
+                            .join(" → ");
+                        let mut rows = d.child(summary_line("Primary → peers", cards));
+                        let support = &doc["placement_support"];
+                        if let Some(rejected) = support["rejected"].as_object() {
+                            for (id, reason) in rejected {
+                                if let Some(why) = reason.as_str() {
+                                    rows = rows.child(summary_line(
+                                        "Excluded",
+                                        format!("GPU {id} · {why}"),
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(why) = support["group_error"].as_str() {
+                            rows = rows.child(summary_line("Using one peer", why.to_owned()));
+                        }
+                        rows
+                    },
+                )
+                .when_some(
                     doc["single_gpu"].as_u64().filter(|_| {
                         doc["anchor"]["gpu_topology"].as_str().unwrap_or("single") == "single"
                             || doc["candidates"].as_array().is_some_and(|rows| {

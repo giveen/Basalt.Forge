@@ -270,9 +270,10 @@ def build_factor_space(
     if len(topo_levels) > 1:
         factors.append(Factor("gpu_topology", topo_levels, footprint_relevant=True, description="GPU placement mode"))
         if any(m in topo_levels for m in ("peer", "split")) and len(probe.hardware.gpus) >= 2:
-            n_cards = len(probe.hardware.gpus)
+            cards = prof.split_gpus if (pins or {}).get("gpu_topology") == "split" or "peer" not in topo_levels else prof.peer_gpus
+            n_cards = len(cards.split(","))
             equal_str = ",".join(["1"] * n_cards)
-            ratio_str = _vram_share_ratio(probe, prof.peer_gpus)
+            ratio_str = _vram_share_ratio(probe, cards)
             share_levels = ["auto", equal_str]
             if ratio_str not in share_levels:
                 share_levels.append(ratio_str)

@@ -153,7 +153,7 @@ def _detect_os_name() -> str:
     return "Linux"
 
 
-def classify_hardware(hw: HardwareInfo) -> HardwareProfile:
+def classify_hardware(hw: HardwareInfo, *, ordered_peers: bool = False) -> HardwareProfile:
     gpus = hw.gpus
     if not gpus:
         ram_gib = hw.ram_total_mib / 1024.0
@@ -171,8 +171,8 @@ def classify_hardware(hw: HardwareInfo) -> HardwareProfile:
     def placement_order(g: GpuInfo) -> tuple[int, int]:
         return -g.vram_mib, g.index
 
-    main = min(bw_gpus, key=placement_order)
-    others_all = sorted((g for g in gpus if g.index != main.index), key=placement_order)
+    main = gpus[0] if ordered_peers else min(bw_gpus, key=placement_order)
+    others_all = gpus[1:] if ordered_peers else sorted((g for g in gpus if g.index != main.index), key=placement_order)
     others_bw = [g for g in others_all if g in bw_gpus]
     peer_gpus = ",".join(str(g.index) for g in [main, *others_all])
     split_gpus = ",".join(str(g.index) for g in [main, *others_bw])
@@ -735,6 +735,50 @@ def _qwen4exp_mode_errors(pack: PackInfo) -> dict[str, str]:
     return errors
 
 
+def _peer_plan(engine_bin: str, model: Path, profile: HardwareProfile, manual: bool) -> dict[str, Any]:
+    def check(cards: str) -> dict[str, Any]:
+        plan = _run_gpu_plan(engine_bin, model, ["--gpu", cards, "--gpu-mode", "peer"])
+        if not plan or (not plan.get("error") and plan.get("mode", "peer") != "peer"):
+            return {"error": "Basalt did not return a peer plan", "inconclusive": True}
+        return plan
+
+    # A pack can require more than two cards. Keep a working full plan even
+    # when individual pairs would have too little memory.
+    full = check(profile.peer_gpus)
+    main, *others = profile.peer_gpus.split(",")
+    if manual or len(others) < 2 or not full.get("error") or full.get("inconclusive"):
+        return full
+
+    pairs = {}
+    rejected = {}
+    for card in others:
+        pair = check(f"{main},{card}")
+        if pair.get("inconclusive"):
+            return pair
+        if pair.get("error"):
+            rejected[card] = pair["error"]
+        else:
+            pairs[card] = pair
+    if not pairs:
+        return {**full, "rejected": rejected}
+
+    selected = ",".join([main, *pairs])
+    if len(pairs) == 1:
+        plan = next(iter(pairs.values()))
+    else:
+        plan = full if selected == profile.peer_gpus else check(selected)
+        if plan.get("inconclusive"):
+            return plan
+        if plan.get("error"):
+            # A model may limit the number of peers. Use the first verified
+            # pair in placement order and report the group refusal separately.
+            card = next(iter(pairs))
+            selected = f"{main},{card}"
+            plan = {**pairs[card], "group_error": plan["error"]}
+    profile.peer_gpus = selected
+    return {**plan, "rejected": rejected}
+
+
 def probe_system(
     model_path: str | Path,
     engine_bin: str,
@@ -743,6 +787,7 @@ def probe_system(
     repo_root: str | Path,
     *,
     gpu_device: int | None = None,
+    peer_devices: list[int] | None = None,
 ) -> ProbeResult:
     model_p = Path(model_path).resolve()
     root_p = Path(repo_root).resolve()
@@ -763,7 +808,13 @@ def probe_system(
         if len(selected) != 1:
             raise ValueError(f"GPU {gpu_device} is unavailable. Rescan hardware and select a visible GPU.")
         hw.gpus = selected
-    profile = classify_hardware(hw)
+    if peer_devices is not None:
+        visible = {gpu.index: gpu for gpu in hw.gpus}
+        if (len(peer_devices) < 2 or any(type(i) is not int or i not in visible for i in peer_devices)
+                or len(set(peer_devices)) != len(peer_devices)):
+            raise ValueError("Select a primary GPU and at least one different visible peer GPU.")
+        hw.gpus = [visible[i] for i in peer_devices]
+    profile = classify_hardware(hw, ordered_peers=peer_devices is not None)
 
     primary_plan = _run_gpu_plan(engine_bin, model_p, ["--gpu", str(profile.main_gpu)])
     if primary_plan.get("model"):
@@ -788,7 +839,7 @@ def probe_system(
     pool_eligible = False
 
     if len(profile.peer_gpus.split(",")) >= 2:
-        plan_peer = _run_gpu_plan(engine_bin, model_p, ["--gpu", profile.peer_gpus, "--gpu-mode", "peer"])
+        plan_peer = _peer_plan(engine_bin, model_p, profile, peer_devices is not None)
         mode_plans["peer"] = plan_peer
         if not plan_peer.get("error"):
             valid_modes.append("peer")

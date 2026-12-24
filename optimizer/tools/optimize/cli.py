@@ -99,8 +99,8 @@ def _parse_pins(items: list[str]) -> dict[str, Any]:
     pins = {k: v[0] for k, v in parsed.items() if v}
     for item in items:
         name, sep, value = item.partition("=")
-        if sep and name.strip() == "gpu_share":
-            pins["gpu_share"] = value.strip()
+        if sep and name.strip() in ("gpu_share", "peer_devices"):
+            pins[name.strip()] = value.strip()
     return pins
 
 
@@ -509,6 +509,8 @@ def _comparison_candidate(path, model, anchor, probe, pins):
     if reserve:
         cfg["ram_reserve_mib"] = reserve
     for key, value in pins.items():
+        if key == "peer_devices" and entry.get("gpu") == value and cfg["gpu_topology"] == "peer":
+            continue
         if key == "gpu_device" and entry.get("gpu") == str(value) and cfg["gpu_topology"] == "single":
             continue
         if cfg.get(key) != value:
@@ -775,6 +777,13 @@ def _execute(ap, a):
             ap.error("Choose a different output path to preserve the comparison profile.")
     factor_overrides = _parse_kv_pairs(a.factor)
     device = pins.pop("gpu_device", None)
+    peer_selection = pins.pop("peer_devices", None)
+    peer_devices = None
+    if peer_selection is not None:
+        if (pins.get("gpu_topology") != "peer" or "gpu_topology" in factor_overrides
+                or a.isolate == "gpu" or not re.fullmatch(r"[0-9]+(,[0-9]+)+", peer_selection)):
+            ap.error("Choose Peer and at least two visible GPUs in order, e.g. peer_devices=0,2.")
+        peer_devices = [int(i) for i in peer_selection.split(",")]
     if device is not None:
         if type(device) is not int or device < 0 or len(_parse_kv_pairs(a.pin)["gpu_device"]) != 1:
             ap.error("Select a single visible GPU index.")
@@ -782,7 +791,8 @@ def _execute(ap, a):
                 or "gpu_topology" in factor_overrides or a.isolate == "gpu"):
             ap.error("A GPU device pin requires One card without GPU comparisons or placement overrides.")
     try:
-        probe = probe_system(model_path, engine_bin, bench_bin, device_bin, repo_root, gpu_device=device)
+        probe = probe_system(model_path, engine_bin, bench_bin, device_bin, repo_root,
+                             gpu_device=device, peer_devices=peer_devices)
     except ValueError as exc:
         ap.error(str(exc))
     diagnostics.hardware(probe)
@@ -944,15 +954,25 @@ def _execute(ap, a):
         requested = "peer" if a.isolate == "gpu" else pins.get("gpu_topology")
         support = {mode: mode in probe.valid_modes for mode in ("peer", "split")
                    if not probe.mode_plans.get(mode, {}).get("inconclusive")}
+        peer_plan = probe.mode_plans.get("peer", {})
+        if peer_selection is not None:
+            support = {f"peer:{peer_selection}": support["peer"]} if "peer" in support else {}
+        elif "peer" in probe.valid_modes or peer_plan.get("rejected"):
+            support["peer_devices"] = probe.profile.peer_gpus if "peer" in probe.valid_modes else str(probe.profile.main_gpu)
+            support["rejected"] = peer_plan.get("rejected", {})
+            support["group_error"] = peer_plan.get("group_error")
         if a.json and requested in ("peer", "split") and requested not in probe.valid_modes:
-            if requested not in support:
+            if probe.mode_plans.get(requested, {}).get("inconclusive"):
                 reason = f"Basalt could not check {requested} placement. Retry the preview."
             else:
                 detail = probe.mode_plans.get(requested, {}).get("error")
                 reason = f"Basalt cannot use {requested} with this pack on the detected GPUs."
                 if isinstance(detail, str) and detail.strip():
                     reason = f"{requested.capitalize()} unavailable. " + detail.strip().rstrip(".") + "."
-                reason += " Choose No comparison." if a.isolate == "gpu" else " Set GPU mode to Auto."
+                if peer_selection is not None:
+                    reason += " Choose different cards or select Peer again for automatic selection."
+                else:
+                    reason += " Choose No comparison." if a.isolate == "gpu" else " Set GPU mode to Auto."
             print(json.dumps(dict(mode="placement-blocked", valid=False, planned_configs=0,
                                   placement_support=support, blocked=reason, pack_identity=pack_identity)))
             return 0
@@ -1011,6 +1031,7 @@ def _execute(ap, a):
             "quant": probe.pack.quant,
             "valid_modes": probe.valid_modes,
             "single_gpu": probe.profile.main_gpu,
+            "peer_devices": probe.profile.peer_gpus if "peer" in probe.valid_modes else None,
             "baseline_matches": len(baseline.top_matches),
             "reference": comparable_reference(baseline, probe, anchor, uc.fixtures) if uc.driver == "bench" else None,
             "use_case": uc.name,
