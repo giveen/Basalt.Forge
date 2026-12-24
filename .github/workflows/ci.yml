@@ -73,6 +73,11 @@ jobs:
         if: runner.os == 'Windows' && env.RELEASE_BUILD == 'true'
         shell: pwsh
         run: |
+          # This runner has the Visual C++ runtime installed. A clean Windows PC does not.
+          $bytes = [IO.File]::ReadAllBytes("$PWD/target/release/basalt-forge.exe")
+          if ([Text.Encoding]::ASCII.GetString($bytes) -match 'VCRUNTIME140') {
+            throw "Forge needs the Visual C++ runtime, which Windows does not include"
+          }
           $app = Start-Process -FilePath target/release/basalt-forge.exe -PassThru
           try {
             for ($i = 0; $i -lt 60; $i++) {
