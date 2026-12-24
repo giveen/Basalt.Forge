@@ -338,14 +338,21 @@ def run_bench_trial(
         if rejected:
             anomalies.append(f"Rejected {rejected} prefill measurements at {depth:,} tokens.")
         # A noisy-decode retry starts a new engine. Its first pass is cold again.
-        initial = [s for s in samples if s["repetition"] <= reps - additional]
+        original = reps - additional
+        initial = [s for s in samples if s["repetition"] <= original]
         if (len(initial) > 1 and not rejected
-                and sorted(s["repetition"] for s in initial) == list(range(1, reps - additional + 1))):
-            first, *warm = sorted(initial, key=lambda s: s["repetition"])
+                and sorted(s["repetition"] for s in initial) == list(range(1, original + 1))):
+            ordered = sorted(samples, key=lambda s: s["repetition"])
+            cold = {1}
+            if additional:
+                cold.add(original + 1)
+            steady = [s for s in ordered if s["repetition"] not in cold]
+            first = ordered[0]
             metrics.setdefault("first_pp_by_depth", {})[str(depth)] = round(first["tps"], 2)
-            metrics.setdefault("repeat_pp_by_depth", {})[str(depth)] = round(statistics.median(s["tps"] for s in warm), 2)
-            if len(warm) > 1 and not additional:
-                accepted = [s["tps"] for s in warm]
+            metrics.setdefault("repeat_pp_by_depth", {})[str(depth)] = round(
+                statistics.median(s["tps"] for s in steady), 2)
+            if len(steady) > 1:
+                accepted = [s["tps"] for s in steady]
                 spread = _spread_pct(accepted, statistics.median(accepted))
         if spread > 15:
             rates = ", ".join(f"{rate:,.1f}" for rate in accepted)

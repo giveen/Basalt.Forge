@@ -547,8 +547,11 @@ pub fn upsert_recent(records: &mut Vec<RunRecord>, record: RunRecord) -> Result<
     let index = data_dir().join("recent-runs.json");
     if let Err(err) = save_recent_file(&index, records) {
         // A different entry may have failed before we reached the updated run.
-        write_record(&history_dir(&index), &record)
-            .with_context(|| format!("Could not retry saving this run after {err:#}"))?;
+        if let Err(retry) = write_record(&history_dir(&index), &record) {
+            return Err(anyhow::anyhow!(
+                "Could not save the run history index and could not save this run separately: {retry}"
+            ));
+        }
         return Err(err);
     }
     Ok(())

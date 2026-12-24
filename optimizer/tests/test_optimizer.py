@@ -1080,13 +1080,15 @@ class QuickComparisonTests(unittest.TestCase):
         self.assertEqual(preview["anchor"], calls[0])
         self.assertEqual(preview["fixtures"], outcome["trials"][0]["fixtures"])
 
-    def run_cli(self, *options, fail_first=False, plan=False, vision=False, rates=None):
+    def run_cli(self, *options, fail_first=False, plan=False, vision=False, rates=None, respond=None):
         calls = []
         machine = make_probe()
         machine.pack.has_vision = vision
 
         def measure(_bench, _model, config, _probe, uc, **kwargs):
             calls.append(config)
+            if respond is not None:
+                return respond(config, len(calls) - 1, uc, **kwargs)
             if fail_first and len(calls) == 1:
                 return {"status": "OOM", "tg_tps": 0.0}
             if uc.driver == "server":
@@ -1168,13 +1170,78 @@ class QuickComparisonTests(unittest.TestCase):
             for goal, rate, expected in (("auto", 97, 65536), ("auto", 96.99, 16384),
                                          ("max-context", 80, 65536)):
                 with self.subTest(goal=goal, rate=rate):
-                    _, result = self.run_cli("--use-case", goal, "--no-probe-ceiling", rates=[100, rate])
+                    calls, result = self.run_cli(
+                        "--use-case", goal, "--no-probe-ceiling", rates=[100, rate, 90])
                     self.assertEqual(result["recommendation"]["selected_context"], expected)
                     if goal == "auto":
                         reason = result["recommendation"]["reason"]
                         self.assertIn("within 3%" if rate == 97 else "more than 3% slower", reason)
                         self.assertIn("65,536", reason)
                         self.assertIn("16,384", reason)
+                    if goal == "auto" and rate < 97:
+                        self.assertEqual(len(calls), 3)
+
+    def test_auto_keeps_longer_context_within_pass_spread(self):
+        def pair(anchor, *_):
+            return dict(anchor, max_context=16384), [dict(anchor, max_context=65536)], None
+
+        def respond(config, index, uc, **kwargs):
+            return {"status": "OK", "tg_tps": 100 if index == 0 else 93,
+                    "spread_pct": 14, "anomalies": [], "fixtures": uc.fixtures,
+                    "pp_by_depth": {"16384": 1500}, "pp_tps": 1500,
+                    "context": config["max_context"], "valid_reps": kwargs.get("reps", 3)}
+
+        with patch.object(cli, "_quick_plan", side_effect=pair):
+            calls, result = self.run_cli("--use-case", "auto", "--no-probe-ceiling",
+                                         respond=respond)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result["recommendation"]["selected_context"], 65536)
+        reason = result["recommendation"]["reason"]
+        self.assertIn("within the measurement spread (14.0%)", reason)
+        self.assertIn("7.0% slower", reason)
+
+    def test_auto_rechecks_unstable_longer_context_before_falling_back(self):
+        def pair(anchor, *_):
+            return dict(anchor, max_context=16384), [dict(anchor, max_context=65536)], None
+
+        def respond(config, index, uc, **kwargs):
+            rates = [100, 93, 98]
+            return {"status": "OK", "tg_tps": rates[index],
+                    "spread_pct": 16 if index == 1 else 3,
+                    "anomalies": ["Decode throughput varied by 16.0% across repetitions."] if index == 1 else [],
+                    "fixtures": uc.fixtures, "pp_by_depth": {"16384": 1500}, "pp_tps": 1500,
+                    "context": config["max_context"], "valid_reps": kwargs.get("reps", 3)}
+
+        with patch.object(cli, "_quick_plan", side_effect=pair):
+            calls, result = self.run_cli("--use-case", "auto", "--no-probe-ceiling",
+                                         respond=respond)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([c["max_context"] for c in calls], [16384, 65536, 65536])
+        self.assertEqual(result["recommendation"]["selected_context"], 65536)
+        self.assertIn("within 3%", result["recommendation"]["reason"])
+        self.assertFalse(any(t.get("anomalies") for t in result["trials"] if t["trial_id"] == "t003"))
+
+    def test_auto_tries_middle_context_when_longer_profile_really_slows(self):
+        def pair(anchor, *_):
+            return dict(anchor, max_context=16384), [dict(anchor, max_context=65536)], None
+
+        def respond(config, index, uc, **kwargs):
+            rates = [100, 90, 90, 99]
+            return {"status": "OK", "tg_tps": rates[index],
+                    "spread_pct": 16 if index == 1 else 3,
+                    "anomalies": ["Decode throughput varied by 16.0% across repetitions."] if index == 1 else [],
+                    "fixtures": uc.fixtures, "pp_by_depth": {"16384": 1500}, "pp_tps": 1500,
+                    "context": config["max_context"], "valid_reps": kwargs.get("reps", 3)}
+
+        with patch.object(cli, "_quick_plan", side_effect=pair):
+            calls, result = self.run_cli("--use-case", "auto", "--no-probe-ceiling",
+                                         respond=respond)
+        self.assertEqual([c["max_context"] for c in calls], [16384, 65536, 65536, 32768])
+        self.assertEqual(result["recommendation"]["selected_context"], 32768)
+        reason = result["recommendation"]["reason"]
+        self.assertIn("32,768", reason)
+        self.assertIn("65,536", reason)
+        self.assertIn("more than 3% slower", reason)
 
     def test_fit_probe_does_not_replace_benchmarked_context(self):
         with patch.object(cli, "probe_context_ceiling", return_value={
@@ -1910,6 +1977,24 @@ basalt_preemptions_total 12
         self.assertEqual(result["extra_reps"], 2)
         self.assertEqual(result["valid_reps"], 5)
         self.assertEqual(result["tg_tps"], 110)
+
+    def test_noisy_decode_retry_does_not_flag_steady_prefill(self):
+        def batch(rates, prefill, start_rep=1):
+            rows = [dict(test="tg conv", tokens=rate, decode_ms=1000, repetition=start_rep + i)
+                    for i, rate in enumerate(rates)]
+            rows.extend(dict(test="pp14336", engine_tok_s=rate, prompt_tokens=14336,
+                             repetition=start_rep + i) for i, rate in enumerate(prefill))
+            return subprocess.CompletedProcess([], 0, json.dumps({"results": rows}), "")
+        first = batch([80, 100, 150], [5399.6, 11244.2, 11252.9])
+        second = batch([110, 115], [5532.6, 11279.0])
+        with patch("tools.optimize.drivers.subprocess.run", side_effect=[first, second]) as run:
+            result = run_bench_trial("bench", "pack", {"max_context": 16384},
+                                     make_probe(), USE_CASES["single"], reps=3)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(result["extra_reps"], 2)
+        self.assertEqual(result["first_pp_by_depth"], {"14336": 5399.6})
+        self.assertEqual(result["repeat_pp_by_depth"], {"14336": 11252.9})
+        self.assertFalse(any("Prefill at" in note for note in result["anomalies"]))
 
     def test_first_batch_and_later_outliers_keep_the_same_score_but_explain_the_spread(self):
         from tools.optimize.drivers import _batch_diagnostics

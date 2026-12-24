@@ -345,6 +345,48 @@ def _quick_candidates(anchor, configs, probe, uc):
     return choices
 
 
+CONTEXT_TOLERANCE_PCT = 3.0
+
+
+def _trial_spread_pct(trial):
+    try:
+        spread = float(trial.get("spread_pct") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return spread if math.isfinite(spread) and spread > 0 else 0.0
+
+
+def _context_gap(short: dict[str, Any], longer: dict[str, Any], metric: str):
+    short_rate = float(short.get(metric, 0) or 0)
+    long_rate = float(longer.get(metric, 0) or 0)
+    if short_rate <= 0 or long_rate <= 0:
+        return None
+    gap = (short_rate - long_rate) / short_rate * 100.0
+    tolerance = max(CONTEXT_TOLERANCE_PCT, _trial_spread_pct(short), _trial_spread_pct(longer))
+    return gap, tolerance, long_rate >= short_rate * (1 - tolerance / 100.0) - 1e-6
+
+
+def _trial_warning_text(trial: dict[str, Any] | None) -> str:
+    if not isinstance(trial, dict):
+        return ""
+    raw = trial.get("anomalies")
+    if isinstance(raw, list):
+        return "; ".join(str(item) for item in raw if str(item).strip())
+    return str(raw).strip() if raw else ""
+
+
+def _middle_context_level(levels, short_ctx: int, long_ctx: int):
+    candidates = sorted({
+        int(level) for level in levels
+        if isinstance(level, (int, float)) and not isinstance(level, bool)
+        and short_ctx < int(level) < long_ctx
+    })
+    if not candidates:
+        return None
+    midpoint = math.sqrt(short_ctx * long_ctx)
+    return min(candidates, key=lambda value: (abs(math.log(value / midpoint)), -value))
+
+
 def _auto_reference(candidate, baseline, probe):
     """Only compare a native-context trial with a close, like-for-like run."""
     if not baseline.top_matches or candidate.get("max_context") != resolve_model_max_context(probe):
@@ -1265,7 +1307,7 @@ def _execute(ap, a):
         )
 
     def execute_cfg(cfg: dict[str, Any], uc: Any, context: dict[str, Any], *,
-                    confirm=False, retry_key="") -> dict[str, Any]:
+                    confirm=False, retry_key="", recheck=False) -> dict[str, Any]:
         nonlocal trial_counter
         if not (a.compare_config or a.isolate or retry_key):
             cfg = _size_context(cfg, probe, uc, a)
@@ -1277,7 +1319,7 @@ def _execute(ap, a):
         reusable = (not a.compare_config and not a.isolate and not confirm and existing is not None
                     and existing.get("status") == "OK" and not existing.get("anomalies"))
         tid = f"t{offset + trial_counter + 1:03d}"
-        retrying = bool(confirm and (a.retry_flagged or a.retry_trial))
+        retrying = bool(confirm and (a.retry_flagged or a.retry_trial or recheck))
         res = None if reusable or confirm or a.compare_config or a.isolate else cache.get(ckey, uc)
         retry_reason = ""
         # Record the link and the stopped row before the fit check, so a
@@ -1416,14 +1458,68 @@ def _execute(ap, a):
         if mc_pick and uc_final.name == "max-context":
             best = mc_pick
             reason = "Largest successful measured context, using throughput to break ties."
-        elif best and mc_pick and float(mc_pick.get(uc_final.objective, 0) or 0) >= float(best.get(uc_final.objective, 0) or 0) * 0.97:
-            if mc_pick is not best:
-                reason = (f"At {mc_pick['context']:,} tokens the longest tested profile was within 3% "
-                          f"of the balanced profile at {best['context']:,} tokens.")
-            best = mc_pick
-        elif best and mc_pick and mc_pick["context"] > best["context"]:
-            reason = (f"Forge kept {best['context']:,} tokens because the profile at "
-                      f"{mc_pick['context']:,} tokens was more than 3% slower.")
+        elif best and mc_pick:
+            base = best
+            longer = sorted(
+                (t for t in eligible
+                 if int(t.get("context") or 0) > int(base.get("context") or 0)),
+                key=lambda t: (int(t.get("context") or 0), float(t.get(uc_final.objective, 0) or 0)),
+                reverse=True,
+            )
+            longest = longer[0] if longer else None
+            chosen = None
+            chosen_gap = 0.0
+            chosen_tolerance = CONTEXT_TOLERANCE_PCT
+            for candidate in longer:
+                gap_info = _context_gap(base, candidate, uc_final.objective)
+                if gap_info and gap_info[2]:
+                    chosen, chosen_gap, chosen_tolerance = candidate, gap_info[0], gap_info[1]
+                    break
+            if chosen is not None:
+                warning = _trial_warning_text(chosen)
+                if chosen_gap <= CONTEXT_TOLERANCE_PCT + 1e-6 and chosen is longest:
+                    reason = (f"At {chosen['context']:,} tokens the longest tested profile was within 3% "
+                              f"of the balanced profile at {base['context']:,} tokens.")
+                elif chosen is longest:
+                    reason = (f"At {chosen['context']:,} tokens the longest tested profile was "
+                              f"{max(0.0, chosen_gap):.1f}% slower than the profile at {base['context']:,} tokens, "
+                              f"within the measurement spread ({chosen_tolerance:.1f}%). Kept the longer context.")
+                else:
+                    limit = ("3" if chosen_tolerance <= CONTEXT_TOLERANCE_PCT + 1e-6
+                             else f"{chosen_tolerance:.1f}")
+                    reason = (f"At {chosen['context']:,} tokens the longer profile was within {limit}% "
+                              f"of the balanced profile at {base['context']:,} tokens.")
+                    if longest is not None:
+                        long_gap = _context_gap(base, longest, uc_final.objective)
+                        if long_gap and not long_gap[2]:
+                            long_limit = ("3" if long_gap[1] <= CONTEXT_TOLERANCE_PCT + 1e-6
+                                          else f"{long_gap[1]:.1f}")
+                            reason += (f" The profile at {longest['context']:,} tokens was more than "
+                                       f"{long_limit}% slower.")
+                            long_warning = _trial_warning_text(longest)
+                            if long_warning:
+                                reason += f" The longer profile was flagged: {long_warning}."
+                if warning:
+                    reason += (f" Measurements at the selected longer profile were flagged: {warning}."
+                               " Use Rerun unstable trials to recheck it.")
+                best = chosen
+            elif longest is not None:
+                gap_info = _context_gap(base, longest, uc_final.objective)
+                if gap_info:
+                    _, tolerance, _ = gap_info
+                    limit = "3" if tolerance <= CONTEXT_TOLERANCE_PCT + 1e-6 else f"{tolerance:.1f}"
+                    reason = (f"Forge kept {base['context']:,} tokens because the profile at "
+                              f"{longest['context']:,} tokens was more than {limit}% slower.")
+                    if tolerance > CONTEXT_TOLERANCE_PCT + 1e-6:
+                        reason += f" That is beyond the measurement spread ({tolerance:.1f}%)."
+                    warnings = []
+                    for trial in longer:
+                        warning = _trial_warning_text(trial)
+                        if warning and warning not in warnings:
+                            warnings.append(warning)
+                    if warnings:
+                        reason += (f" Longer profiles were flagged: {'; '.join(warnings)}."
+                                   " Use Rerun unstable trials before giving up this context.")
         if best and a.workload in ("chat", "followup", "service", "quality", "memory", "prefill", "throughput", "coding"):
             best, reason = workload_pick(eligible, uc_final.objective, a.workload, best)
         if a.compare_config and best:
@@ -1703,6 +1799,54 @@ def _execute(ap, a):
                     break
             # A pair of profiles cannot support factor-level attribution.
             if quick_pair:
+                if not a.isolate and not a.compare_config and uc.name != "max-context":
+                    def context_loss():
+                        picks_now = select_picks(uc_trials, metric_key=metric_key)
+                        longer = picks_now.get("max_context")
+                        shorter = picks_now.get("balanced") or picks_now.get("fastest")
+                        if not longer or not shorter or longer is shorter:
+                            return None
+                        if int(longer.get("context") or 0) <= int(shorter.get("context") or 0):
+                            return None
+                        gap_info = _context_gap(shorter, longer, metric_key)
+                        if not gap_info or gap_info[0] <= 0:
+                            return None
+                        return shorter, longer, gap_info
+
+                    initial_loss = context_loss()
+                    if initial_loss:
+                        shorter, longer, _ = initial_loss
+                        unstable = []
+                        for trial in (longer, shorter):
+                            if _trial_warning_text(trial) and all(trial is not old for old in unstable):
+                                unstable.append(trial)
+                        for trial in unstable:
+                            if a.max_runs > 0 and trial_counter >= a.max_runs:
+                                break
+                            print(f"Re-measuring unstable {int(trial.get('context') or 0):,}-token "
+                                  f"trial {trial.get('trial_id')} before choosing a shorter context.",
+                                  file=sys.stderr, flush=True)
+                            fresh = execute_cfg(trial["config"], uc, context, confirm=True, recheck=True)
+                            uc_trials.append(fresh)
+                            all_trials.append(fresh)
+                    after_retry = context_loss()
+                    if after_retry:
+                        shorter, longer, (_, _, keep_longer) = after_retry
+                        if not keep_longer and len(uc_trials) < 4 and (a.max_runs <= 0 or trial_counter < a.max_runs):
+                            levels = next((f.levels for f in factors if f.name == "max_context"), ())
+                            middle = _middle_context_level(levels, int(shorter["context"]), int(longer["context"]))
+                            if middle is not None:
+                                cfg_mid = dict(shorter["config"])
+                                cfg_mid["max_context"] = middle
+                                existing_sigs = {
+                                    str(sorted((t.get("config") or {}).items())) for t in uc_trials
+                                }
+                                if str(sorted(cfg_mid.items())) not in existing_sigs:
+                                    print(f"Trying middle context {middle:,} tokens after the longer profile lost.",
+                                          file=sys.stderr, flush=True)
+                                    mid_trial = execute_cfg(cfg_mid, uc, context)
+                                    uc_trials.append(mid_trial)
+                                    all_trials.append(mid_trial)
                 break
             uc_effects, predicted = taguchi_main_effects(cur_factors, uc_trials, metric_key=metric_key)
             oob = detect_out_of_bounds(cur_factors, uc_trials)

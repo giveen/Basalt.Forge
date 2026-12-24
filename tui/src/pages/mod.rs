@@ -111,10 +111,14 @@ pub fn check_list(d: &mut Doc, report: &InstallReport) {
         d.muted(&format!("  {}", check.detail));
     }
     for warning in &report.warnings {
-        d.warn(warning);
+        if !report.checks.iter().any(|check| check.detail == *warning) {
+            d.warn(warning);
+        }
     }
     for error in &report.errors {
-        d.error(error);
+        if !report.checks.iter().any(|check| check.detail == *error) {
+            d.error(error);
+        }
     }
 }
 

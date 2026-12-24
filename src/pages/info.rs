@@ -279,7 +279,7 @@ impl Forge {
                     .unwrap_or_else(|| "Run snapshot".to_owned());
                 let mut snapshot = panel()
                     .gap(px(8.))
-                    .child(section_title(heading, ""))
+                    .child(section_title("PC used for this run", heading))
                     .children(lines.into_iter().map(detail));
                 if let Some(tokens) = capacity {
                     snapshot = snapshot.child(detail(format!(
@@ -302,10 +302,11 @@ impl Forge {
                     }
                 }
                 let memory = &probe["gpu_plan"]["memory"];
-                if let (Some(total), Some(host)) = (
-                    memory["experts"]["total"].as_u64(),
-                    memory["host"]["experts"].as_u64(),
-                ) {
+                if let Some(total) = memory["experts"]["total"]
+                    .as_u64()
+                    .filter(|total| *total > 0)
+                {
+                    let host = memory["host"]["experts"].as_u64().unwrap_or(0);
                     snapshot = snapshot.child(detail(format!(
                         "Planned expert placement   {host} of {total} experts in host memory"
                     )));

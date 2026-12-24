@@ -448,7 +448,7 @@ impl Forge {
                         } else {
                             Duration::from_secs(3)
                         };
-                        if notice.shown_at.elapsed() > limit {
+                        if notice.result_id.is_none() && notice.shown_at.elapsed() > limit {
                             ui.s.notice = None;
                             changed = true;
                         }
@@ -609,6 +609,16 @@ impl Forge {
             text: text.into(),
             error,
             shown_at: std::time::Instant::now(),
+            result_id: None,
+        });
+    }
+
+    pub fn notice_result(&mut self, text: impl Into<String>, error: bool, result_id: String) {
+        self.s.notice = Some(Notice {
+            text: text.into(),
+            error,
+            shown_at: std::time::Instant::now(),
+            result_id: Some(result_id),
         });
     }
 
@@ -674,16 +684,32 @@ impl Forge {
             );
             return;
         };
-        if let Err(e) = install::check_resume_paths(
-            &request.root_path(),
-            &request.model_path(),
-            &request.python_override,
-        ) {
+        let current = self
+            .s
+            .report
+            .as_ref()
+            .filter(|r| {
+                r.valid
+                    && install::report_matches(r, &self.s.settings.root, &self.s.settings.python)
+            })
+            .cloned();
+        let (root, python, python_override) = match &current {
+            Some(report) => (
+                report.root.clone(),
+                std::path::PathBuf::from(&report.python),
+                self.s.settings.python.clone(),
+            ),
+            None => {
+                let root = request.root_path();
+                let python = install::resolve_python(&root, &request.python_override);
+                (root, python, request.python_override.clone())
+            }
+        };
+        if let Err(e) = install::check_resume_paths(&root, &request.model_path(), &python_override)
+        {
             self.notice(e, true);
             return;
         }
-        let root = request.root_path();
-        let python = install::resolve_python(&root, &request.python_override);
         let script = match builtin_optimizer::ensure_extracted() {
             Ok(extracted) => builtin_optimizer::verify_script_path(&extracted),
             Err(e) => {
@@ -694,7 +720,7 @@ impl Forge {
                 return;
             }
         };
-        let environment = match crate::checks::Environment::capture(res, self.s.report.as_ref()) {
+        let environment = match crate::checks::Environment::capture(res, current.as_ref()) {
             Ok(env) => env,
             Err(e) => {
                 self.notice(format!("Cannot verify profile. {e}"), true);
@@ -793,6 +819,13 @@ impl Forge {
             return;
         }
         if page == Page::Runs {
+            if self.s.unseen_run {
+                self.s.history_latest = true;
+                self.s.history_offset = 0;
+                if self.s.history_model.is_none() {
+                    self.s.history_model = self.s.recent.first().map(|r| r.model.clone());
+                }
+            }
             self.s.unseen_run = false;
         }
         if page == Page::Guide && self.s.page != Page::Guide {
@@ -1207,8 +1240,8 @@ impl Forge {
         let (mut status, mut detail) = if cancelled {
             let message = match active.request.mode {
                 Mode::Run => "Run stopped. You can resume it from Profiles & runs.",
-                Mode::Instant => "Instant profile generation stopped.",
-                Mode::Plan => "Preview stopped.",
+                Mode::Instant => "Instant profile generation canceled.",
+                Mode::Plan => "Preview canceled before a plan was generated.",
             };
             ("cancelled", message.to_owned())
         } else if active.request.mode == Mode::Plan
@@ -1317,13 +1350,23 @@ impl Forge {
         let saved = settings::upsert_recent(&mut self.s.recent, updated.clone());
         self.s.history_saved(saved);
         let load = self.s.finish_run_view();
-        if self.s.unseen_run {
-            self.notice(
+        let unseen = self.s.unseen_run;
+        if unseen {
+            self.s.history_latest = true;
+            self.s.history_new = Some(updated.id.clone());
+            self.s.history_model = Some(updated.model.clone());
+            self.s.done_run = Some(updated.id.clone());
+            self.notice_result(
                 format!("{} Open Profiles & runs for details.", updated.detail),
                 updated.status == "failed",
+                updated.id.clone(),
             );
         }
         if load {
+            if !unseen {
+                self.s.done_run = None;
+                self.s.notice = None;
+            }
             self.s.show_log = !matches!(updated.status.as_str(), "done" | "blocked");
             self.reset_verify();
             let run_dir = PathBuf::from(&updated.dir);
@@ -1642,15 +1685,23 @@ impl Forge {
                 self.start_run(window, cx);
             }
             Some(Modal::Confirm(PickPurpose::ConfirmStop)) => {
-                if let Some(active) = &self.s.active_run {
+                let stopping = self.s.active_run.as_ref().map(|active| {
                     active.control.stop();
-                    if let Some(record) = self.s.recent.iter_mut().find(|r| r.id == active.id) {
+                    let message = match active.request.mode {
+                        Mode::Run => "Stopping the optimizer…",
+                        Mode::Plan => "Canceling preview…",
+                        Mode::Instant => "Canceling instant profile…",
+                    };
+                    (active.id.clone(), message)
+                });
+                if let Some((active_id, message)) = stopping {
+                    if let Some(record) = self.s.recent.iter_mut().find(|r| r.id == active_id) {
                         record.detail = "Stopping…".into();
                         record.updated = chrono::Local::now().to_rfc3339();
                     }
                     let saved = settings::save_recent(&self.s.recent);
                     self.s.history_saved(saved);
-                    self.notice("Stopping the optimizer…", false);
+                    self.notice(message, false);
                 }
                 window.focus(&self.focus);
             }
@@ -1865,6 +1916,15 @@ impl Forge {
         let Some(record) = self.s.recent.iter().find(|r| r.id == id).cloned() else {
             return;
         };
+        self.s.history_model = Some(record.model.clone());
+        self.s.history_latest = false;
+        self.s.unseen_run = false;
+        if self.s.history_new.as_deref() == Some(id) {
+            self.s.history_new = None;
+        }
+        if self.s.done_run.as_deref() == Some(id) {
+            self.s.done_run = None;
+        }
         let dir = record.dir.clone();
         let mut result = artifacts::load_result(Path::new(&dir), Some(record));
         result.refresh_checks(self.s.report.as_ref());
@@ -2318,39 +2378,50 @@ impl Render for Forge {
         if let Some(notice) = &self.s.notice {
             let color = if notice.error { RED } else { GREEN };
             let copy_notice = notice.text.clone();
-            root = root.child(
-                row()
-                    .absolute()
-                    .right(px(22.))
-                    .bottom(px(20.))
-                    .max_w(relative(0.86))
-                    .gap(px(10.))
-                    .px(px(14.))
-                    .py(px(10.))
-                    .rounded(px(8.))
-                    .bg(rgb(CARD))
-                    .border_1()
-                    .border_color(rgba((color << 8) | 0x59))
-                    .occlude()
-                    .child(label(notice.text.clone(), 13., SOFT).flex_1().min_w_0())
-                    .when(notice.error, |row| {
-                        row.child(action(
-                            cx,
-                            "notice-copy",
-                            secondary_button("Copy").h(px(28.)).px(px(10.)),
-                            move |ui, _, cx| ui.copy_text(copy_notice.clone(), "Error copied.", cx),
-                        ))
-                    })
-                    .child(action(
-                        cx,
-                        "notice-close",
-                        secondary_button("OK").h(px(28.)).px(px(10.)),
-                        |ui, _, cx| {
-                            ui.clear_notice();
-                            cx.notify();
-                        },
-                    )),
-            );
+            let view_result = notice.result_id.clone();
+            let mut row = row()
+                .absolute()
+                .right(px(22.))
+                .bottom(px(20.))
+                .max_w(relative(0.86))
+                .gap(px(10.))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(8.))
+                .bg(rgb(CARD))
+                .border_1()
+                .border_color(rgba((color << 8) | 0x59))
+                .occlude()
+                .child(label(notice.text.clone(), 13., SOFT).flex_1().min_w_0());
+            if notice.error {
+                row = row.child(action(
+                    cx,
+                    "notice-copy",
+                    secondary_button("Copy").h(px(28.)).px(px(10.)),
+                    move |ui, _, cx| ui.copy_text(copy_notice.clone(), "Error copied.", cx),
+                ));
+            }
+            if let Some(result_id) = view_result {
+                row = row.child(action(
+                    cx,
+                    "notice-view-result",
+                    secondary_button("View result").h(px(28.)).px(px(10.)),
+                    move |ui, window, cx| {
+                        ui.clear_notice();
+                        ui.open_record(&result_id, window, cx);
+                    },
+                ));
+            }
+            row = row.child(action(
+                cx,
+                "notice-close",
+                secondary_button("OK").h(px(28.)).px(px(10.)),
+                |ui, _, cx| {
+                    ui.clear_notice();
+                    cx.notify();
+                },
+            ));
+            root = root.child(row);
         }
         if self.s.modal.is_some() {
             root = root.child(self.modal_view(window, cx));
@@ -2522,7 +2593,9 @@ impl Forge {
                     )
                     .child(label(detail, 14., SOFT).w_full().min_w_0()),
             )
-            .when_some(right, |d, r| d.child(div().flex_none().child(r)))
+            .when_some(right, |d, r| {
+                d.child(div().min_w_0().flex_shrink().child(r))
+            })
     }
 }
 

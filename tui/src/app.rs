@@ -198,6 +198,10 @@ pub struct App {
     pub history_metadata: HistoryMetadata,
     pub recent: Vec<RunRecord>,
     pub history_notice: Option<String>,
+    pub history_detail: Option<String>,
+    pub history_latest: bool,
+    pub history_new: Option<String>,
+    pub done_run: Option<String>,
     pub form: FormOptions,
     pub reserves: settings::Reserves,
     pub active_run: Option<ActiveRun>,
@@ -284,6 +288,10 @@ impl App {
             history_metadata: HistoryMetadata::default(),
             recent,
             history_notice,
+            history_detail: None,
+            history_latest: false,
+            history_new: None,
+            done_run: None,
             form,
             reserves,
             active_run: None,
@@ -397,6 +405,13 @@ impl App {
             return;
         }
         if page == Page::Runs {
+            if self.unseen_run {
+                self.history_latest = true;
+                self.history_offset = 0;
+                if self.history_model.is_none() {
+                    self.history_model = self.recent.first().map(|r| r.model.clone());
+                }
+            }
             self.unseen_run = false;
         }
         if page == Page::Guide && self.page != Page::Guide {
@@ -777,9 +792,19 @@ impl App {
     }
 
     fn history_saved(&mut self, saved: anyhow::Result<()>) {
-        self.history_notice = saved
-            .err()
-            .map(|e| format!("Could not save run history. {e:#}"));
+        match saved {
+            Ok(()) => {
+                self.history_notice = None;
+                self.history_detail = None;
+            }
+            Err(error) => {
+                self.history_notice = Some(
+                    "Could not save run history. Check that Forge can write its data folder; new runs may be missing after a restart."
+                        .into(),
+                );
+                self.history_detail = Some(format!("{error:#}"));
+            }
+        }
     }
 
     fn fail_launch(&mut self, id: &str, error: String) {
@@ -864,13 +889,18 @@ impl App {
             return;
         };
         active.control.stop();
+        let message = match active.request.mode {
+            Mode::Run => "Stopping the optimizer…",
+            Mode::Plan => "Canceling preview…",
+            Mode::Instant => "Canceling instant profile…",
+        };
         if let Some(record) = self.recent.iter_mut().find(|r| r.id == active.id) {
             record.detail = "Stopping…".into();
             record.updated = chrono::Local::now().to_rfc3339();
         }
         let saved = settings::save_recent(&self.recent);
         self.history_saved(saved);
-        self.notice("Stopping the optimizer…", false);
+        self.notice(message, false);
     }
 
     pub fn start_stopped_run(&mut self, id: &str, resume: Resume) {
@@ -1032,6 +1062,15 @@ impl App {
         let Some(record) = self.recent.iter().find(|r| r.id == id).cloned() else {
             return;
         };
+        self.history_model = Some(record.model.clone());
+        self.history_latest = false;
+        self.unseen_run = false;
+        if self.history_new.as_deref() == Some(id) {
+            self.history_new = None;
+        }
+        if self.done_run.as_deref() == Some(id) {
+            self.done_run = None;
+        }
         let dir = record.dir.clone();
         let mut result = artifacts::load_result(Path::new(&dir), Some(record));
         result.refresh_checks(self.report.as_ref());
@@ -1099,16 +1138,30 @@ impl App {
             );
             return;
         };
-        if let Err(e) = install::check_resume_paths(
-            &request.root_path(),
-            &request.model_path(),
-            &request.python_override,
-        ) {
+        let current = self
+            .report
+            .as_ref()
+            .filter(|r| {
+                r.valid && install::report_matches(r, &self.settings.root, &self.settings.python)
+            })
+            .cloned();
+        let (root, python, python_override) = match &current {
+            Some(report) => (
+                report.root.clone(),
+                PathBuf::from(&report.python),
+                self.settings.python.clone(),
+            ),
+            None => {
+                let root = request.root_path();
+                let python = install::resolve_python(&root, &request.python_override);
+                (root, python, request.python_override.clone())
+            }
+        };
+        if let Err(e) = install::check_resume_paths(&root, &request.model_path(), &python_override)
+        {
             self.notice(e, true);
             return;
         }
-        let root = request.root_path();
-        let python = install::resolve_python(&root, &request.python_override);
         let script = match builtin_optimizer::ensure_extracted() {
             Ok(extracted) => builtin_optimizer::verify_script_path(&extracted),
             Err(e) => {
@@ -1119,7 +1172,7 @@ impl App {
                 return;
             }
         };
-        let environment = match crate::checks::Environment::capture(res, self.report.as_ref()) {
+        let environment = match crate::checks::Environment::capture(res, current.as_ref()) {
             Ok(env) => env,
             Err(e) => {
                 self.notice(format!("Cannot verify profile. {e}"), true);
@@ -1421,8 +1474,8 @@ impl App {
         let (mut status, mut detail) = if cancelled {
             let message = match active.request.mode {
                 Mode::Run => "Run stopped. You can resume it from Profiles & runs.",
-                Mode::Instant => "Instant profile generation stopped.",
-                Mode::Plan => "Preview stopped.",
+                Mode::Instant => "Instant profile generation canceled.",
+                Mode::Plan => "Preview canceled before a plan was generated.",
             };
             ("cancelled", message.to_owned())
         } else if active.request.mode == Mode::Plan
@@ -1526,16 +1579,25 @@ impl App {
         let watching = self.page == Page::Run;
         self.unseen_run = !watching && self.page != Page::Runs;
         let load = watching || self.result.is_none();
+        let unseen = self.unseen_run;
         if watching {
             self.go(Page::Result);
         }
-        if self.unseen_run {
+        if unseen {
+            self.history_latest = true;
+            self.history_new = Some(updated.id.clone());
+            self.history_model = Some(updated.model.clone());
+            self.done_run = Some(updated.id.clone());
             self.notice(
                 format!("{} Open Profiles & runs for details.", updated.detail),
                 updated.status == "failed",
             );
         }
         if load {
+            if !unseen {
+                self.done_run = None;
+                self.notice = None;
+            }
             self.show_details = false;
             self.selected_trial = None;
             self.show_log = !matches!(updated.status.as_str(), "done" | "blocked");

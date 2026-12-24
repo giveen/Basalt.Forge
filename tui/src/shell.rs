@@ -110,6 +110,24 @@ fn status_card(app: &App, width: u16, focus: &str) -> Doc {
                 d.muted(&ui::clip(&line, d.width as usize));
             }
         });
+    } else if let Some(done_id) = app.done_run.as_deref()
+        && let Some(record) = app.recent.iter().find(|r| r.id == done_id)
+    {
+        let name = if record.model_name.is_empty() {
+            record.model.rsplit(['/', '\\']).next().unwrap_or_default()
+        } else {
+            &record.model_name
+        };
+        let target = record.id.clone();
+        d.panel("", ui::GREEN, |d| {
+            d.styled("DONE ✓", ui::bold(ui::GREEN));
+            d.text(&pages::short_model(name));
+            d.row(vec![ui::link(
+                "nav:open-done",
+                "Open result",
+                ui::act(move |a| a.open_record(&target)),
+            )]);
+        });
     }
     let (status, hex) = status_line(app);
     let engine = app
@@ -118,7 +136,7 @@ fn status_card(app: &App, width: u16, focus: &str) -> Doc {
         .map_or_else(|| "Draft".to_owned(), |r| r.engine_version.clone());
     d.panel("", ui::LINE, |d| {
         d.styled(&ui::clip(&format!("● {status}"), d.width as usize), fg(hex));
-        d.muted(&ui::clip(&engine, d.width as usize));
+        d.muted(&engine);
         d.row(vec![ui::link(
             "nav:change-install",
             "Change install",

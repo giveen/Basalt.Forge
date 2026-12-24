@@ -9,7 +9,7 @@ include!(concat!(env!("OUT_DIR"), "/runs.rs"));
 pub fn view(app: &App, d: &mut Doc) {
     d.header(
         "Profiles & runs",
-        "Choose a model to see its variants and runs, newest first.",
+        "Newest runs, or choose a model to see its variants and runs.",
         vec![ui::primary(
             "runs-new",
             "New run",
@@ -27,6 +27,65 @@ pub fn view(app: &App, d: &mut Doc) {
         return;
     }
     let records = &app.recent;
+    d.row(vec![
+        ui::tab(
+            "runs-latest",
+            "Latest",
+            app.history_latest,
+            ui::act(|a| {
+                a.history_latest = true;
+                a.history_offset = 0;
+            }),
+        ),
+        ui::tab(
+            "runs-models",
+            "Models",
+            !app.history_latest,
+            ui::act(|a| {
+                a.history_latest = false;
+                a.history_offset = 0;
+            }),
+        ),
+    ]);
+    d.gap();
+    if app.history_latest {
+        let count = records.len();
+        let range = run_page(count, app.history_offset);
+        let shown = if count > RUNS_PER_PAGE {
+            format!("{}–{} of {count}", range.start + 1, range.end)
+        } else {
+            format!("{count} run{}", if count == 1 { "" } else { "s" })
+        };
+        d.styled("Latest", ui::bold(ui::FG));
+        d.muted(&shown);
+        let mut pager = Vec::new();
+        if range.start > 0 {
+            pager.push(ui::button(
+                "runs-newer",
+                "Newer",
+                ui::act(|a| {
+                    a.history_latest = true;
+                    a.history_offset = a.history_offset.saturating_sub(RUNS_PER_PAGE);
+                }),
+            ));
+        }
+        if range.end < count {
+            pager.push(ui::button(
+                "runs-older",
+                "Older",
+                ui::act(|a| {
+                    a.history_latest = true;
+                    a.history_offset += RUNS_PER_PAGE;
+                }),
+            ));
+        }
+        d.gap();
+        for index in range {
+            card(app, &records[index], d);
+        }
+        d.row(pager);
+        return;
+    }
     let families = families(records, &app.history_metadata);
     let (family_at, pack_at) = selection(&families, records, app.history_model.as_deref());
     let Some(family) = families.get(family_at) else {
@@ -49,6 +108,7 @@ pub fn view(app: &App, d: &mut Doc) {
                 },
                 ui::act(move |a| {
                     a.history_model = Some(key.clone());
+                    a.history_latest = false;
                     a.history_offset = 0;
                 }),
             );
@@ -69,6 +129,7 @@ pub fn view(app: &App, d: &mut Doc) {
                         i == pack_at,
                         ui::act(move |a| {
                             a.history_model = Some(key.clone());
+                            a.history_latest = false;
                             a.history_offset = 0;
                         }),
                     )
@@ -123,10 +184,20 @@ fn card(app: &App, record: &RunRecord, d: &mut Doc) {
         .into_iter()
         .find(|g| g.value() == record.goal)
         .map_or(record.goal.as_str(), |g| g.label());
-    let tag = if active { " · ACTIVE" } else { "" };
+    let is_new = app.history_new.as_deref() == Some(record.id.as_str());
+    let tag = if active {
+        " · ACTIVE"
+    } else if is_new {
+        " · NEW"
+    } else {
+        ""
+    };
     let title = format!("{} · {status}{tag}", entry_title(record));
     let id = record.id.clone();
     d.panel(&title, if active { ui::ACCENT } else { ui::LINE }, |d| {
+        if app.history_latest {
+            d.styled(pack_name(record), ui::bold(ui::ACCENT));
+        }
         d.styled(
             &format!("{status}  ·  {goal} · {}", short_time(&record.created)),
             ui::fg(hex),

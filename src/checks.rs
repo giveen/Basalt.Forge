@@ -25,18 +25,30 @@ fn file_identity(path: &Path) -> Option<Value> {
 impl Environment {
     pub fn capture(res: &ResultData, report: Option<&InstallReport>) -> Result<Self> {
         let request = res.request.as_ref().context("Missing run request")?;
-        let root = request.root_path();
+        let request_root = request.root_path();
         let profile = fs::read(res.config_path.as_ref().context("Missing profile")?)?;
         let config: Value = serde_json::from_slice(&profile)?;
         ensure!(
             config.is_object() && config == res.config,
             "Profile changed. Reopen the run and check again."
         );
+        // A check runs against the install selected now, which can differ from
+        // the install that produced the run.
+        let report = report.filter(|r| r.valid);
+        let root = report
+            .map(|r| r.root.as_path())
+            .unwrap_or(request_root.as_path());
         let model = config["models"][0]["model"]
             .as_str()
-            .map(|p| root.join(p))
+            .map(|p| {
+                let path = Path::new(p);
+                if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    request_root.join(path)
+                }
+            })
             .unwrap_or_else(|| request.model_path());
-        let report = report.filter(|r| crate::paths::same_path(&r.root, &root) && r.valid);
         let hw = report.map(|r| &r.hardware).unwrap_or(&Value::Null);
         // Preserve visible order and PCI location, ignoring load, clocks and free VRAM.
         let gpus = hw["gpus"]
@@ -47,13 +59,28 @@ impl Environment {
             .collect();
         Ok(Self {
             profile: format!("{:x}", Sha256::digest(profile)),
-            engine: file_identity(&crate::install::bin_path(&root, "basalt")),
+            engine: file_identity(&crate::install::bin_path(root, "basalt")),
             pack: file_identity(&model),
             engine_version: report.map(|r| r.engine_version.clone()).unwrap_or_default(),
             optimizer: env!("CARGO_PKG_VERSION").into(),
             driver: hw["driver"]["name"].as_str().unwrap_or_default().to_owned(),
             gpus,
         })
+    }
+
+    /// Explain an engine switch in user terms for the result page.
+    pub fn checked_with(&self, current: Option<&Self>) -> Option<String> {
+        let now = current?;
+        if self.engine_version.is_empty()
+            || now.engine_version.is_empty()
+            || self.engine_version == now.engine_version
+        {
+            return None;
+        }
+        Some(format!(
+            "Checked with {}. You now use {}.",
+            self.engine_version, now.engine_version
+        ))
     }
 
     pub fn changes(&self, current: Option<&Self>) -> Vec<String> {

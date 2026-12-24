@@ -153,6 +153,7 @@ pub struct Notice {
     pub text: String,
     pub error: bool,
     pub shown_at: Instant,
+    pub result_id: Option<String>,
 }
 
 pub enum AppEvent {
@@ -215,7 +216,11 @@ pub struct ForgeState {
     pub install_details: Option<bool>,
     pub recent: Vec<RunRecord>,
     pub history_notice: Option<String>,
+    pub history_detail: Option<String>,
     pub history_model: Option<String>,
+    pub history_latest: bool,
+    pub history_new: Option<String>,
+    pub done_run: Option<String>,
     pub history_metadata: crate::models::HistoryMetadata,
     pub history_offset: usize,
     pub active_run: Option<ActiveRun>,
@@ -233,9 +238,19 @@ pub struct ForgeState {
 
 impl ForgeState {
     pub fn history_saved(&mut self, saved: anyhow::Result<()>) {
-        self.history_notice = saved
-            .err()
-            .map(|error| format!("Could not save run history. {error:#}"));
+        match saved {
+            Ok(()) => {
+                self.history_notice = None;
+                self.history_detail = None;
+            }
+            Err(error) => {
+                self.history_notice = Some(
+                    "Could not save run history. Check that Forge can write its data folder; new runs may be missing after a restart."
+                        .into(),
+                );
+                self.history_detail = Some(format!("{error:#}"));
+            }
+        }
     }
 
     pub fn dismiss_modal(&mut self) {
@@ -297,7 +312,11 @@ impl Default for ForgeState {
             install_details: None,
             recent: Vec::new(),
             history_notice: None,
+            history_detail: None,
             history_model: None,
+            history_latest: false,
+            history_new: None,
+            done_run: None,
             history_metadata: Default::default(),
             history_offset: 0,
             active_run: None,
@@ -399,10 +418,17 @@ mod tests {
                 .history_notice
                 .as_deref()
                 .unwrap()
+                .starts_with("Could not save run history.")
+        );
+        assert!(
+            state
+                .history_detail
+                .as_deref()
+                .unwrap()
                 .contains("disk full")
         );
         state.history_saved(Ok(()));
-        assert!(state.history_notice.is_none());
+        assert!(state.history_notice.is_none() && state.history_detail.is_none());
     }
 
     #[test]

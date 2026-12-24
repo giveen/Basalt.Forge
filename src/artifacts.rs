@@ -591,6 +591,54 @@ mod tests {
     }
 
     #[test]
+    fn verification_follows_the_currently_selected_install() {
+        use crate::checks::Environment;
+        let temp = Temp::new("verify-switch");
+        let dir = temp.path();
+        let model = dir.join("model.basalt");
+        let engine = crate::install::bin_path(dir, "basalt");
+        fs::create_dir_all(engine.parent().unwrap()).unwrap();
+        fs::write(&engine, "engine").unwrap();
+        fs::write(&model, "weights").unwrap();
+        write_json_atomic(&dir.join("forge-request.json"), &request(dir, dir, &model)).unwrap();
+        write_json_atomic(
+            &dir.join("basalt_config.json"),
+            &json!({"models":[{"model":"model.basalt","gpu":"0"}]}),
+        )
+        .unwrap();
+        let res = load_result(dir, None);
+        let old = crate::install::InstallReport {
+            root: dir.into(),
+            valid: true,
+            engine_version: "v0.10.0".into(),
+            hardware: json!({"driver":{"name":"550"},"gpus":[{"name":"GPU","board":"PCI 01","vram_mib":8192}]}),
+            ..Default::default()
+        };
+        let checked = Environment::capture(&res, Some(&old)).unwrap();
+        let next_root = dir.join("next-install");
+        let engine = crate::install::bin_path(&next_root, "basalt");
+        fs::create_dir_all(engine.parent().unwrap()).unwrap();
+        fs::write(&engine, "new engine").unwrap();
+        let next = crate::install::InstallReport {
+            root: next_root,
+            valid: true,
+            engine_version: "v0.11.0".into(),
+            hardware: old.hardware.clone(),
+            ..Default::default()
+        };
+        let current = Environment::capture(&res, Some(&next)).unwrap();
+        assert_eq!(current.engine_version, "v0.11.0");
+        assert_eq!(
+            checked.changes(Some(&current)),
+            ["Basalt engine (v0.10.0 → v0.11.0)"]
+        );
+        assert_eq!(
+            checked.checked_with(Some(&current)).as_deref(),
+            Some("Checked with v0.10.0. You now use v0.11.0.")
+        );
+    }
+
+    #[test]
     fn extended_pass_tracks_the_checked_profile() {
         let temp = Temp::new("extended");
         let dir = temp.path();

@@ -174,11 +174,10 @@ pub fn spawn_streaming(
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(cwd)
-        .env("PYTHONUTF8", "1")
-        .env("PYTHONIOENCODING", "utf-8")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::install::configure_command_for(&mut cmd, cwd);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

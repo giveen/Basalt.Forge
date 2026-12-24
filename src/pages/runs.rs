@@ -382,84 +382,162 @@ impl Forge {
             );
         } else {
             let records = &self.s.recent;
-            let groups = families(records, &self.s.history_metadata);
-            let (model, variant) = selection(&groups, records, self.s.history_model.as_deref());
-            let family = &groups[model];
-            let indices = &family.packs[variant];
-            let record = &records[indices[0]];
-            let key = model_key(record);
-            let capacity = if narrow { 4 } else { 6 };
-            let models = groups
-                .iter()
-                .map(|group| {
-                    (
-                        group.title.to_owned(),
-                        group.packs[0][0],
-                        group.packs.iter().map(Vec::len).sum(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            body = body.child(self.history_tabs("Models", &models, model, capacity, cx));
-            if family.packs.len() > 1 {
-                let variants = variant_tabs(family, records);
-                body = body.child(self.history_tabs("Variants", &variants, variant, capacity, cx));
-            }
-            let count = indices.len();
-            let page = run_page(
-                count,
-                if self.s.history_model.as_deref() == Some(key) {
-                    self.s.history_offset
-                } else {
-                    0
+            let latest_tab = super::optimize::choice_chip(
+                cx,
+                "Latest",
+                "Latest".into(),
+                self.s.history_latest,
+                |ui, _| {
+                    ui.s.history_latest = true;
+                    ui.s.history_offset = 0;
                 },
             );
-            let (offset, end) = (page.start, page.end);
-            let pack_key = key.to_owned();
-            let page_button = |title: &'static str, start: usize| {
-                let key = pack_key.clone();
-                action(
-                    cx,
-                    title,
-                    secondary_button(title).h(px(28.)),
-                    move |ui, _, _| {
-                        ui.s.history_model = Some(key.clone());
-                        ui.s.history_offset = start;
-                    },
-                )
-            };
+            let models_tab = super::optimize::choice_chip(
+                cx,
+                "Models",
+                "Models".into(),
+                !self.s.history_latest,
+                |ui, _| {
+                    ui.s.history_latest = false;
+                    ui.s.history_offset = 0;
+                },
+            );
             body = body.child(
                 row()
                     .w_full()
-                    .min_w_0()
+                    .items_center()
                     .gap(px(8.))
-                    .mt(px(6.))
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                label(pack_name(record).to_owned(), 15., FG)
-                                    .font_family("BasaltSemibold")
-                                    .w_full(),
-                            )
-                            .child(mono(pack_key.clone(), 11., SOFT).w_full()),
-                    )
-                    .child(label(
-                        if count > RUNS_PER_PAGE {
-                            format!("{}–{end} of {count}", offset + 1)
-                        } else {
-                            format!("{count} run{}", if count == 1 { "" } else { "s" })
-                        },
-                        12.,
-                        SOFT,
-                    ))
-                    .when(offset > 0, |d| {
-                        d.child(page_button("Newer", offset - RUNS_PER_PAGE))
-                    })
-                    .when(end < count, |d| d.child(page_button("Older", end))),
+                    .child(latest_tab)
+                    .child(models_tab)
+                    .when(self.s.history_latest, |d| {
+                        d.child(label("Newest runs from every model", 12., MUTED))
+                    }),
             );
-            for &index in &indices[offset..end] {
-                body = body.child(self.run_card(index, narrow, cx));
+            if self.s.history_latest {
+                let count = records.len();
+                let page = run_page(count, self.s.history_offset);
+                let (offset, end) = (page.start, page.end);
+                let page_button = |title: &'static str, start: usize| {
+                    action(
+                        cx,
+                        ("latest-page", start),
+                        secondary_button(title).h(px(28.)),
+                        move |ui, _, _| {
+                            ui.s.history_latest = true;
+                            ui.s.history_offset = start;
+                        },
+                    )
+                };
+                body = body.child(
+                    row()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(8.))
+                        .mt(px(6.))
+                        .child(
+                            label("Latest", 15., FG)
+                                .font_family("BasaltSemibold")
+                                .flex_1(),
+                        )
+                        .child(label(
+                            if count > RUNS_PER_PAGE {
+                                format!("{}–{end} of {count}", offset + 1)
+                            } else {
+                                format!("{count} run{}", if count == 1 { "" } else { "s" })
+                            },
+                            12.,
+                            SOFT,
+                        ))
+                        .when(offset > 0, |d| {
+                            d.child(page_button("Newer", offset - RUNS_PER_PAGE))
+                        })
+                        .when(end < count, |d| d.child(page_button("Older", end))),
+                );
+                for index in offset..end {
+                    body = body.child(self.run_card(index, narrow, true, cx));
+                }
+            } else {
+                let groups = families(records, &self.s.history_metadata);
+                let (model, variant) = selection(&groups, records, self.s.history_model.as_deref());
+                let family = &groups[model];
+                let indices = &family.packs[variant];
+                let record = &records[indices[0]];
+                let key = model_key(record);
+                let capacity = if narrow { 4 } else { 6 };
+                let models = groups
+                    .iter()
+                    .map(|group| {
+                        (
+                            group.title.to_owned(),
+                            group.packs[0][0],
+                            group.packs.iter().map(Vec::len).sum(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                body = body.child(self.history_tabs("Models", &models, model, capacity, cx));
+                if family.packs.len() > 1 {
+                    let variants = variant_tabs(family, records);
+                    body =
+                        body.child(self.history_tabs("Variants", &variants, variant, capacity, cx));
+                }
+                let count = indices.len();
+                let page = run_page(
+                    count,
+                    if self.s.history_model.as_deref() == Some(key) {
+                        self.s.history_offset
+                    } else {
+                        0
+                    },
+                );
+                let (offset, end) = (page.start, page.end);
+                let pack_key = key.to_owned();
+                let page_button = |title: &'static str, start: usize| {
+                    let key = pack_key.clone();
+                    action(
+                        cx,
+                        title,
+                        secondary_button(title).h(px(28.)),
+                        move |ui, _, _| {
+                            ui.s.history_model = Some(key.clone());
+                            ui.s.history_latest = false;
+                            ui.s.history_offset = start;
+                        },
+                    )
+                };
+                body = body.child(
+                    row()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(8.))
+                        .mt(px(6.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    label(pack_name(record).to_owned(), 15., FG)
+                                        .font_family("BasaltSemibold")
+                                        .w_full(),
+                                )
+                                .child(mono(pack_key.clone(), 11., SOFT).w_full()),
+                        )
+                        .child(label(
+                            if count > RUNS_PER_PAGE {
+                                format!("{}–{end} of {count}", offset + 1)
+                            } else {
+                                format!("{count} run{}", if count == 1 { "" } else { "s" })
+                            },
+                            12.,
+                            SOFT,
+                        ))
+                        .when(offset > 0, |d| {
+                            d.child(page_button("Newer", offset - RUNS_PER_PAGE))
+                        })
+                        .when(end < count, |d| d.child(page_button("Older", end))),
+                );
+                for &index in &indices[offset..end] {
+                    body = body.child(self.run_card(index, narrow, false, cx));
+                }
             }
         }
         self.page_scroll("runs-scroll", width, body)
@@ -543,6 +621,7 @@ impl Forge {
                     );
                 action(cx, (title, start + i), button, move |ui, _, _| {
                     ui.s.history_model = Some(key.clone());
+                    ui.s.history_latest = false;
                     ui.s.history_offset = 0;
                 })
                 .tooltip(move |_, cx| {
@@ -559,8 +638,9 @@ impl Forge {
             .child(row().w_full().flex_wrap().gap(px(6.)).children(buttons))
     }
 
-    fn run_card(&self, index: usize, narrow: bool, cx: &Context<Self>) -> Div {
+    fn run_card(&self, index: usize, narrow: bool, show_model: bool, cx: &Context<Self>) -> Div {
         let record = &self.s.recent[index];
+        let is_new = self.s.history_new.as_deref() == Some(record.id.as_str());
         let (status_label, status_color) = status_colors(&record.status);
         let (mode_icon_name, _) = mode_display(&record.mode);
         let active = self
@@ -591,6 +671,10 @@ impl Forge {
             .items_center()
             .gap_x(px(6.))
             .gap_y(px(2.))
+            .when(show_model, |d| {
+                d.child(label(pack_name(record).to_owned(), 12., SOFT))
+                    .child(meta_dot())
+            })
             .child(label(goal, 12., SOFT))
             .child(meta_dot())
             .child(mono(short_time(&record.created), 10.5, MUTED));
@@ -609,7 +693,8 @@ impl Forge {
                             .truncate(),
                     )
                     .child(status_pill(status_label, status_color))
-                    .when(active, |d| d.child(status_pill("ACTIVE", ACCENT))),
+                    .when(active, |d| d.child(status_pill("ACTIVE", ACCENT)))
+                    .when(is_new, |d| d.child(status_pill("NEW", ACCENT))),
             )
             .child(meta_row);
         if !record.detail.is_empty() && record.status != "done" {
