@@ -34,7 +34,7 @@ jobs:
             github.event.pull_request.user.login == github.repository_owner)) &&
           vars.FORGE_LINUX_RUNNER || matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -98,14 +98,14 @@ jobs:
           } finally {
             if (!$app.HasExited) { Stop-Process -Id $app.Id }
           }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: runner.os == 'Linux' && env.RELEASE_BUILD == 'true'
         with:
           name: Basalt-Forge-Linux-x64-portable
           path: target/release/basalt-forge
           retention-days: 3
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: env.RELEASE_BUILD == 'true'
         with:
           name: Basalt-Forge-${{ runner.os }}-x64
@@ -120,8 +120,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: *runner
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install optimizer test dependency

@@ -13,7 +13,7 @@ jobs:
     name: Collect verified builds
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Find successful main build for this commit
         id: build
         env:
@@ -63,7 +63,7 @@ jobs:
           cd dist
           sha256sum Basalt-Forge-linux-x86_64.tar.gz Basalt-Forge-x86_64.AppImage basalt-forge.exe > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: Basalt-Forge-${{ github.ref_name }}-release
           path: dist/*
