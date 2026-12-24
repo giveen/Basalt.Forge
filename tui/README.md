@@ -29,7 +29,7 @@ running optimizer, but a multiplexer keeps both alive.
 | F2 F3 F4 F5 F6 | Optimize, Current run, Profiles & runs, Hardware, Settings |
 | F8 | Open result |
 | Ctrl+R / Ctrl+P / Ctrl+S | Run / Preview plan / Save settings |
-| PgUp, PgDn, wheel | Scroll |
+| PgUp, PgDn, wheel | Scroll the page, or the open dialog |
 | ? | Key help |
 | q, Ctrl+Q, F10 | Quit (asks first if work is running) |
 

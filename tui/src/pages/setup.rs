@@ -46,7 +46,11 @@ pub fn view(app: &App, d: &mut Doc) {
         d.gap();
         if report.valid {
             d.row(vec![
-                ui::primary("continue", "Continue to Optimize", ui::act(|a| a.navigate(Page::Optimize))),
+                ui::primary(
+                    "continue",
+                    "Continue to Optimize",
+                    ui::act(|a| a.navigate(Page::Optimize)),
+                ),
                 ui::button("recheck", "Check again", ui::act(App::validate_install)),
             ]);
         } else {

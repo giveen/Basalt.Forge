@@ -144,8 +144,14 @@ pub enum Resume {
 }
 
 pub enum Msg {
-    Validated { serial: u64, result: Result<InstallReport, String> },
-    Listing { serial: u64, listing: Listing },
+    Validated {
+        serial: u64,
+        result: Result<InstallReport, String>,
+    },
+    Listing {
+        serial: u64,
+        listing: Listing,
+    },
     HistoryMetadata(PackMap),
     Models {
         serial: u64,
@@ -154,8 +160,14 @@ pub enum Msg {
         catalog: Vec<String>,
         scanned: PackMap,
     },
-    Process { run_id: String, event: ProcessEvent },
-    Verified { serial: u64, result: Result<verify::VerifyReport, String> },
+    Process {
+        run_id: String,
+        event: ProcessEvent,
+    },
+    Verified {
+        serial: u64,
+        result: Result<verify::VerifyReport, String>,
+    },
 }
 
 pub struct Notice {
@@ -237,8 +249,17 @@ fn requested_placement(form: &FormOptions) -> Option<&str> {
 
 impl App {
     pub fn new(tx: Sender<Msg>) -> Self {
-        let settings = Settings::load();
         let (recent, history_notice) = settings::load_recent();
+        Self::with_state(tx, Settings::load(), recent, history_notice)
+    }
+
+    /// Builds the app from already-loaded state, so tests do not read user data.
+    pub fn with_state(
+        tx: Sender<Msg>,
+        settings: Settings,
+        recent: Vec<RunRecord>,
+        history_notice: Option<String>,
+    ) -> Self {
         let form = settings.defaults.form();
         let reserves = settings.defaults.reserves.clone();
         let mut app = App {
@@ -310,13 +331,19 @@ impl App {
     // ----- notices and settings -----
 
     pub fn notice(&mut self, text: impl Into<String>, error: bool) {
-        self.notice = Some(Notice { text: text.into(), error, at: Instant::now() });
+        self.notice = Some(Notice {
+            text: text.into(),
+            error,
+            at: Instant::now(),
+        });
     }
 
     pub fn expire_notice(&mut self) {
-        if self.notice.as_ref().is_some_and(|n| {
-            n.at.elapsed() > Duration::from_secs(if n.error { 20 } else { 3 })
-        }) {
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.at.elapsed() > Duration::from_secs(if n.error { 20 } else { 3 }))
+        {
             self.notice = None;
         }
     }
@@ -497,7 +524,13 @@ impl App {
                 .map(|r| install::scan_metadata(&r, &mut found).unwrap_or_default())
                 .unwrap_or_default();
             let catalog = models::describe(&root_path, &mut found);
-            let _ = tx.send(Msg::Models { serial, key, models: found, catalog, scanned });
+            let _ = tx.send(Msg::Models {
+                serial,
+                key,
+                models: found,
+                catalog,
+                scanned,
+            });
         });
     }
 
@@ -618,13 +651,21 @@ impl App {
             return;
         }
         if self.verify.is_some() {
-            self.notice("Wait for the profile check to finish before starting a run.", true);
+            self.notice(
+                "Wait for the profile check to finish before starting a run.",
+                true,
+            );
             return;
         }
-        if !self.report.as_ref().is_some_and(|r| {
-            install::report_matches(r, &self.settings.root, &self.settings.python)
-        }) {
-            self.notice("Check the Basalt install in Settings before starting a run.", true);
+        if !self
+            .report
+            .as_ref()
+            .is_some_and(|r| install::report_matches(r, &self.settings.root, &self.settings.python))
+        {
+            self.notice(
+                "Check the Basalt install in Settings before starting a run.",
+                true,
+            );
             return;
         }
         let Some(selected) = self.selected_model() else {
@@ -659,6 +700,15 @@ impl App {
     pub fn start_run(&mut self) {
         if self.active_run.is_some() {
             self.navigate(Page::Run);
+            return;
+        }
+        // Launching anything would end the check, so refuse here as well as in
+        // the controls that lead here.
+        if self.verify.is_some() {
+            self.notice(
+                "Wait for the profile check to finish before starting a run.",
+                true,
+            );
             return;
         }
         let Some(report) = self.report.clone() else {
@@ -776,7 +826,10 @@ impl App {
         std::thread::spawn(move || {
             while let Ok(event) = rx.recv_blocking() {
                 if app_tx
-                    .send(Msg::Process { run_id: run_id.clone(), event })
+                    .send(Msg::Process {
+                        run_id: run_id.clone(),
+                        event,
+                    })
                     .is_err()
                 {
                     break;
@@ -801,7 +854,9 @@ impl App {
     }
 
     pub fn stop_run(&mut self) {
-        let Some(active) = &self.active_run else { return };
+        let Some(active) = &self.active_run else {
+            return;
+        };
         active.control.stop();
         if let Some(record) = self.recent.iter_mut().find(|r| r.id == active.id) {
             record.detail = "Stopping…".into();
@@ -815,7 +870,10 @@ impl App {
     pub fn start_stopped_run(&mut self, id: &str, resume: Resume) {
         self.notice = None;
         if self.verify.is_some() {
-            self.notice("Wait for the profile check to finish before resuming a run.", true);
+            self.notice(
+                "Wait for the profile check to finish before resuming a run.",
+                true,
+            );
             return;
         }
         if self.active_run.is_some() {
@@ -838,7 +896,10 @@ impl App {
             return;
         }
         if request.mode != Mode::Run {
-            self.notice("Only live optimizer runs can resume or re-measure trials.", true);
+            self.notice(
+                "Only live optimizer runs can resume or re-measure trials.",
+                true,
+            );
             return;
         }
         if let Err(e) = install::check_resume_paths(
@@ -903,11 +964,19 @@ impl App {
             return;
         };
         if self.run_in_use(record) {
-            self.notice("This run is in use. Wait for it to finish before deleting it.", true);
+            self.notice(
+                "This run is in use. Wait for it to finish before deleting it.",
+                true,
+            );
             return;
         }
-        let warning = settings::checked_run_folder(record).err().map(|e| e.to_string());
-        self.open_modal(Modal::DeleteRun { id: id.to_owned(), warning });
+        let warning = settings::checked_run_folder(record)
+            .err()
+            .map(|e| e.to_string());
+        self.open_modal(Modal::DeleteRun {
+            id: id.to_owned(),
+            warning,
+        });
     }
 
     pub fn delete_run(&mut self, with_files: bool) {
@@ -971,7 +1040,10 @@ impl App {
             .is_none_or(|r| r.id != id)
         {
             if self.verify.is_some() {
-                self.notice("Profile check stopped when you opened another result.", false);
+                self.notice(
+                    "Profile check stopped when you opened another result.",
+                    false,
+                );
             }
             self.reset_verify();
         }
@@ -1006,13 +1078,19 @@ impl App {
         };
         if !config_path.is_file() {
             self.notice(
-                format!("The saved profile no longer exists: {}", config_path.display()),
+                format!(
+                    "The saved profile no longer exists: {}",
+                    config_path.display()
+                ),
                 true,
             );
             return;
         }
         let Some(request) = res.request.clone() else {
-            self.notice("The saved run request is missing, so the profile cannot be checked.", true);
+            self.notice(
+                "The saved run request is missing, so the profile cannot be checked.",
+                true,
+            );
             return;
         };
         if let Err(e) = install::check_resume_paths(
@@ -1028,7 +1106,10 @@ impl App {
         let script = match builtin_optimizer::ensure_extracted() {
             Ok(extracted) => builtin_optimizer::verify_script_path(&extracted),
             Err(e) => {
-                self.notice(format!("Could not unpack the built-in profile check: {e}"), true);
+                self.notice(
+                    format!("Could not unpack the built-in profile check: {e}"),
+                    true,
+                );
                 return;
             }
         };
@@ -1061,7 +1142,13 @@ impl App {
         self.verify_serial = self.verify_serial.wrapping_add(1);
         let serial = self.verify_serial;
         self.result_tab = ResultTab::Diagnostics;
-        self.verify = Some(Verifying { environment, extended, serial, id: request.id, control });
+        self.verify = Some(Verifying {
+            environment,
+            extended,
+            serial,
+            id: request.id,
+            control,
+        });
         self.notice("Checking the saved profile…", false);
         let app_tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -1069,7 +1156,10 @@ impl App {
             let mut result = None;
             while let Ok(event) = rx.recv_blocking() {
                 match event {
-                    ProcessEvent::Line { stream: StreamKind::Stderr, text } => {
+                    ProcessEvent::Line {
+                        stream: StreamKind::Stderr,
+                        text,
+                    } => {
                         stderr.push_str(&text);
                         stderr.push('\n');
                     }
@@ -1108,7 +1198,9 @@ impl App {
             error = Some("Profile or environment changed during verification. Reopen the run and check again.".into());
         }
         let check = crate::checks::Check {
-            date: chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z").to_string(),
+            date: chrono::Local::now()
+                .format("%Y-%m-%d %H:%M:%S %:z")
+                .to_string(),
             environment: verify.environment,
             report,
             error,
@@ -1150,7 +1242,13 @@ impl App {
                     self.history_metadata.saved.entry(path).or_insert(pack);
                 }
             }
-            Msg::Models { serial, key, models, catalog, scanned } => {
+            Msg::Models {
+                serial,
+                key,
+                models,
+                catalog,
+                scanned,
+            } => {
                 if serial != self.models_serial {
                     return;
                 }
@@ -1186,14 +1284,19 @@ impl App {
                                 active.live_trials.push(trial);
                             }
                         }
-                        active.log.push(LogLine { err: stream == StreamKind::Stderr, text });
+                        active.log.push(LogLine {
+                            err: stream == StreamKind::Stderr,
+                            text,
+                        });
                         if active.log.len() > 1400 {
                             active.log.drain(0..300);
                         }
                     }
-                    ProcessEvent::Finished { code, cancelled, stdout } => {
-                        self.finish_run(code, cancelled, stdout)
-                    }
+                    ProcessEvent::Finished {
+                        code,
+                        cancelled,
+                        stdout,
+                    } => self.finish_run(code, cancelled, stdout),
                 }
             }
             Msg::Verified { serial, result } => {
@@ -1255,14 +1358,22 @@ impl App {
         if let Ok(pack) =
             serde_json::from_value::<models::PackIdentity>(parsed["pack_identity"].clone())
         {
-            self.history_metadata.saved.insert(active.request.model.clone(), pack);
+            self.history_metadata
+                .saved
+                .insert(active.request.model.clone(), pack);
         }
         // Preserve GPU numbering and board identity for history opened elsewhere.
         if parsed.is_object()
-            && let Some(cards) = self.report.as_ref().and_then(|r| r.hardware["gpus"].as_array())
+            && let Some(cards) = self
+                .report
+                .as_ref()
+                .and_then(|r| r.hardware["gpus"].as_array())
         {
             parsed["gpu_labels"] = Value::Array(
-                cards.iter().map(|g| Value::String(install::gpu_label(g))).collect(),
+                cards
+                    .iter()
+                    .map(|g| Value::String(install::gpu_label(g)))
+                    .collect(),
             );
         }
         if !cancelled
@@ -1271,8 +1382,10 @@ impl App {
             && active.request.root == self.settings.root
             && parsed["placement_support"].is_object()
         {
-            self.placement =
-                Some((active.request.model.clone(), parsed["placement_support"].clone()));
+            self.placement = Some((
+                active.request.model.clone(),
+                parsed["placement_support"].clone(),
+            ));
         }
         if !cancelled
             && code == Some(0)
@@ -1281,7 +1394,10 @@ impl App {
         {
             artifacts::log_process(&active.request, "retry_unchanged", code);
             self.publish_run_record(previous);
-            self.notice("No trials needed remeasurement. The previous result is unchanged.", false);
+            self.notice(
+                "No trials needed remeasurement. The previous result is unchanged.",
+                false,
+            );
             return;
         }
         let (mut status, mut detail) = if cancelled {
@@ -1421,7 +1537,9 @@ impl App {
             PickerMode::Install => {
                 let p = PathBuf::from(&self.settings.root);
                 if p.is_file() {
-                    p.parent().map(Path::to_owned).unwrap_or_else(picker::home_path)
+                    p.parent()
+                        .map(Path::to_owned)
+                        .unwrap_or_else(picker::home_path)
                 } else if p.is_dir() {
                     p
                 } else {
@@ -1448,7 +1566,11 @@ impl App {
             PickerMode::OutputFolder => {
                 let dir = PathBuf::from(&self.settings.runs_dir);
                 let _ = fs::create_dir_all(&dir);
-                if dir.is_dir() { dir } else { picker::home_path() }
+                if dir.is_dir() {
+                    dir
+                } else {
+                    picker::home_path()
+                }
             }
         };
         self.picker.mode = Some(mode);
@@ -1483,9 +1605,10 @@ impl App {
     }
 
     pub fn confirm_picker(&mut self) {
-        let (Some(mode), Some(path)) =
-            (self.picker.mode, self.picker.confirm_path().map(str::to_owned))
-        else {
+        let (Some(mode), Some(path)) = (
+            self.picker.mode,
+            self.picker.confirm_path().map(str::to_owned),
+        ) else {
             return;
         };
         self.close_modal();
@@ -1610,7 +1733,10 @@ impl App {
             && std::env::var_os("WAYLAND_DISPLAY").is_none()
             && cfg!(target_os = "linux")
         {
-            self.copy(path.display().to_string(), "No desktop session. Path copied instead.");
+            self.copy(
+                path.display().to_string(),
+                "No desktop session. Path copied instead.",
+            );
             return;
         }
         let opener = if cfg!(target_os = "macos") {

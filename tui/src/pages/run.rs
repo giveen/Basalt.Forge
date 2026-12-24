@@ -17,9 +17,16 @@ use throughput::{SERVER_NOTE, Series, depth_label, scale};
 pub fn side_card(app: &App) -> Option<Vec<String>> {
     let run = app.active_run.as_ref()?;
     let model = run.request.model_path();
-    let name = model.file_name().map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = model
+        .file_name()
+        .map(|v| v.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let elapsed = fmt_duration(run.started.elapsed().as_secs());
-    let title = if run.request.mode == Mode::Plan { "PREVIEW ●" } else { "RUNNING ●" };
+    let title = if run.request.mode == Mode::Plan {
+        "PREVIEW ●"
+    } else {
+        "RUNNING ●"
+    };
     let detail = if run.request.mode == Mode::Run {
         let n = run.live_trials.len();
         format!("{n} trial{} · {elapsed}", if n == 1 { "" } else { "s" })
@@ -70,12 +77,25 @@ pub fn view(app: &App, d: &mut Doc) {
     let Some(run) = &app.active_run else {
         d.title("Current run");
         d.muted("No run is active.");
-        d.button("run-back", "Go to Optimize", ui::act(|a| a.navigate(Page::Optimize)));
+        d.button(
+            "run-back",
+            "Go to Optimize",
+            ui::act(|a| a.navigate(Page::Optimize)),
+        );
         return;
     };
     let elapsed = run.started.elapsed().as_secs();
-    let previous = app.recent.iter().find(|r| r.id == run.id).map_or(0, |r| r.previous_secs);
-    let file = run.request.model_path().file_name().map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
+    let previous = app
+        .recent
+        .iter()
+        .find(|r| r.id == run.id)
+        .map_or(0, |r| r.previous_secs);
+    let file = run
+        .request
+        .model_path()
+        .file_name()
+        .map(|v| v.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let goal = Goal::ALL
         .into_iter()
         .find(|g| g.value() == run.request.goal)
@@ -85,9 +105,22 @@ pub fn view(app: &App, d: &mut Doc) {
         Mode::Instant => "Preparing instant profile",
         Mode::Run => "Running optimizer",
     });
-    d.text(&format!("{} · {goal} · {} · {}", display_name(&file), run.request.mode.label(), fmt_duration(elapsed)));
-    let stop = if run.request.mode == Mode::Plan { "Cancel preview" } else { "Stop run" };
-    d.row(vec![ui::danger("run-stop", stop, ui::act(|a| a.open_modal(Modal::Confirm(Confirm::Stop))))]);
+    d.text(&format!(
+        "{} · {goal} · {} · {}",
+        display_name(&file),
+        run.request.mode.label(),
+        fmt_duration(elapsed)
+    ));
+    let stop = if run.request.mode == Mode::Plan {
+        "Cancel preview"
+    } else {
+        "Stop run"
+    };
+    d.row(vec![ui::danger(
+        "run-stop",
+        stop,
+        ui::act(|a| a.open_modal(Modal::Confirm(Confirm::Stop))),
+    )]);
     d.gap();
 
     let server = crate::optimizer::metric_key(&run.request.goal) == "agg_tps";
@@ -97,20 +130,31 @@ pub fn view(app: &App, d: &mut Doc) {
         d.gap();
     }
     trials(d, run.request.mode, &run.live_trials, server);
-    if let Some(line) = run.log.last().filter(|l| l.err && l.text.starts_with("GPU comparison ")) {
+    if let Some(line) = run
+        .log
+        .last()
+        .filter(|l| l.err && l.text.starts_with("GPU comparison "))
+    {
         d.text(&line.text);
     }
     d.gap();
     d.panel("Optimizer log", ui::LINE, |d| {
         d.muted("The full log is saved in the run folder.");
-        let label = if app.show_log { "Hide output" } else { "Show output" };
+        let label = if app.show_log {
+            "Hide output"
+        } else {
+            "Show output"
+        };
         d.button("log-toggle", label, ui::act(|a| a.show_log = !a.show_log));
         if app.show_log {
             if run.log.is_empty() {
                 d.muted("Waiting for output…");
             }
             for line in run.log.iter().skip(run.log.len().saturating_sub(220)) {
-                d.styled(&line.text, ui::fg(if line.err { ui::SOFT } else { ui::SECOND }));
+                d.styled(
+                    &line.text,
+                    ui::fg(if line.err { ui::SOFT } else { ui::SECOND }),
+                );
             }
         }
     });
@@ -119,18 +163,43 @@ pub fn view(app: &App, d: &mut Doc) {
 fn live(d: &mut Doc, list: &[LiveTrial], server: bool) {
     let running = list.last().filter(|t| t.status == "RUNNING");
     d.panel("Live throughput", ui::LINE, |d| {
-        d.muted(if server { SERVER_NOTE } else { "Decode generates output. Prefill reads the prompt. Each chart has its own scale." });
+        d.muted(if server {
+            SERVER_NOTE
+        } else {
+            "Decode generates output. Prefill reads the prompt. Each chart has its own scale."
+        });
         if let Some(t) = running {
             let stage = t.stage.as_deref().unwrap_or("Starting trial…");
             d.styled(&format!("{}  {stage}", t.id), ui::fg(ui::ACCENT));
-            if let Some(percent) = stage.strip_prefix("Loading model ").and_then(|s| s.strip_suffix('%')).and_then(|s| s.parse::<u8>().ok()) {
-                d.bar("", &format!("{percent}%"), f64::from(percent) / 100., ui::ACCENT);
+            if let Some(percent) = stage
+                .strip_prefix("Loading model ")
+                .and_then(|s| s.strip_suffix('%'))
+                .and_then(|s| s.parse::<u8>().ok())
+            {
+                d.bar(
+                    "",
+                    &format!("{percent}%"),
+                    f64::from(percent) / 100.,
+                    ui::ACCENT,
+                );
             }
         }
         let (decode, prefill) = live_series(list, server);
-        d.columns(50, |d| plot(d, if server { "Median per stream" } else { "Decode" }, &decode), |d| {
-            plot(d, if server { "Total" } else { "Prefill" }, &prefill)
-        });
+        d.columns(
+            50,
+            |d| {
+                plot(
+                    d,
+                    if server {
+                        "Median per stream"
+                    } else {
+                        "Decode"
+                    },
+                    &decode,
+                )
+            },
+            |d| plot(d, if server { "Total" } else { "Prefill" }, &prefill),
+        );
     });
 }
 
@@ -143,7 +212,12 @@ fn plot(d: &mut Doc, name: &str, series: &Series) {
 }
 
 fn stats(d: &mut Doc, trials: &[LiveTrial], server: bool, previous: u64, elapsed: u64) {
-    let (mut tg, mut pp, mut total, mut ctx) = ((0.0f64, false), (0.0f64, false), (0.0f64, false), (0u64, false));
+    let (mut tg, mut pp, mut total, mut ctx) = (
+        (0.0f64, false),
+        (0.0f64, false),
+        (0.0f64, false),
+        (0u64, false),
+    );
     for t in trials.iter().filter(|t| t.status == "OK") {
         if t.tg > tg.0 {
             tg = (t.tg, t.anomalies);
@@ -159,21 +233,69 @@ fn stats(d: &mut Doc, trials: &[LiveTrial], server: bool, previous: u64, elapsed
             total = (agg, t.anomalies);
         }
     }
-    let note = |warn: bool, normal: &str| if warn { "Best trial has a warning".to_owned() } else { normal.to_owned() };
+    let note = |warn: bool, normal: &str| {
+        if warn {
+            "Best trial has a warning".to_owned()
+        } else {
+            normal.to_owned()
+        }
+    };
     let speed = |v: f64| if v > 0.0 { fmt_speed(v) } else { "—".into() };
     let second = if server { total } else { pp };
     d.panel("Progress", ui::ACCENT, |d| {
         let value = ui::bold(ui::FG);
         if previous > 0 {
-            d.pair("Total elapsed", &format!("{}  (excludes pauses)", fmt_duration(previous.saturating_add(elapsed))), value);
+            d.pair(
+                "Total elapsed",
+                &format!(
+                    "{}  (excludes pauses)",
+                    fmt_duration(previous.saturating_add(elapsed))
+                ),
+                value,
+            );
         } else {
-            d.pair("Elapsed", &format!("{}  (wall clock)", fmt_duration(elapsed)), value);
+            d.pair(
+                "Elapsed",
+                &format!("{}  (wall clock)", fmt_duration(elapsed)),
+                value,
+            );
         }
-        d.pair("Trials", &format!("{}  (started so far)", trials.len()), value);
-        d.pair(if server { "Best stream median" } else { "Best decode" }, &format!("{}  ({})", speed(tg.0), note(tg.1, "From passing trials")), value);
-        d.pair(if server { "Best total" } else { "Best prefill" }, &format!("{}  ({})", speed(second.0), note(second.1, "From passing trials")), value);
-        let context = if ctx.0 > 0 { fmt_ctx(ctx.0) } else { "—".into() };
-        d.pair("Max context", &format!("{context}  ({})", note(ctx.1, "Largest passing context setting")), value);
+        d.pair(
+            "Trials",
+            &format!("{}  (started so far)", trials.len()),
+            value,
+        );
+        d.pair(
+            if server {
+                "Best stream median"
+            } else {
+                "Best decode"
+            },
+            &format!("{}  ({})", speed(tg.0), note(tg.1, "From passing trials")),
+            value,
+        );
+        d.pair(
+            if server { "Best total" } else { "Best prefill" },
+            &format!(
+                "{}  ({})",
+                speed(second.0),
+                note(second.1, "From passing trials")
+            ),
+            value,
+        );
+        let context = if ctx.0 > 0 {
+            fmt_ctx(ctx.0)
+        } else {
+            "—".into()
+        };
+        d.pair(
+            "Max context",
+            &format!(
+                "{context}  ({})",
+                note(ctx.1, "Largest passing context setting")
+            ),
+            value,
+        );
     });
 }
 

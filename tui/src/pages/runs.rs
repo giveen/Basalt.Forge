@@ -1,4 +1,3 @@
-
 use crate::app::{App, Page, Resume};
 use crate::models::HistoryMetadata;
 use crate::optimizer::Goal;
@@ -8,7 +7,15 @@ use crate::ui::{self, AMBER, Doc, MUTED, RED};
 include!(concat!(env!("OUT_DIR"), "/runs.rs"));
 
 pub fn view(app: &App, d: &mut Doc) {
-    d.header("Profiles & runs", "Choose a model to see its variants and runs, newest first.", vec![ui::primary("runs-new", "New run", ui::act(|a| a.navigate(Page::Optimize)))]);
+    d.header(
+        "Profiles & runs",
+        "Choose a model to see its variants and runs, newest first.",
+        vec![ui::primary(
+            "runs-new",
+            "New run",
+            ui::act(|a| a.navigate(Page::Optimize)),
+        )],
+    );
     if let Some(message) = &app.history_notice {
         d.warn(message);
     }
@@ -22,7 +29,9 @@ pub fn view(app: &App, d: &mut Doc) {
     let records = &app.recent;
     let families = families(records, &app.history_metadata);
     let (family_at, pack_at) = selection(&families, records, app.history_model.as_deref());
-    let Some(family) = families.get(family_at) else { return };
+    let Some(family) = families.get(family_at) else {
+        return;
+    };
 
     d.panel("Models", ui::LINE, |d| {
         for (i, f) in families.iter().enumerate() {
@@ -30,29 +39,46 @@ pub fn view(app: &App, d: &mut Doc) {
             let count: usize = f.packs.iter().map(Vec::len).sum();
             let key = model_key(&records[f.packs[0][0]]).to_owned();
             let label = format!("{} {}  ({count})", if on { "▸" } else { " " }, f.title);
-            d.choice(format!("family:{i}"), &label, if on { ui::bold(ui::ACCENT) } else { ui::fg(ui::SECOND) }, ui::act(move |a| {
-                a.history_model = Some(key.clone());
-                a.history_offset = 0;
-            }));
+            d.choice(
+                format!("family:{i}"),
+                &label,
+                if on {
+                    ui::bold(ui::ACCENT)
+                } else {
+                    ui::fg(ui::SECOND)
+                },
+                ui::act(move |a| {
+                    a.history_model = Some(key.clone());
+                    a.history_offset = 0;
+                }),
+            );
         }
     });
     if family.packs.len() > 1 {
         d.gap();
         d.styled("Variants", ui::bold(ui::MUTED));
         let tabs = variant_tabs(family, records);
-        d.row(tabs
-            .into_iter()
-            .enumerate()
-            .map(|(i, (name, record, count))| {
-                let key = model_key(&records[record]).to_owned();
-                ui::tab(format!("variant:{i}"), &format!("{name} ({count})"), i == pack_at, ui::act(move |a| {
-                    a.history_model = Some(key.clone());
-                    a.history_offset = 0;
-                }))
-            })
-            .collect());
+        d.row(
+            tabs.into_iter()
+                .enumerate()
+                .map(|(i, (name, record, count))| {
+                    let key = model_key(&records[record]).to_owned();
+                    ui::tab(
+                        format!("variant:{i}"),
+                        &format!("{name} ({count})"),
+                        i == pack_at,
+                        ui::act(move |a| {
+                            a.history_model = Some(key.clone());
+                            a.history_offset = 0;
+                        }),
+                    )
+                })
+                .collect(),
+        );
     }
-    let Some(pack) = family.packs.get(pack_at) else { return };
+    let Some(pack) = family.packs.get(pack_at) else {
+        return;
+    };
     let count = pack.len();
     let range = run_page(count, app.history_offset);
     let first = &records[pack[0]];
@@ -68,10 +94,18 @@ pub fn view(app: &App, d: &mut Doc) {
     let pager = |start: usize, end: usize| {
         let mut row = Vec::new();
         if start > 0 {
-            row.push(ui::button("runs-newer", "Newer", ui::act(move |a| a.history_offset = start.saturating_sub(RUNS_PER_PAGE))));
+            row.push(ui::button(
+                "runs-newer",
+                "Newer",
+                ui::act(move |a| a.history_offset = start.saturating_sub(RUNS_PER_PAGE)),
+            ));
         }
         if end < count {
-            row.push(ui::button("runs-older", "Older", ui::act(move |a| a.history_offset = end)));
+            row.push(ui::button(
+                "runs-older",
+                "Older",
+                ui::act(move |a| a.history_offset = end),
+            ));
         }
         row
     };
@@ -85,12 +119,18 @@ pub fn view(app: &App, d: &mut Doc) {
 fn card(app: &App, record: &RunRecord, d: &mut Doc) {
     let active = app.active_run.as_ref().is_some_and(|r| r.id == record.id);
     let (status, hex) = status_colors(&record.status);
-    let goal = Goal::ALL.into_iter().find(|g| g.value() == record.goal).map_or(record.goal.as_str(), |g| g.label());
+    let goal = Goal::ALL
+        .into_iter()
+        .find(|g| g.value() == record.goal)
+        .map_or(record.goal.as_str(), |g| g.label());
     let tag = if active { " · ACTIVE" } else { "" };
     let title = format!("{} · {status}{tag}", entry_title(record));
     let id = record.id.clone();
     d.panel(&title, if active { ui::ACCENT } else { ui::LINE }, |d| {
-        d.styled(&format!("{status}  ·  {goal} · {}", short_time(&record.created)), ui::fg(hex));
+        d.styled(
+            &format!("{status}  ·  {goal} · {}", short_time(&record.created)),
+            ui::fg(hex),
+        );
         if !record.detail.is_empty() && record.status != "done" {
             d.muted(&record.detail);
         }
@@ -104,18 +144,37 @@ fn card(app: &App, record: &RunRecord, d: &mut Doc) {
             "Details"
         };
         let target = id.clone();
-        let mut row = vec![ui::button(format!("open:{id}"), open, ui::act(move |a| a.open_record(&target)))];
+        let mut row = vec![ui::button(
+            format!("open:{id}"),
+            open,
+            ui::act(move |a| a.open_record(&target)),
+        )];
         if record.status == "done" && record.mode != "plan" && !record.config_path.is_empty() {
             let path = record.config_path.clone();
-            row.push(ui::button(format!("copy:{id}"), "Copy config path", ui::act(move |a| a.copy(path.clone(), "Config path copied."))));
+            row.push(ui::button(
+                format!("copy:{id}"),
+                "Copy config path",
+                ui::act(move |a| a.copy(path.clone(), "Config path copied.")),
+            ));
         }
-        if record.mode == "run" && matches!(record.status.as_str(), "cancelled" | "interrupted") && app.active_run.is_none() {
+        if record.mode == "run"
+            && matches!(record.status.as_str(), "cancelled" | "interrupted")
+            && app.active_run.is_none()
+        {
             let target = id.clone();
-            row.push(ui::button(format!("resume:{id}"), "Resume", ui::act(move |a| a.start_stopped_run(&target, Resume::Continue))));
+            row.push(ui::button(
+                format!("resume:{id}"),
+                "Resume",
+                ui::act(move |a| a.start_stopped_run(&target, Resume::Continue)),
+            ));
         }
         if !app.run_in_use(record) {
             let target = id.clone();
-            row.push(ui::danger(format!("delete:{id}"), "Delete", ui::act(move |a| a.ask_delete_run(&target))));
+            row.push(ui::danger(
+                format!("delete:{id}"),
+                "Delete",
+                ui::act(move |a| a.ask_delete_run(&target)),
+            ));
         }
         d.row(row);
     });

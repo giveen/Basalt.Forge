@@ -45,7 +45,15 @@ pub fn color(hex: u32) -> Color {
             v => 232 + ((v - 8) / 10).min(23) as u8,
         });
     }
-    let q = |v: u8| if v < 48 { 0 } else if v < 115 { 1 } else { (v - 35) / 40 };
+    let q = |v: u8| {
+        if v < 48 {
+            0
+        } else if v < 115 {
+            1
+        } else {
+            (v - 35) / 40
+        }
+    };
     Color::Indexed(16 + 36 * q(r) + 6 * q(g) + q(b))
 }
 
@@ -97,26 +105,44 @@ pub struct Seg {
 
 /// One inline item of a wrapping row.
 pub enum Item {
-    Button { id: String, label: String, style: Style, action: Action },
+    Button {
+        id: String,
+        label: String,
+        style: Style,
+        action: Action,
+    },
     Text(String, Style),
     Disabled(String),
 }
 
 pub fn button(id: impl Into<String>, label: impl Into<String>, action: Action) -> Item {
-    Item::Button { id: id.into(), label: format!("  {}  ", label.into()), style: fg(FG).bg(color(RAISE)), action }
+    Item::Button {
+        id: id.into(),
+        label: format!("  {}  ", label.into()),
+        style: fg(FG).bg(color(RAISE)),
+        action,
+    }
 }
 
 pub fn primary(id: impl Into<String>, label: impl Into<String>, action: Action) -> Item {
     Item::Button {
         id: id.into(),
         label: format!("  {}  ", label.into()),
-        style: Style::default().fg(color(BG)).bg(color(ACCENT)).add_modifier(Modifier::BOLD),
+        style: Style::default()
+            .fg(color(BG))
+            .bg(color(ACCENT))
+            .add_modifier(Modifier::BOLD),
         action,
     }
 }
 
 pub fn danger(id: impl Into<String>, label: impl Into<String>, action: Action) -> Item {
-    Item::Button { id: id.into(), label: format!("  {}  ", label.into()), style: fg(RED).bg(color(RAISE)), action }
+    Item::Button {
+        id: id.into(),
+        label: format!("  {}  ", label.into()),
+        style: fg(RED).bg(color(RAISE)),
+        action,
+    }
 }
 
 pub fn link(id: impl Into<String>, label: impl Into<String>, action: Action) -> Item {
@@ -132,7 +158,11 @@ pub fn chip(id: impl Into<String>, label: &str, on: bool, action: Action) -> Ite
     Item::Button {
         id: id.into(),
         label: format!(" {} {label} ", if on { "●" } else { "○" }),
-        style: if on { bold(ACCENT).bg(color(TINT)) } else { fg(SECOND).bg(color(RAISE)) },
+        style: if on {
+            bold(ACCENT).bg(color(TINT))
+        } else {
+            fg(SECOND).bg(color(RAISE))
+        },
         action,
     }
 }
@@ -227,7 +257,12 @@ pub struct Doc {
 
 impl Doc {
     pub fn new(width: u16, focus: &str, cursor: usize) -> Self {
-        Doc { width: width.max(8), focus: focus.to_owned(), cursor, ..Doc::default() }
+        Doc {
+            width: width.max(8),
+            focus: focus.to_owned(),
+            cursor,
+            ..Doc::default()
+        }
     }
 
     pub fn sub(&self, width: u16) -> Doc {
@@ -307,7 +342,12 @@ impl Doc {
         let mut col = 0u16;
         for item in items {
             let (label, style, widget) = match item {
-                Item::Button { id, label, style, action } => (label, style, Some((id, action))),
+                Item::Button {
+                    id,
+                    label,
+                    style,
+                    action,
+                } => (label, style, Some((id, action))),
                 Item::Text(text, style) => (text, style, None),
                 Item::Disabled(text) => (format!("  {text}  "), fg(DIM).bg(color(WELL)), None),
             };
@@ -381,7 +421,11 @@ impl Doc {
         }
         let inner = self.width.saturating_sub(2).max(4) as usize;
         let chars: Vec<char> = value.chars().collect();
-        let cursor = if focused { self.cursor.min(chars.len()) } else { 0 };
+        let cursor = if focused {
+            self.cursor.min(chars.len())
+        } else {
+            0
+        };
         // Split into display rows and find where the cursor falls.
         let mut rows = vec![String::new()];
         let (mut used, mut caret) = (0usize, (0usize, 0usize));
@@ -486,7 +530,13 @@ impl Doc {
     }
 
     /// A card with a control (such as "Help") at the right of its title line.
-    pub fn panel_with(&mut self, title: &str, action: Option<Item>, border: u32, body: impl FnOnce(&mut Doc)) {
+    pub fn panel_with(
+        &mut self,
+        title: &str,
+        action: Option<Item>,
+        border: u32,
+        body: impl FnOnce(&mut Doc),
+    ) {
         let width = self.width;
         let border = if border == LINE { BORDER } else { border };
         let mut inner = self.sub(width.saturating_sub(4));
@@ -501,7 +551,11 @@ impl Doc {
         self.push(0, "╭─", fg(border));
         self.push(2, title.clone(), bold(FG));
         let used = 2 + title.width() as u16;
-        self.push(used, format!("{}╮", "─".repeat(width.saturating_sub(used + 1) as usize)), fg(border));
+        self.push(
+            used,
+            format!("{}╮", "─".repeat(width.saturating_sub(used + 1) as usize)),
+            fg(border),
+        );
         if let Some(action) = action {
             let mut side = self.sub(12);
             side.row(vec![action]);
@@ -510,15 +564,34 @@ impl Doc {
         let body_lines = inner.lines.len();
         self.place(inner, top + 1, 2);
         for i in 0..body_lines {
-            self.lines[top + 1 + i].push(Seg { col: 0, text: "│".into(), style: fg(border) });
-            self.lines[top + 1 + i].push(Seg { col: width - 1, text: "│".into(), style: fg(border) });
+            self.lines[top + 1 + i].push(Seg {
+                col: 0,
+                text: "│".into(),
+                style: fg(border),
+            });
+            self.lines[top + 1 + i].push(Seg {
+                col: width - 1,
+                text: "│".into(),
+                style: fg(border),
+            });
         }
         self.gap();
-        self.push(0, format!("╰{}╯", "─".repeat(width.saturating_sub(2) as usize)), fg(border));
+        self.push(
+            0,
+            format!("╰{}╯", "─".repeat(width.saturating_sub(2) as usize)),
+            fg(border),
+        );
         // The card colour goes underneath; text drawn over it keeps it.
         let fill = " ".repeat(width as usize);
         for line in &mut self.lines[top..] {
-            line.insert(0, Seg { col: 0, text: fill.clone(), style: Style::default().bg(color(CARD)) });
+            line.insert(
+                0,
+                Seg {
+                    col: 0,
+                    text: fill.clone(),
+                    style: Style::default().bg(color(CARD)),
+                },
+            );
         }
     }
 
@@ -558,29 +631,62 @@ impl Doc {
         let mut items = items.into_iter().enumerate().peekable();
         while items.peek().is_some() {
             let group: Vec<_> = items.by_ref().take(columns).collect();
-            let texts: Vec<Vec<String>> = group.iter().map(|(_, c)| wrap(&c.1, width.saturating_sub(4))).collect();
+            let texts: Vec<Vec<String>> = group
+                .iter()
+                .map(|(_, c)| wrap(&c.1, width.saturating_sub(4)))
+                .collect();
             let body = texts.iter().map(Vec::len).max().unwrap_or(1);
             let top = self.lines.len();
             for _ in 0..body + 3 {
                 self.gap();
             }
-            for (slot, ((index, (title, _, on, action)), text)) in group.into_iter().zip(texts).enumerate() {
+            for (slot, ((index, (title, _, on, action)), text)) in
+                group.into_iter().zip(texts).enumerate()
+            {
                 let key = format!("{id}:{index}");
                 let focused = key == self.focus;
                 let left = (slot * (width + 1)) as u16;
-                let back = color(if on { TINT } else if focused { HOVER } else { CARD });
-                let edge = fg(if focused { FG } else if on { ACCENT } else { BORDER }).bg(back);
+                let back = color(if on {
+                    TINT
+                } else if focused {
+                    HOVER
+                } else {
+                    CARD
+                });
+                let edge = fg(if focused {
+                    FG
+                } else if on {
+                    ACCENT
+                } else {
+                    BORDER
+                })
+                .bg(back);
                 let inner = width.saturating_sub(2);
                 let mut put = |line: usize, col: u16, text: String, style: Style| {
                     self.lines[line].push(Seg { col, text, style });
                 };
                 put(top, left, format!("╭{}╮", "─".repeat(inner)), edge);
                 for row in 0..=body {
-                    put(top + 1 + row, left, format!("│{}│", " ".repeat(inner)), edge);
+                    put(
+                        top + 1 + row,
+                        left,
+                        format!("│{}│", " ".repeat(inner)),
+                        edge,
+                    );
                 }
-                put(top + body + 2, left, format!("╰{}╯", "─".repeat(inner)), edge);
+                put(
+                    top + body + 2,
+                    left,
+                    format!("╰{}╯", "─".repeat(inner)),
+                    edge,
+                );
                 let mark = if on { "● " } else { "  " };
-                put(top + 1, left + 2, clip(&format!("{mark}{title}"), width.saturating_sub(4)), bold(if on { ACCENT } else { FG }).bg(back));
+                put(
+                    top + 1,
+                    left + 2,
+                    clip(&format!("{mark}{title}"), width.saturating_sub(4)),
+                    bold(if on { ACCENT } else { FG }).bg(back),
+                );
                 for (row, line) in text.into_iter().enumerate() {
                     put(top + 2 + row, left + 2, line, fg(SECOND).bg(back));
                 }
@@ -601,7 +707,11 @@ impl Doc {
         if items.is_empty() {
             return;
         }
-        let columns = if self.width >= 48 { items.len().min(3) } else { 1 };
+        let columns = if self.width >= 48 {
+            items.len().min(3)
+        } else {
+            1
+        };
         for group in items.chunks(columns) {
             let width = (self.width as usize + 1) / group.len() - 1;
             let top = self.lines.len();
@@ -611,8 +721,16 @@ impl Doc {
                 let left = (slot * (width + 1)) as u16;
                 let back = Style::default().bg(color(WELL));
                 for (row, text, style) in [(0, *label, bold(*hex)), (1, value.as_str(), bold(FG))] {
-                    self.lines[top + row].push(Seg { col: left, text: " ".repeat(width), style: back });
-                    self.lines[top + row].push(Seg { col: left + 2, text: clip(text, width.saturating_sub(3)), style: style.bg(color(WELL)) });
+                    self.lines[top + row].push(Seg {
+                        col: left,
+                        text: " ".repeat(width),
+                        style: back,
+                    });
+                    self.lines[top + row].push(Seg {
+                        col: left + 2,
+                        text: clip(text, width.saturating_sub(3)),
+                        style: style.bg(color(WELL)),
+                    });
                 }
             }
         }
@@ -643,7 +761,10 @@ impl Doc {
     /// A fixed-column table; the first column absorbs the spare width.
     pub fn table_line(&self, widths: &[u16], cells: &[String]) -> String {
         let fixed: u16 = widths.iter().skip(1).map(|w| w + 1).sum();
-        let first = self.width.saturating_sub(fixed).max(widths[0].min(self.width));
+        let first = self
+            .width
+            .saturating_sub(fixed)
+            .max(widths[0].min(self.width));
         let mut out = String::new();
         for (i, cell) in cells.iter().enumerate() {
             let w = if i == 0 { first } else { widths[i] } as usize;
@@ -664,7 +785,11 @@ impl Doc {
         self.gap();
         self.push(0, clip(label, left as usize), fg(SECOND));
         self.push(left + 1, "█".repeat(filled), fg(hex));
-        self.push(left + 1 + filled as u16, "░".repeat(space - filled), fg(LINE));
+        self.push(
+            left + 1 + filled as u16,
+            "░".repeat(space - filled),
+            fg(LINE),
+        );
         self.push(self.width - right, clip(value, right as usize), fg(FG));
     }
 }

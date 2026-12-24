@@ -9,11 +9,19 @@ use super::*;
 
 pub fn view(app: &App, d: &mut Doc) {
     let dirty = app.settings_dirty();
-    let subtitle = if dirty { "Unsaved changes. Save applies to all tabs." } else { "Choose what appears in Optimize and manage your Basalt setup." };
+    let subtitle = if dirty {
+        "Unsaved changes. Save applies to all tabs."
+    } else {
+        "Choose what appears in Optimize and manage your Basalt setup."
+    };
     let actions = if dirty {
         vec![
             ui::button("settings-revert", "Revert", ui::act(App::revert_settings)),
-            ui::primary("settings-save", "Save settings", ui::act(App::save_settings)),
+            ui::primary(
+                "settings-save",
+                "Save settings",
+                ui::act(App::save_settings),
+            ),
         ]
     } else {
         vec![Item::Disabled("Save settings".into())]
@@ -21,10 +29,24 @@ pub fn view(app: &App, d: &mut Doc) {
     d.header("Settings", subtitle, actions);
     d.gap();
     let tab = app.settings_tab;
-    d.row([(SettingsTab::Optimize, "Optimize"), (SettingsTab::Installation, "Installation"), (SettingsTab::Folders, "Folders"), (SettingsTab::About, "About")]
+    d.row(
+        [
+            (SettingsTab::Optimize, "Optimize"),
+            (SettingsTab::Installation, "Installation"),
+            (SettingsTab::Folders, "Folders"),
+            (SettingsTab::About, "About"),
+        ]
         .into_iter()
-        .map(|(id, name)| ui::tab(format!("stab:{name}"), name, id == tab, ui::act(move |a| a.settings_tab = id)))
-        .collect());
+        .map(|(id, name)| {
+            ui::tab(
+                format!("stab:{name}"),
+                name,
+                id == tab,
+                ui::act(move |a| a.settings_tab = id),
+            )
+        })
+        .collect(),
+    );
     d.gap();
     match tab {
         SettingsTab::Optimize => optimize(app, d),
@@ -45,15 +67,50 @@ fn optimize(app: &App, d: &mut Doc) {
     d.panel("Optimization defaults", ui::LINE, |d| {
         d.muted("Defaults for new profiles. You can override them for individual runs.");
         d.styled("Depth", ui::fg(ui::SECOND));
-        d.row([(Depth::Instant, "Instant"), (Depth::Quick, "Quick"), (Depth::Full, "Full")]
+        d.row(
+            [
+                (Depth::Instant, "Instant"),
+                (Depth::Quick, "Quick"),
+                (Depth::Full, "Full"),
+            ]
             .into_iter()
-            .map(|(depth, name)| ui::chip(format!("depth:{name}"), name, prefs.depth == depth, ui::act(move |a| a.settings.defaults.depth = depth)))
-            .collect());
-        d.field("default-ram", "RAM reserve (MiB)", &prefs.reserves.ram, "Automatic", text_field(|a| &mut a.settings.defaults.reserves.ram));
-        d.field("default-vram", "VRAM reserve (MiB)", &prefs.reserves.vram, "Automatic", text_field(|a| &mut a.settings.defaults.reserves.vram));
+            .map(|(depth, name)| {
+                ui::chip(
+                    format!("depth:{name}"),
+                    name,
+                    prefs.depth == depth,
+                    ui::act(move |a| a.settings.defaults.depth = depth),
+                )
+            })
+            .collect(),
+        );
+        d.field(
+            "default-ram",
+            "RAM reserve (MiB)",
+            &prefs.reserves.ram,
+            "Automatic",
+            text_field(|a| &mut a.settings.defaults.reserves.ram),
+        );
+        d.field(
+            "default-vram",
+            "VRAM reserve (MiB)",
+            &prefs.reserves.vram,
+            "Automatic",
+            text_field(|a| &mut a.settings.defaults.reserves.vram),
+        );
         d.muted("Leave blank for automatic reserves.");
-        d.check("default-reuse", "Reuse matching measurements", prefs.reuse, ui::act(|a| a.settings.defaults.reuse ^= true));
-        d.check("default-logging", "Advanced logging", prefs.logging, ui::act(|a| a.settings.defaults.logging ^= true));
+        d.check(
+            "default-reuse",
+            "Reuse matching measurements",
+            prefs.reuse,
+            ui::act(|a| a.settings.defaults.reuse ^= true),
+        );
+        d.check(
+            "default-logging",
+            "Advanced logging",
+            prefs.logging,
+            ui::act(|a| a.settings.defaults.logging ^= true),
+        );
         d.muted("Review forge.log in the run folder before sharing.");
     });
 }
@@ -110,8 +167,16 @@ fn folders(app: &App, d: &mut Doc) {
         d.styled(&app.settings.runs_dir, ui::fg(ui::FG));
         let folder = PathBuf::from(&app.settings.runs_dir);
         d.row(vec![
-            ui::button("runs-dir-browse", "Browse", ui::act(|a| a.open_picker(PickerMode::OutputFolder))),
-            ui::button("runs-dir-open", "Open folder", ui::act(move |a| a.open_path(&folder))),
+            ui::button(
+                "runs-dir-browse",
+                "Browse",
+                ui::act(|a| a.open_picker(PickerMode::OutputFolder)),
+            ),
+            ui::button(
+                "runs-dir-open",
+                "Open folder",
+                ui::act(move |a| a.open_path(&folder)),
+            ),
         ]);
     });
 }

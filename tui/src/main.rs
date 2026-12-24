@@ -1,4 +1,5 @@
 //! Basalt Forge for the terminal. Core logic is shared with the desktop app.
+mod app;
 #[allow(dead_code)]
 #[path = "../../src/artifacts.rs"]
 mod artifacts;
@@ -15,9 +16,9 @@ mod install;
 #[path = "../../src/models.rs"]
 mod models;
 #[allow(dead_code)]
-#[allow(dead_code)]
 #[path = "../../src/optimizer.rs"]
 mod optimizer;
+mod pages;
 #[allow(dead_code)]
 #[path = "../../src/paths.rs"]
 mod paths;
@@ -30,13 +31,13 @@ mod process;
 #[allow(dead_code)]
 #[path = "../../src/settings.rs"]
 mod settings;
+mod shell;
+#[cfg(test)]
+mod tests;
+mod ui;
 #[allow(dead_code)]
 #[path = "../../src/verify.rs"]
 mod verify;
-mod app;
-mod pages;
-mod shell;
-mod ui;
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -46,9 +47,14 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use base64::Engine;
-use crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event};
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event,
+};
 use crossterm::execute;
-use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
 use ratatui::{Terminal, backend::CrosstermBackend};
 
 const HELP: &str = "Basalt Forge (terminal)
@@ -63,10 +69,16 @@ Use tmux or screen over SSH so a dropped connection does not stop a run.";
 fn claim_instance() -> io::Result<File> {
     let dir = settings::data_dir();
     fs::create_dir_all(&dir)?;
-    let file = File::options().write(true).create(true).truncate(false).open(dir.join("forge.lock"))?;
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("forge.lock"))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(fs::TryLockError::WouldBlock) => Err(io::Error::other("Basalt Forge is already running (window or terminal). Close it first.")),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::other(
+            "Basalt Forge is already running (window or terminal). Close it first.",
+        )),
         Err(fs::TryLockError::Error(e)) => Err(e),
     }
 }
@@ -79,7 +91,9 @@ static REAL_STDERR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32:
 #[cfg(unix)]
 fn divert_stderr() {
     use std::os::fd::IntoRawFd;
-    let Ok(log) = File::create(settings::data_dir().join("tui.log")) else { return };
+    let Ok(log) = File::create(settings::data_dir().join("tui.log")) else {
+        return;
+    };
     // SAFETY: duplicating descriptors this process owns.
     unsafe {
         REAL_STDERR.store(libc::dup(libc::STDERR_FILENO), Ordering::Relaxed);
@@ -104,7 +118,13 @@ fn restore_stderr() {
 fn restore() {
     restore_stderr();
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture, LeaveAlternateScreen, crossterm::cursor::Show);
+    let _ = execute!(
+        io::stdout(),
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        crossterm::cursor::Show
+    );
 }
 
 /// OSC 52 reaches the local clipboard even over SSH; a local tool is a fallback.
@@ -121,7 +141,13 @@ fn copy_to_clipboard(text: &str) {
         return;
     };
     use std::process::{Command, Stdio};
-    if let Ok(mut child) = Command::new(tool[0]).args(&tool[1..]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+    if let Ok(mut child) = Command::new(tool[0])
+        .args(&tool[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
         if let Some(mut input) = child.stdin.take() {
             let _ = input.write_all(text.as_bytes());
         }
@@ -138,7 +164,11 @@ fn watch_hangup(terminated: Arc<AtomicBool>) {
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(Duration::from_millis(200));
-            let mut fd = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
+            let mut fd = libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            };
             // SAFETY: one valid pollfd and a zero timeout.
             let ready = unsafe { libc::poll(&mut fd, 1, 0) };
             if ready > 0 && fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
@@ -162,7 +192,12 @@ fn run(terminated: Arc<AtomicBool>) -> io::Result<()> {
     let (tx, rx) = mpsc::channel();
     let mut app = app::App::new(tx);
     enable_raw_mode()?;
-    execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
+    execute!(
+        io::stdout(),
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut screen = shell::Screen::default();
     let stop = || terminated.load(Ordering::Relaxed);
@@ -219,7 +254,9 @@ fn run(terminated: Arc<AtomicBool>) -> io::Result<()> {
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("--help" | "-h") => return println!("{HELP}"),
-        Some("--version" | "-V") => return println!("basalt-forge-tui {}", env!("CARGO_PKG_VERSION")),
+        Some("--version" | "-V") => {
+            return println!("basalt-forge-tui {}", env!("CARGO_PKG_VERSION"));
+        }
         Some(other) => {
             eprintln!("Unknown argument: {other}\n\n{HELP}");
             std::process::exit(2);
@@ -234,10 +271,17 @@ fn main() {
         }
     };
     let colorterm = std::env::var("COLORTERM").unwrap_or_default();
-    ui::TRUECOLOR.store(colorterm.contains("truecolor") || colorterm.contains("24bit"), Ordering::Relaxed);
+    ui::TRUECOLOR.store(
+        colorterm.contains("truecolor") || colorterm.contains("24bit"),
+        Ordering::Relaxed,
+    );
     let terminated = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
-    for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM, signal_hook::consts::SIGHUP] {
+    for signal in [
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGHUP,
+    ] {
         let _ = signal_hook::flag::register(signal, terminated.clone());
     }
     let hook = std::panic::take_hook();

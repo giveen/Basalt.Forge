@@ -1,5 +1,7 @@
 //! The frame around the pages: navigation, scrolling, dialogs and input.
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -21,6 +23,10 @@ pub struct Screen {
     hits: Vec<Hit>,
     body_height: usize,
     total: usize,
+    /// Scroll position of the open dialog, kept apart from the page behind it.
+    dialog_scroll: usize,
+    dialog_title: String,
+    dialog_focus: String,
 }
 
 fn nav_items(app: &App) -> Vec<(Page, String)> {
@@ -29,7 +35,11 @@ fn nav_items(app: &App) -> Vec<(Page, String)> {
         items.insert(0, (Page::Setup, "Setup".to_owned()));
     }
     if let Some(run) = &app.active_run {
-        let label = if run.request.mode == crate::optimizer::Mode::Run { "F3 Current run" } else { "F3 Preview" };
+        let label = if run.request.mode == crate::optimizer::Mode::Run {
+            "F3 Current run"
+        } else {
+            "F3 Preview"
+        };
         items.push((Page::Run, label.to_owned()));
     }
     if app.result.is_some() {
@@ -44,7 +54,9 @@ fn nav_items(app: &App) -> Vec<(Page, String)> {
 }
 
 fn status_line(app: &App) -> (&'static str, u32) {
-    if app.settings.root != app.saved_settings.root || app.settings.python != app.saved_settings.python {
+    if app.settings.root != app.saved_settings.root
+        || app.settings.python != app.saved_settings.python
+    {
         ("Unsaved install changes", ui::AMBER)
     } else if app.validating {
         ("Checking install…", ui::MUTED)
@@ -66,10 +78,23 @@ fn sidebar(app: &App, width: u16, focus: &str) -> Doc {
         let (key, name) = label.split_once(' ').unwrap_or(("", &label));
         let space = (width as usize).saturating_sub(name.chars().count() + key.len() + 4);
         let text = format!("  {name}{}{key} ", " ".repeat(space));
-        let style = if on { ui::bold(ui::FG).bg(color(ui::RAISE)) } else { fg(ui::SECOND) };
-        d.choice(format!("nav:{page:?}"), &text, style, ui::act(move |a| a.navigate(page)));
+        let style = if on {
+            ui::bold(ui::FG).bg(color(ui::RAISE))
+        } else {
+            fg(ui::SECOND)
+        };
+        d.choice(
+            format!("nav:{page:?}"),
+            &text,
+            style,
+            ui::act(move |a| a.navigate(page)),
+        );
         if on && let Some(line) = d.lines.last_mut() {
-            line.push(crate::ui::Seg { col: 0, text: "▎".into(), style: fg(ui::ACCENT).bg(color(ui::RAISE)) });
+            line.push(crate::ui::Seg {
+                col: 0,
+                text: "▎".into(),
+                style: fg(ui::ACCENT).bg(color(ui::RAISE)),
+            });
         }
     }
     d
@@ -86,11 +111,18 @@ fn status_card(app: &App, width: u16, focus: &str) -> Doc {
         });
     }
     let (status, hex) = status_line(app);
-    let engine = app.report.as_ref().map_or_else(|| "Draft".to_owned(), |r| r.engine_version.clone());
+    let engine = app
+        .report
+        .as_ref()
+        .map_or_else(|| "Draft".to_owned(), |r| r.engine_version.clone());
     d.panel("", ui::LINE, |d| {
         d.styled(&ui::clip(&format!("● {status}"), d.width as usize), fg(hex));
         d.muted(&ui::clip(&engine, d.width as usize));
-        d.row(vec![ui::link("nav:change-install", "Change install", ui::act(|a| a.open_install_settings()))]);
+        d.row(vec![ui::link(
+            "nav:change-install",
+            "Change install",
+            ui::act(|a| a.open_install_settings()),
+        )]);
     });
     d
 }
@@ -121,11 +153,23 @@ impl App {
 
 fn paint(frame: &mut Frame, doc: &Doc, area: Rect, scroll: usize, hits: &mut Vec<Hit>) {
     let buf = frame.buffer_mut();
-    for (row, line) in doc.lines.iter().enumerate().skip(scroll).take(area.height as usize) {
+    for (row, line) in doc
+        .lines
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(area.height as usize)
+    {
         let y = area.y + (row - scroll) as u16;
         for seg in line {
             if seg.col < area.width {
-                buf.set_stringn(area.x + seg.col, y, &seg.text, (area.width - seg.col) as usize, seg.style);
+                buf.set_stringn(
+                    area.x + seg.col,
+                    y,
+                    &seg.text,
+                    (area.width - seg.col) as usize,
+                    seg.style,
+                );
             }
         }
     }
@@ -142,7 +186,10 @@ fn paint(frame: &mut Frame, doc: &Doc, area: Rect, scroll: usize, hits: &mut Vec
         } else {
             Rect::default()
         };
-        hits.push(Hit { widget: widget.clone(), area: visible });
+        hits.push(Hit {
+            widget: widget.clone(),
+            area: visible,
+        });
     }
 }
 
@@ -162,7 +209,9 @@ impl Screen {
         fill(frame, full, ui::BG);
         if full.width < 60 || full.height < 16 {
             let msg = "Enlarge the terminal to at least 60×16.";
-            frame.buffer_mut().set_stringn(0, 0, msg, full.width as usize, fg(ui::AMBER));
+            frame
+                .buffer_mut()
+                .set_stringn(0, 0, msg, full.width as usize, fg(ui::AMBER));
             self.hits.clear();
             return;
         }
@@ -172,7 +221,10 @@ impl Screen {
         let ids: Vec<&str> = self.hits.iter().map(|h| h.widget.id.as_str()).collect();
         let missing = !ids.iter().any(|id| *id == app.focus);
         if missing && !ids.is_empty() {
-            let first = self.hits.iter().find(|h| !h.widget.id.starts_with("nav:") && h.area.height > 0);
+            let first = self
+                .hits
+                .iter()
+                .find(|h| !h.widget.id.starts_with("nav:") && h.area.height > 0);
             app.focus = first.unwrap_or(&self.hits[0]).widget.id.clone();
         }
         if app.focus != previous || app.reveal {
@@ -189,27 +241,54 @@ impl Screen {
         let wide = full.width >= 104;
         let footer = 2u16;
         let mut nav_hits = Vec::new();
-        let body;
-        if wide {
+        let body = if wide {
             let side = 28u16;
             fill(frame, Rect::new(0, 0, side, full.height - footer), ui::SIDE);
             let doc = sidebar(app, side - 2, &app.focus);
-            paint(frame, &doc, Rect::new(1, 0, side - 2, full.height - footer), 0, &mut nav_hits);
+            paint(
+                frame,
+                &doc,
+                Rect::new(1, 0, side - 2, full.height - footer),
+                0,
+                &mut nav_hits,
+            );
             let card = status_card(app, side - 2, &app.focus);
             let tall = (card.lines.len() as u16).min(full.height - footer);
-            paint(frame, &card, Rect::new(1, full.height - footer - tall, side - 2, tall), 0, &mut nav_hits);
-            body = Rect::new(side + 2, 1, full.width - side - 3, full.height - footer - 1);
+            paint(
+                frame,
+                &card,
+                Rect::new(1, full.height - footer - tall, side - 2, tall),
+                0,
+                &mut nav_hits,
+            );
+            Rect::new(side + 2, 1, full.width - side - 3, full.height - footer - 1)
         } else {
             let mut doc = Doc::new(full.width - 2, &app.focus, 0);
             let mut items = vec![Item::Text("BASALT FORGE".into(), ui::bold(ui::ACCENT))];
             for (page, label) in nav_items(app) {
-                items.push(ui::tab(format!("nav:{page:?}"), &label, app.page == page, ui::act(move |a| a.navigate(page))));
+                items.push(ui::tab(
+                    format!("nav:{page:?}"),
+                    &label,
+                    app.page == page,
+                    ui::act(move |a| a.navigate(page)),
+                ));
             }
             doc.row(items);
             let height = (doc.lines.len() as u16).min(4);
-            paint(frame, &doc, Rect::new(1, 0, full.width - 2, height), 0, &mut nav_hits);
-            body = Rect::new(1, height + 1, full.width - 2, full.height - footer - height - 1);
-        }
+            paint(
+                frame,
+                &doc,
+                Rect::new(1, 0, full.width - 2, height),
+                0,
+                &mut nav_hits,
+            );
+            Rect::new(
+                1,
+                height + 1,
+                full.width - 2,
+                full.height - footer - height - 1,
+            )
+        };
 
         let width = body.width.min(150);
         let body = Rect::new(body.x, body.y, width, body.height);
@@ -238,7 +317,13 @@ impl Screen {
                 let at = app.scroll * (h - size) / (self.total - h).max(1);
                 for y in 0..h {
                     let on = y >= at && y < at + size;
-                    frame.buffer_mut().set_stringn(full.width - 1, body.y + y as u16, if on { "┃" } else { "│" }, 1, fg(if on { ui::MUTED } else { ui::LINE }));
+                    frame.buffer_mut().set_stringn(
+                        full.width - 1,
+                        body.y + y as u16,
+                        if on { "┃" } else { "│" },
+                        1,
+                        fg(if on { ui::MUTED } else { ui::LINE }),
+                    );
                 }
             }
             self.hits.append(&mut nav_hits);
@@ -257,6 +342,9 @@ impl Screen {
             }
             self.modal(app, frame);
         }
+        if app.modal.is_none() {
+            self.dialog_title.clear();
+        }
         self.footer(app, frame);
     }
 
@@ -272,7 +360,10 @@ impl Screen {
     fn modal(&mut self, app: &mut App, frame: &mut Frame) {
         let full = frame.area();
         let picker = matches!(app.modal, Some(Modal::Picker));
-        let width = full.width.saturating_sub(6).min(if picker { 100 } else { 76 });
+        let width = full
+            .width
+            .saturating_sub(6)
+            .min(if picker { 100 } else { 76 });
         let mut doc = Doc::new(width - 4, &app.focus, app.cursor);
         let title = pages::modal::view(app, &mut doc);
         let mut boxed = Doc::new(width, &app.focus, app.cursor);
@@ -282,15 +373,67 @@ impl Screen {
             p.caret = doc.caret;
         });
         let height = (boxed.lines.len() as u16).min(full.height - 2);
-        let area = Rect::new((full.width - width) / 2, (full.height - 2 - height) / 2, width, height);
+        let area = Rect::new(
+            (full.width - width) / 2,
+            (full.height - 2 - height) / 2,
+            width,
+            height,
+        );
         fill(frame, area, ui::SIDE);
         self.total = boxed.lines.len();
         self.body_height = height as usize;
-        // Dialogs keep their own scroll position, following the focus.
-        let line = boxed.widgets.iter().find(|w| w.id == app.focus).map_or(0, |w| boxed.caret.map_or(w.line, |c| c.0));
-        let scroll = (line + 3).saturating_sub(height as usize).min(self.total - height as usize);
-        paint(frame, &boxed, area, scroll, &mut self.hits);
-        self.cursor(frame, &boxed, area, scroll);
+        // A new dialog opens at its top. After that it follows the focus only
+        // when the focus moves, so manual scrolling is left alone.
+        if self.dialog_title != title {
+            self.dialog_title = title;
+            self.dialog_scroll = 0;
+            self.dialog_focus.clear();
+        }
+        // The Keys dialog is read from the top; other dialogs open showing the
+        // control that Enter would activate.
+        let follow = if self.dialog_focus.is_empty() {
+            !matches!(app.modal, Some(Modal::Help))
+        } else {
+            app.reveal || self.dialog_focus != app.focus
+        };
+        if follow && let Some(widget) = boxed.widgets.iter().find(|w| w.id == app.focus) {
+            let line = boxed.caret.map_or(widget.line, |c| c.0);
+            if line < self.dialog_scroll + 1 {
+                self.dialog_scroll = line.saturating_sub(2);
+            } else if line + 2 > self.dialog_scroll + self.body_height {
+                self.dialog_scroll = line + 3 - self.body_height;
+            }
+        }
+        self.dialog_focus.clone_from(&app.focus);
+        self.dialog_scroll = self.dialog_scroll.min(self.total - self.body_height);
+        paint(frame, &boxed, area, self.dialog_scroll, &mut self.hits);
+        self.cursor(frame, &boxed, area, self.dialog_scroll);
+        if self.total > self.body_height {
+            let size = (self.body_height * self.body_height / self.total).max(1);
+            let at =
+                self.dialog_scroll * (self.body_height - size) / (self.total - self.body_height);
+            for row in 0..self.body_height {
+                let on = row >= at && row < at + size;
+                frame.buffer_mut().set_stringn(
+                    area.right(),
+                    area.y + row as u16,
+                    if on { "┃" } else { "│" },
+                    1,
+                    fg(if on { ui::FG } else { ui::MUTED }),
+                );
+            }
+        }
+    }
+
+    /// Scrolls whatever takes input: the open dialog, otherwise the page.
+    fn scroll_input(&mut self, app: &mut App, lines: isize) {
+        let end = self.total.saturating_sub(self.body_height);
+        let at = if app.modal.is_some() {
+            &mut self.dialog_scroll
+        } else {
+            &mut app.scroll
+        };
+        *at = at.saturating_add_signed(lines).min(end);
     }
 
     fn footer(&self, app: &App, frame: &mut Frame) {
@@ -299,25 +442,51 @@ impl Screen {
         fill(frame, Rect::new(0, y, full.width, 2), ui::SIDE);
         let buf = frame.buffer_mut();
         if let Some(n) = &app.notice {
-            let text = ui::clip(&n.text.replace('\n', " "), full.width.saturating_sub(2) as usize);
-            buf.set_stringn(1, y, text, full.width as usize - 1, fg(if n.error { ui::RED } else { ui::GREEN }));
+            let text = ui::clip(
+                &n.text.replace('\n', " "),
+                full.width.saturating_sub(2) as usize,
+            );
+            buf.set_stringn(
+                1,
+                y,
+                text,
+                full.width as usize - 1,
+                fg(if n.error { ui::RED } else { ui::GREEN }),
+            );
         } else if let Some(h) = &app.history_notice {
-            buf.set_stringn(1, y, ui::clip(h, full.width as usize - 2), full.width as usize - 1, fg(ui::AMBER));
+            buf.set_stringn(
+                1,
+                y,
+                ui::clip(h, full.width as usize - 2),
+                full.width as usize - 1,
+                fg(ui::AMBER),
+            );
         }
-        let mut keys = String::from("Tab/↑↓ move  Enter select  PgUp/PgDn scroll  ? keys  Ctrl+Q quit");
+        let mut keys =
+            String::from("Tab/↑↓ move  Enter select  PgUp/PgDn scroll  ? keys  Ctrl+Q quit");
         match app.page {
             Page::Optimize => keys.push_str("  Ctrl+R run  Ctrl+P preview"),
             Page::Settings => keys.push_str("  Ctrl+S save"),
             _ => {}
         }
         if app.modal.is_some() {
-            keys = "Tab/←→ move  Enter select  Esc close".into();
+            keys = if self.total > self.body_height {
+                "PgUp/PgDn scroll  Tab move  Enter select  Esc close".into()
+            } else {
+                "Tab/←→ move  Enter select  Esc close".into()
+            };
         }
         let (status, hex) = status_line(app);
         let room = full.width as usize - 2;
         buf.set_stringn(1, y + 1, ui::clip(&keys, room), room, fg(ui::MUTED));
         if keys.width() + status.width() + 3 < room {
-            buf.set_stringn(full.width - 1 - status.width() as u16, y + 1, status, status.width(), fg(hex));
+            buf.set_stringn(
+                full.width - 1 - status.width() as u16,
+                y + 1,
+                status,
+                status.width(),
+                fg(hex),
+            );
         }
     }
 
@@ -342,7 +511,8 @@ impl Screen {
     }
 
     pub fn paste(&mut self, app: &mut App, text: &str) {
-        let Some(Kind::Field(spec)) = self.focused(app).map(|i| self.hits[i].widget.kind.clone()) else {
+        let Some(Kind::Field(spec)) = self.focused(app).map(|i| self.hits[i].widget.kind.clone())
+        else {
             return;
         };
         let text = if spec.multiline {
@@ -360,12 +530,14 @@ impl Screen {
 
     pub fn mouse(&mut self, app: &mut App, mouse: MouseEvent) {
         match mouse.kind {
-            MouseEventKind::ScrollUp => app.scroll = app.scroll.saturating_sub(3),
-            MouseEventKind::ScrollDown => {
-                app.scroll = (app.scroll + 3).min(self.total.saturating_sub(self.body_height))
-            }
+            MouseEventKind::ScrollUp => self.scroll_input(app, -3),
+            MouseEventKind::ScrollDown => self.scroll_input(app, 3),
             MouseEventKind::Down(MouseButton::Left) => {
-                let hit = self.hits.iter().find(|h| h.area.contains((mouse.column, mouse.row).into())).cloned();
+                let hit = self
+                    .hits
+                    .iter()
+                    .find(|h| h.area.contains((mouse.column, mouse.row).into()))
+                    .cloned();
                 if let Some(hit) = hit {
                     app.focus = hit.widget.id.clone();
                     match hit.widget.kind {
@@ -385,7 +557,12 @@ impl Screen {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('q' | 'c') if ctrl => {
-                if matches!(app.modal, Some(Modal::Confirm(Confirm::StopAndClose | Confirm::DiscardAndClose))) {
+                if matches!(
+                    app.modal,
+                    Some(Modal::Confirm(
+                        Confirm::StopAndClose | Confirm::DiscardAndClose
+                    ))
+                ) {
                     app.confirm_modal();
                 } else {
                     app.request_quit();
@@ -437,12 +614,10 @@ impl Screen {
             KeyCode::Tab => return self.step(app, 1),
             KeyCode::BackTab => return self.step(app, -1),
             KeyCode::PageUp => {
-                app.scroll = app.scroll.saturating_sub(self.body_height.saturating_sub(2));
-                return;
+                return self.scroll_input(app, -(self.body_height.saturating_sub(2) as isize));
             }
             KeyCode::PageDown => {
-                app.scroll = (app.scroll + self.body_height.saturating_sub(2)).min(self.total.saturating_sub(self.body_height));
-                return;
+                return self.scroll_input(app, self.body_height.saturating_sub(2) as isize);
             }
             _ => {}
         }
@@ -456,8 +631,8 @@ impl Screen {
                         self.activate(app, action);
                     }
                 }
-                KeyCode::Home => app.scroll = 0,
-                KeyCode::End => app.scroll = self.total.saturating_sub(self.body_height),
+                KeyCode::Home => self.scroll_input(app, -(self.total as isize)),
+                KeyCode::End => self.scroll_input(app, self.total as isize),
                 KeyCode::Char('?') if app.modal.is_none() => app.open_modal(Modal::Help),
                 KeyCode::Char('q') if app.modal.is_none() => app.request_quit(),
                 _ => {}
@@ -491,10 +666,16 @@ impl Screen {
             KeyCode::Left => edit(app, spec, |_, at| *at = at.saturating_sub(1)),
             KeyCode::Right => edit(app, spec, |v, at| *at = (*at + 1).min(v.len())),
             KeyCode::Home => edit(app, spec, |v, at| {
-                *at = v[..*at].iter().rposition(|c| *c == '\n').map_or(0, |p| p + 1)
+                *at = v[..*at]
+                    .iter()
+                    .rposition(|c| *c == '\n')
+                    .map_or(0, |p| p + 1)
             }),
             KeyCode::End => edit(app, spec, |v, at| {
-                *at = v[*at..].iter().position(|c| *c == '\n').map_or(v.len(), |p| *at + p)
+                *at = v[*at..]
+                    .iter()
+                    .position(|c| *c == '\n')
+                    .map_or(v.len(), |p| *at + p)
             }),
             KeyCode::Enter if spec.multiline => edit(app, spec, |v, at| {
                 v.insert(*at, '\n');

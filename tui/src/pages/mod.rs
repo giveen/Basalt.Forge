@@ -38,11 +38,19 @@ pub fn view(app: &App, d: &mut Doc) {
 }
 
 pub fn text_field(bind: Binding) -> FieldSpec {
-    FieldSpec { bind, multiline: false, changed: None, submit: None }
+    FieldSpec {
+        bind,
+        multiline: false,
+        changed: None,
+        submit: None,
+    }
 }
 
 pub fn area_field(bind: Binding) -> FieldSpec {
-    FieldSpec { multiline: true, ..text_field(bind) }
+    FieldSpec {
+        multiline: true,
+        ..text_field(bind)
+    }
 }
 
 /// The install path and Python override revoke the last check when edited.
@@ -54,16 +62,37 @@ pub fn install_fields(app: &App, d: &mut Doc, python_only: bool) {
         submit: Some(ui::act(App::validate_install)),
     };
     if python_only {
-        d.field("python", "Python override (optional)", &app.settings.python, "Automatic", spec(|a| &mut a.settings.python));
+        d.field(
+            "python",
+            "Python override (optional)",
+            &app.settings.python,
+            "Automatic",
+            spec(|a| &mut a.settings.python),
+        );
         d.muted("Leave this empty to use .venv/bin/python or .venv\\Scripts\\python.exe in the install.");
     } else {
-        d.field("install-path", "Basalt installation", &app.settings.root, "Folder, tools folder or basalt binary", spec(|a| &mut a.settings.root));
+        d.field(
+            "install-path",
+            "Basalt installation",
+            &app.settings.root,
+            "Folder, tools folder or basalt binary",
+            spec(|a| &mut a.settings.root),
+        );
     }
 }
 
 pub fn models_field(app: &App, d: &mut Doc) {
-    let spec = FieldSpec { submit: Some(ui::act(App::submit_models_dir)), ..text_field(|a| &mut a.settings.models_dir) };
-    d.field("models-dir", "Models folder (optional)", &app.settings.models_dir, "Automatic", spec);
+    let spec = FieldSpec {
+        submit: Some(ui::act(App::submit_models_dir)),
+        ..text_field(|a| &mut a.settings.models_dir)
+    };
+    d.field(
+        "models-dir",
+        "Models folder (optional)",
+        &app.settings.models_dir,
+        "Automatic",
+        spec,
+    );
     d.muted("Choose this if you store your .basalt files elsewhere.");
 }
 
@@ -90,8 +119,14 @@ pub fn check_list(d: &mut Doc, report: &InstallReport) {
 }
 
 pub fn checklist(d: &mut Doc, report: &InstallReport) {
-    let (badge, hex) = if report.valid { ("READY", ui::GREEN) } else { ("NEEDS ATTENTION", ui::AMBER) };
-    d.panel(&format!("Install check · {badge}"), hex, |d| check_list(d, report));
+    let (badge, hex) = if report.valid {
+        ("READY", ui::GREEN)
+    } else {
+        ("NEEDS ATTENTION", ui::AMBER)
+    };
+    d.panel(&format!("Install check · {badge}"), hex, |d| {
+        check_list(d, report)
+    });
 }
 
 pub fn guide_link(label: &str, key: &'static str) -> crate::ui::Item {

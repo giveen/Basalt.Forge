@@ -23,7 +23,11 @@ fn buttons(d: &mut Doc, keep: &str, go: &str, destructive: bool) {
     let confirm = ui::act(App::confirm_modal);
     d.row(vec![
         ui::button("modal:keep", keep, ui::act(App::close_modal)),
-        if destructive { ui::danger("modal:go", go, confirm) } else { ui::primary("modal:go", go, confirm) },
+        if destructive {
+            ui::danger("modal:go", go, confirm)
+        } else {
+            ui::primary("modal:go", go, confirm)
+        },
     ]);
 }
 
@@ -36,11 +40,22 @@ fn confirm(app: &App, d: &mut Doc, kind: Confirm) -> String {
                 _ => "Verify profile",
             };
             if kind == Confirm::Run {
-                let model = app.selected_model().map_or_else(|| "Model".into(), |m| m.name);
+                let model = app
+                    .selected_model()
+                    .map_or_else(|| "Model".into(), |m| m.name);
                 let depth = if app.form.full { "Full" } else { "Quick" };
-                d.text(&format!("{model} · {} · {} · {depth} depth", app.form.goal.label(), app.form.mode.label()));
+                d.text(&format!(
+                    "{model} · {} · {} · {depth} depth",
+                    app.form.goal.label(),
+                    app.form.mode.label()
+                ));
             } else if let Some(res) = &app.result {
-                d.text(&res.record.as_ref().map(|r| r.model_name.clone()).unwrap_or_default());
+                d.text(
+                    &res.record
+                        .as_ref()
+                        .map(|r| r.model_name.clone())
+                        .unwrap_or_default(),
+                );
             }
             d.gap();
             if kind == Confirm::Verify(true) {
@@ -56,7 +71,10 @@ fn confirm(app: &App, d: &mut Doc, kind: Confirm) -> String {
             format!("{action}?")
         }
         Confirm::Stop => {
-            let mode = app.active_run.as_ref().map_or(Mode::Run, |r| r.request.mode);
+            let mode = app
+                .active_run
+                .as_ref()
+                .map_or(Mode::Run, |r| r.request.mode);
             d.text(stop_message(mode, false));
             buttons(d, "Keep running", "Stop run", true);
             "Stop the optimizer?".into()
@@ -73,7 +91,16 @@ fn confirm(app: &App, d: &mut Doc, kind: Confirm) -> String {
             if dirty {
                 d.warn("Closing also discards your unsaved settings.");
             }
-            buttons(d, "Keep open", if dirty { "Stop, discard and close" } else { "Stop and close" }, true);
+            buttons(
+                d,
+                "Keep open",
+                if dirty {
+                    "Stop, discard and close"
+                } else {
+                    "Stop and close"
+                },
+                true,
+            );
             title.into()
         }
         Confirm::DiscardAndClose => {
@@ -99,10 +126,18 @@ fn delete(d: &mut Doc, warning: Option<&str>) -> String {
     d.gap();
     let mut row = vec![
         ui::button("modal:keep", "Cancel", ui::act(App::close_modal)),
-        ui::button("modal:remove", "Remove from history", ui::act(|a| a.delete_run(false))),
+        ui::button(
+            "modal:remove",
+            "Remove from history",
+            ui::act(|a| a.delete_run(false)),
+        ),
     ];
     if warning.is_none() {
-        row.push(ui::danger("modal:trash", "Move to Trash", ui::act(|a| a.delete_run(true))));
+        row.push(ui::danger(
+            "modal:trash",
+            "Move to Trash",
+            ui::act(|a| a.delete_run(true)),
+        ));
     }
     d.row(row);
     "Delete this entry?".into()
@@ -114,11 +149,17 @@ fn help(d: &mut Doc) -> String {
         ("↑ ↓ ← →  or h j k l", "Move between controls"),
         ("Enter / Space", "Activate the highlighted control"),
         ("Mouse", "Click controls, wheel to scroll"),
-        ("PgUp / PgDn / Home / End", "Scroll the page"),
+        ("PgUp / PgDn / Home / End", "Scroll the page or dialog"),
         ("F1", "Guide & info (press again to go back)"),
-        ("F2 F3 F4 F5 F6", "Optimize, Current run, Profiles & runs, Hardware, Settings"),
+        (
+            "F2 F3 F4 F5 F6",
+            "Optimize, Current run, Profiles & runs, Hardware, Settings",
+        ),
         ("F8", "Open result"),
-        ("Ctrl+R", "Run (on Optimize) or Run this plan (on a preview)"),
+        (
+            "Ctrl+R",
+            "Run (on Optimize) or Run this plan (on a preview)",
+        ),
         ("Ctrl+P", "Preview plan"),
         ("Ctrl+S", "Save settings"),
         ("Ctrl+U", "Clear the text field"),
@@ -136,14 +177,37 @@ fn help(d: &mut Doc) -> String {
 fn picker(app: &App, d: &mut Doc) -> String {
     let p = &app.picker;
     let mode = p.mode.unwrap_or(PickerMode::Install);
-    let spec = FieldSpec { submit: Some(ui::act(App::picker_browse)), ..text_field(|a| &mut a.picker.path_text) };
-    d.field("picker:path", "Path (Enter to browse)", &p.path_text, "Type a folder path", spec);
-    d.field("picker:filter", "Filter", &p.filter, "Type to filter names", text_field(|a| &mut a.picker.filter));
+    let spec = FieldSpec {
+        submit: Some(ui::act(App::picker_browse)),
+        ..text_field(|a| &mut a.picker.path_text)
+    };
+    d.field(
+        "picker:path",
+        "Path (Enter to browse)",
+        &p.path_text,
+        "Type a folder path",
+        spec,
+    );
+    d.field(
+        "picker:filter",
+        "Filter",
+        &p.filter,
+        "Type to filter names",
+        text_field(|a| &mut a.picker.filter),
+    );
     let mut row = Vec::new();
     if let Some(parent) = p.listing.as_ref().and_then(|l| l.parent.clone()) {
-        row.push(ui::button("picker:up", "↑ Up", ui::act(move |a| a.picker_load(PathBuf::from(&parent)))));
+        row.push(ui::button(
+            "picker:up",
+            "↑ Up",
+            ui::act(move |a| a.picker_load(PathBuf::from(&parent))),
+        ));
     }
-    row.push(ui::button("picker:browse", "Browse", ui::act(App::picker_browse)));
+    row.push(ui::button(
+        "picker:browse",
+        "Browse",
+        ui::act(App::picker_browse),
+    ));
     d.row(row);
     d.gap();
     if p.loading {
@@ -152,7 +216,11 @@ fn picker(app: &App, d: &mut Doc) -> String {
         d.error(error);
     } else if let Some(listing) = &p.listing {
         let needle = p.filter.to_lowercase();
-        let shown: Vec<_> = listing.entries.iter().filter(|e| e.name.to_lowercase().contains(&needle)).collect();
+        let shown: Vec<_> = listing
+            .entries
+            .iter()
+            .filter(|e| e.name.to_lowercase().contains(&needle))
+            .collect();
         if shown.is_empty() {
             d.muted("Nothing here matches.");
         }
@@ -160,18 +228,36 @@ fn picker(app: &App, d: &mut Doc) -> String {
             let path = entry.path.clone();
             let id = format!("picker:e{i}");
             if entry.is_dir {
-                d.choice(id, &format!("▸ {}/", entry.name), ui::fg(ui::FG), ui::act(move |a| a.picker_load(PathBuf::from(&path))));
+                d.choice(
+                    id,
+                    &format!("▸ {}/", entry.name),
+                    ui::fg(ui::FG),
+                    ui::act(move |a| a.picker_load(PathBuf::from(&path))),
+                );
             } else {
                 let on = p.selected_file.as_deref() == Some(entry.path.as_str());
-                let label = format!("{} {}   {}", if on { "●" } else { "○" }, entry.name, crate::settings::format_size(entry.size));
-                d.choice(id, &label, ui::fg(if on { ui::ACCENT } else { ui::SECOND }), ui::act(move |a| {
-                    let same = a.picker.selected_file.as_deref() == Some(path.as_str());
-                    a.picker.selected_file = (!same).then(|| path.clone());
-                }));
+                let label = format!(
+                    "{} {}   {}",
+                    if on { "●" } else { "○" },
+                    entry.name,
+                    crate::settings::format_size(entry.size)
+                );
+                d.choice(
+                    id,
+                    &label,
+                    ui::fg(if on { ui::ACCENT } else { ui::SECOND }),
+                    ui::act(move |a| {
+                        let same = a.picker.selected_file.as_deref() == Some(path.as_str());
+                        a.picker.selected_file = (!same).then(|| path.clone());
+                    }),
+                );
             }
         }
         if shown.len() > 500 {
-            d.muted(&format!("{} more entries. Use the filter.", shown.len() - 500));
+            d.muted(&format!(
+                "{} more entries. Use the filter.",
+                shown.len() - 500
+            ));
         }
     }
     d.gap();
@@ -180,7 +266,10 @@ fn picker(app: &App, d: &mut Doc) -> String {
     } else {
         Item::Disabled(p.confirm_label().into())
     };
-    d.row(vec![ui::button("modal:keep", "Cancel", ui::act(App::close_modal)), confirm]);
+    d.row(vec![
+        ui::button("modal:keep", "Cancel", ui::act(App::close_modal)),
+        confirm,
+    ]);
     match mode {
         PickerMode::Install => "Choose a Basalt folder or binary",
         PickerMode::Profile => "Choose a saved profile",
