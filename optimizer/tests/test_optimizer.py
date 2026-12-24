@@ -294,6 +294,211 @@ class QuickComparisonTests(unittest.TestCase):
             self.assertEqual(pack.expert_types, [16, 17, 19, 22])
             self.assertEqual(pack.quant, "IQ1_M")
 
+    def test_mixed_peer_selection_uses_the_installed_planner(self):
+        machine = make_probe()
+        machine.hardware.gpus = [
+            GpuInfo(0, "5070", "12.0", 12288),
+            GpuInfo(1, "2080 Ti", "7.5", 11264),
+            GpuInfo(2, "3060", "8.6", 12288),
+        ]
+        attempts = []
+
+        def plan(engine, model, args):
+            if "peer" in args:
+                attempts.append(args[1])
+                if "1" in args[1].split(","):
+                    return {"error": "2080 Ti is sm_75"}
+            return {"error": "", "devices": args[1]}
+
+        with (patch.object(probe, "_probe_hardware", return_value=machine.hardware),
+              patch.object(probe, "_run_cmd", return_value=(0, "", "")),
+              patch.object(probe, "_probe_pack", return_value=machine.pack),
+              patch.object(probe, "_run_gpu_plan", side_effect=plan)):
+            result = probe.probe_system("a.basalt", "engine", "bench", "device", ".")
+            self.assertEqual(attempts, ["0,2,1", "0,2", "0,1"])
+            self.assertIn("peer", result.valid_modes)
+            self.assertEqual(result.mode_plans["peer"]["rejected"], {"1": "2080 Ti is sm_75"})
+            self.assertEqual(result.profile.split_gpus, "0")
+            self.assertEqual(len(result.hardware.gpus), 3)
+            cfg = {"gpu_topology": "peer"}
+            self.assertEqual(config_to_engine_flags(cfg, result)[:4], ["--gpu", "0,2", "--gpu-mode", "peer"])
+            self.assertEqual(config_to_basalt_config(cfg, "a.basalt", result)["models"][0]["gpu"], "0,2")
+            for ids in ([0], [0, 0], [0, 3], [0, True]):
+                with self.assertRaisesRegex(ValueError, "visible peer"):
+                    probe.probe_system("a.basalt", "engine", "bench", "device", ".", peer_devices=ids)
+            attempts.clear()
+            manual = probe.probe_system("a.basalt", "engine", "bench", "device", ".", peer_devices=[2, 0, 1])
+            self.assertEqual(attempts, ["2,0,1"])
+            self.assertNotIn("peer", manual.valid_modes)
+            self.assertEqual(manual.profile.main_gpu, 2)
+
+    def test_peer_group_must_pass_together(self):
+        for last in ({"error": ""}, {"error": "only one peer"}, {"error": "timeout", "inconclusive": True}):
+            profile = probe.HardwareProfile(peer_gpus="0,2,3,1")
+            replies = [{"error": "bad group"}, {"devices": "0,2"}, {"devices": "0,3"},
+                       {"error": "unsupported"}, last]
+            with patch.object(probe, "_run_gpu_plan", side_effect=replies) as check:
+                plan = probe._peer_plan("engine", Path("a.basalt"), profile, False)
+                self.assertEqual(check.call_args.args[2][1], "0,2,3")
+                if last.get("inconclusive"):
+                    self.assertTrue(plan["inconclusive"])
+                else:
+                    self.assertEqual(profile.peer_gpus, "0,2" if last["error"] else "0,2,3")
+                    self.assertFalse(plan.get("error"))
+
+    def test_peer_pin_preserves_order_and_scopes_preview_support(self):
+        machine = make_probe()
+        machine.profile.peer_gpus = "1,0"
+        machine.valid_modes = ["peer"]
+        with patch.object(cli, "probe_system", return_value=machine) as run, contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cli.main(["test.basalt", "--json", "--plan-only", "--quick", "--use-case",
+                                       "single", "--pin", "gpu_topology=peer", "--pin", "peer_devices=1,0"]), 0)
+        result = json.loads(output.getvalue())
+        self.assertEqual(run.call_args.kwargs["peer_devices"], [1, 0])
+        self.assertEqual(result["placement_support"], {"peer:1,0": True})
+        self.assertEqual(result["peer_devices"], "1,0")
+
+    def test_peer_comparison_ignores_leading_zeros_but_keeps_order(self):
+        machine = make_probe()
+        machine.profile.peer_gpus = "0,2"
+        cfg = dict(gpu_topology="peer", kv="fp16", max_context=4096)
+        doc = cli.config_to_basalt_config(cfg, "test.basalt", machine)
+        self.assertEqual(doc["models"][0]["gpu"], "0,2")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "profile.json"
+            path.write_text(json.dumps(doc))
+            cli._comparison_candidate(path, "test.basalt", cfg, machine, {"peer_devices": "00,2"})
+            with self.assertRaisesRegex(ValueError, "peer_devices"):
+                cli._comparison_candidate(path, "test.basalt", cfg, machine, {"peer_devices": "2,0"})
+
+    def test_share_levels_follow_topology_factor_overrides(self):
+        machine = make_probe()
+        machine.hardware.gpus.append(GpuInfo(2, "Test GPU 2", "qwen35moe", 32768, h2d_gbps=25.0))
+        machine.profile.peer_gpus = "0,2"
+        machine.profile.split_gpus = "0,1,2"
+        baseline = BaselineSummary("", 0)
+        uc = USE_CASES["single"]
+        split_levels = next(
+            f.levels for f in cli.build_factor_space(
+                machine, baseline, uc, factor_overrides={"gpu_topology": ["split"]})
+            if f.name == "gpu_share")
+        self.assertIn("1,1,1", split_levels)
+        cli.build_factor_space(
+            machine, baseline, uc, factor_overrides={"gpu_topology": ["split"]},
+            pins={"gpu_share": "1,1,1"})
+        both = cli.build_factor_space(
+            machine, baseline, uc, factor_overrides={"gpu_topology": ["peer", "split"]})
+        levels = next(f.levels for f in both if f.name == "gpu_share")
+        self.assertIn("1,1", levels)
+        self.assertIn("1,1,1", levels)
+        cli.build_factor_space(
+            machine, baseline, uc, factor_overrides={"gpu_topology": ["peer", "split"]},
+            pins={"gpu_topology": "peer", "gpu_share": "1,1"})
+        with self.assertRaisesRegex(ValueError, "gpu_share"):
+            cli.build_factor_space(
+                machine, baseline, uc, factor_overrides={"gpu_topology": ["peer", "split"]},
+                pins={"gpu_topology": "peer", "gpu_share": "1,1,1"})
+        peer = cli.normalize_gpu_share(
+            {"gpu_topology": "peer", "gpu_share": "1,1,1"}, machine)
+        self.assertNotIn("gpu_share", peer)
+        split = cli.normalize_gpu_share(
+            {"gpu_topology": "split", "gpu_share": "1,1,1"}, machine)
+        self.assertEqual(split["gpu_share"], "1,1,1")
+
+    def test_single_card_history_does_not_need_peer_guard(self):
+        self.assertFalse(cli._used_peer_placement([{"config": {"gpu_topology": "single"}}]))
+        self.assertTrue(cli._used_peer_placement([{"config": {"gpu_topology": "peer"}}]))
+
+    def test_inconclusive_probe_reuses_last_verified_peer_group(self):
+        first = make_probe()
+        first.profile.peer_gpus = "0,2"
+        second = make_probe()
+        second.profile.peer_gpus = "0,1,2"
+        second.valid_modes = ["split"]
+        second.mode_plans["peer"] = {"error": "timed out", "inconclusive": True}
+        calls = []
+        seen_peers = []
+        outcomes = [
+            {"status": "OK", "tg_tps": 100.0, "pp_tps": 1500.0,
+             "pp_by_depth": {"16384": 1500}, "fixtures": "conv",
+             "context": 4096, "valid_reps": 1,
+             "anomalies": ["Throughput varied by 40%."]},
+            {"status": "OK", "tg_tps": 110.0, "pp_tps": 1500.0,
+             "pp_by_depth": {"16384": 1500}, "fixtures": "conv",
+             "context": 4096, "valid_reps": 1},
+        ]
+
+        def measure(_bench, _model, config, probe_arg, uc, **kwargs):
+            calls.append(config)
+            seen_peers.append(probe_arg.profile.peer_gpus)
+            outcome = dict(outcomes[len(calls) - 1])
+            outcome["context"] = config.get("max_context", 4096)
+            return outcome
+
+        base = ["test.basalt", "--json", "--run", "--quick", "--use-case", "single",
+                "--no-fit-prune", "--no-probe-ceiling", "--pin", "gpu_topology=peer"]
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(cli, "run_bench_trial", side_effect=measure),
+            patch.object(cli, "_validate_config", return_value=True),
+        ):
+            with patch.object(cli, "probe_system", return_value=first):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    code = cli.main([*base, "--max-runs", "1", "--community-dir", tmp, "--out", tmp])
+                self.assertEqual(code, 0)
+            with patch.object(cli, "probe_system", return_value=second):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    code = cli.main([*base, "--community-dir", tmp, "--resume", tmp,
+                                     "--retry-flagged"])
+                self.assertEqual(code, 0)
+            self.assertEqual([c["gpu_topology"] for c in calls], ["peer", "peer"])
+            self.assertEqual(seen_peers, ["0,2", "0,2"])
+            saved = json.loads((Path(tmp) / "probe.json").read_text())
+            self.assertEqual(saved["profile"]["peer_gpus"], "0,2")
+            self.assertFalse(saved["mode_plans"].get("peer", {}).get("inconclusive"))
+
+    def test_resume_rejects_a_changed_automatic_peer_group(self):
+        first = make_probe()
+        second = make_probe()
+        second.profile.peer_gpus = "0,2"
+        calls = []
+
+        def measure(_bench, _model, config, _probe, uc, **kwargs):
+            calls.append(config)
+            return {"status": "OK", "tg_tps": 100.0, "pp_tps": 1500.0,
+                    "pp_by_depth": {"16384": 1500}, "fixtures": "conv",
+                    "context": config.get("max_context", 8192),
+                    "valid_reps": kwargs["reps"]}
+
+        base = ["test.basalt", "--json", "--run", "--quick", "--use-case", "single",
+                "--no-fit-prune", "--no-probe-ceiling", "--pin", "gpu_topology=peer"]
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(cli, "run_bench_trial", side_effect=measure),
+            patch.object(cli, "_validate_config", return_value=True),
+        ):
+            with patch.object(cli, "probe_system", return_value=first):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    code = cli.main([*base, "--max-runs", "1", "--community-dir", tmp, "--out", tmp])
+                self.assertEqual(code, 0)
+            path = Path(tmp) / "trials.jsonl"
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            rows[0]["anomalies"] = ["Throughput varied by 40%."]
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            with patch.object(cli, "probe_system", return_value=second):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    code = cli.main([*base, "--community-dir", tmp, "--resume", tmp,
+                                     "--retry-flagged"])
+                self.assertEqual(code, 2)
+                self.assertIn("Automatic peer placement changed", json.loads(out.getvalue())["error"])
+            self.assertEqual(len(calls), 1)
+            summary = json.loads((Path(tmp) / "summary.json").read_text())
+            self.assertEqual(summary["trials"][0]["trial_id"], "t001")
+
     def test_one_card_uses_the_visible_index_in_plans_flags_and_saved_profiles(self):
         machine = make_probe()
         with patch.object(probe, "_probe_hardware", return_value=machine.hardware), \

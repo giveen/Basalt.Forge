@@ -207,6 +207,26 @@ def _vram_share_ratio(probe: ProbeResult, gpu_list: str) -> str:
     return ",".join(str(v // g) for v in vrams)
 
 
+def normalize_gpu_share(cfg: dict[str, Any], probe: ProbeResult) -> dict[str, Any]:
+    """Drop a share value that the active topology cannot send to the engine."""
+    g_share = cfg.get("gpu_share")
+    if g_share is None or str(g_share) == "auto":
+        return cfg
+    topo = str(cfg.get("gpu_topology", "single"))
+    prof = probe.profile
+    if topo == "peer" and len(prof.peer_gpus.split(",")) >= 2:
+        cards = prof.peer_gpus
+    elif topo in ("split", "tensor") and len(prof.split_gpus.split(",")) >= 2:
+        cards = prof.split_gpus
+    else:
+        cards = str(prof.main_gpu)
+    if len(str(g_share).split(",")) == len(cards.split(",")):
+        return cfg
+    normalized = dict(cfg)
+    normalized.pop("gpu_share", None)
+    return normalized
+
+
 def _pack_reserve(probe: ProbeResult) -> int:
     hw = probe.hardware
     if (hw.ram_total_mib and probe.pack.total_bytes > hw.ram_total_mib * 1024**2
@@ -270,12 +290,31 @@ def build_factor_space(
     if len(topo_levels) > 1:
         factors.append(Factor("gpu_topology", topo_levels, footprint_relevant=True, description="GPU placement mode"))
         if any(m in topo_levels for m in ("peer", "split")) and len(probe.hardware.gpus) >= 2:
-            n_cards = len(probe.hardware.gpus)
-            equal_str = ",".join(["1"] * n_cards)
-            ratio_str = _vram_share_ratio(probe, prof.peer_gpus)
-            share_levels = ["auto", equal_str]
-            if ratio_str not in share_levels:
-                share_levels.append(ratio_str)
+            override = (factor_overrides or {}).get("gpu_topology")
+            pinned = (pins or {}).get("gpu_topology")
+            if pinned:
+                selected_topos = {pinned}
+            elif override:
+                selected_topos = set(override if isinstance(override, (list, tuple, set)) else [override])
+            else:
+                selected_topos = set(topo_levels)
+            share_levels = ["auto"]
+            for mode in ("peer", "split"):
+                if mode not in selected_topos:
+                    continue
+                cards = prof.peer_gpus if mode == "peer" else prof.split_gpus
+                n_cards = len(cards.split(","))
+                if n_cards < 2:
+                    continue
+                for level in (",".join(["1"] * n_cards), _vram_share_ratio(probe, cards)):
+                    if level not in share_levels:
+                        share_levels.append(level)
+            if len(share_levels) == 1:
+                cards = prof.split_gpus if (pins or {}).get("gpu_topology") == "split" or "peer" not in topo_levels else prof.peer_gpus
+                n_cards = len(cards.split(","))
+                for level in (",".join(["1"] * n_cards), _vram_share_ratio(probe, cards)):
+                    if level not in share_levels:
+                        share_levels.append(level)
             factors.append(Factor("gpu_share", share_levels, footprint_relevant=True, description="Multi-GPU relative shares"))
 
     # 2. KV cache format

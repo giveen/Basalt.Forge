@@ -44,6 +44,7 @@ from .factors import (
     config_to_engine_flags,
     config_to_server_flags,
     memory_context,
+    normalize_gpu_share,
     prefer_direct,
     prefer_resident_kv,
     recommend_instant_config,
@@ -99,8 +100,8 @@ def _parse_pins(items: list[str]) -> dict[str, Any]:
     pins = {k: v[0] for k, v in parsed.items() if v}
     for item in items:
         name, sep, value = item.partition("=")
-        if sep and name.strip() == "gpu_share":
-            pins["gpu_share"] = value.strip()
+        if sep and name.strip() in ("gpu_share", "peer_devices"):
+            pins[name.strip()] = value.strip()
     return pins
 
 
@@ -475,6 +476,59 @@ def _load_morris(raw: Any) -> list[MorrisEffect]:
     return effects
 
 
+def _card_ids(raw: Any) -> list[int] | None:
+    if not isinstance(raw, str):
+        return None
+    parts = raw.split(",")
+    if not parts or any(not part for part in parts):
+        return None
+    try:
+        return [int(part) for part in parts]
+    except ValueError:
+        return None
+
+
+def _auto_peer_group_changed(previous_probe: dict[str, Any], probe, pins: dict[str, Any],
+                             factor_overrides: dict[str, list[Any]]) -> str | None:
+    topology = pins.get("gpu_topology")
+    if topology:
+        automatic_peer = topology == "peer"
+    elif "gpu_topology" in factor_overrides:
+        automatic_peer = "peer" in (factor_overrides.get("gpu_topology") or [])
+    else:
+        prior_modes = previous_probe.get("valid_modes")
+        automatic_peer = ("peer" in probe.valid_modes
+                          or (isinstance(prior_modes, list) and "peer" in prior_modes))
+    if not automatic_peer:
+        return None
+    prior_profile = previous_probe.get("profile")
+    if not isinstance(prior_profile, dict):
+        return None
+    prior_group = prior_profile.get("peer_gpus")
+    if not isinstance(prior_group, str) or not prior_group:
+        return None
+    prior_modes = previous_probe.get("valid_modes")
+    prior_supported = "peer" in prior_modes if isinstance(prior_modes, list) else None
+    supported = "peer" in probe.valid_modes
+    if prior_group == probe.profile.peer_gpus and prior_supported in (None, supported):
+        return None
+    if prior_group != probe.profile.peer_gpus:
+        return (f"Automatic peer placement changed from GPU {prior_group} to GPU {probe.profile.peer_gpus}. "
+                "Start a new run to keep earlier trials with the card group that measured them.")
+    return (f"Automatic peer placement changed (Peer support was {prior_supported}, now {supported}). "
+            "Start a new run to keep earlier trials with the placement that measured them.")
+
+
+def _used_peer_placement(trials: list[dict[str, Any]]) -> bool:
+    return any(isinstance(row.get("config"), dict)
+               and row["config"].get("gpu_topology") == "peer" for row in trials)
+
+
+def _peer_probe_inconclusive(probe) -> bool:
+    plan = probe.mode_plans.get("peer") if isinstance(probe.mode_plans, dict) else None
+    return isinstance(plan, dict) and bool(plan.get("inconclusive"))
+
+
 def _comparison_candidate(path, model, anchor, probe, pins):
     """Import only settings Forge can preserve through a config round trip."""
     try:
@@ -509,6 +563,10 @@ def _comparison_candidate(path, model, anchor, probe, pins):
     if reserve:
         cfg["ram_reserve_mib"] = reserve
     for key, value in pins.items():
+        if key == "peer_devices" and cfg["gpu_topology"] == "peer":
+            cards = _card_ids(value)
+            if cards is not None and _card_ids(entry.get("gpu")) == cards:
+                continue
         if key == "gpu_device" and entry.get("gpu") == str(value) and cfg["gpu_topology"] == "single":
             continue
         if cfg.get(key) != value:
@@ -775,6 +833,13 @@ def _execute(ap, a):
             ap.error("Choose a different output path to preserve the comparison profile.")
     factor_overrides = _parse_kv_pairs(a.factor)
     device = pins.pop("gpu_device", None)
+    peer_selection = pins.pop("peer_devices", None)
+    peer_devices = None
+    if peer_selection is not None:
+        if (pins.get("gpu_topology") != "peer" or "gpu_topology" in factor_overrides
+                or a.isolate == "gpu" or not re.fullmatch(r"[0-9]+(,[0-9]+)+", peer_selection)):
+            ap.error("Choose Peer and at least two visible GPUs in order, e.g. peer_devices=0,2.")
+        peer_devices = [int(i) for i in peer_selection.split(",")]
     if device is not None:
         if type(device) is not int or device < 0 or len(_parse_kv_pairs(a.pin)["gpu_device"]) != 1:
             ap.error("Select a single visible GPU index.")
@@ -782,7 +847,8 @@ def _execute(ap, a):
                 or "gpu_topology" in factor_overrides or a.isolate == "gpu"):
             ap.error("A GPU device pin requires One card without GPU comparisons or placement overrides.")
     try:
-        probe = probe_system(model_path, engine_bin, bench_bin, device_bin, repo_root, gpu_device=device)
+        probe = probe_system(model_path, engine_bin, bench_bin, device_bin, repo_root,
+                             gpu_device=device, peer_devices=peer_devices)
     except ValueError as exc:
         ap.error(str(exc))
     diagnostics.hardware(probe)
@@ -944,15 +1010,25 @@ def _execute(ap, a):
         requested = "peer" if a.isolate == "gpu" else pins.get("gpu_topology")
         support = {mode: mode in probe.valid_modes for mode in ("peer", "split")
                    if not probe.mode_plans.get(mode, {}).get("inconclusive")}
+        peer_plan = probe.mode_plans.get("peer", {})
+        if peer_selection is not None:
+            support = {f"peer:{peer_selection}": support["peer"]} if "peer" in support else {}
+        elif "peer" in probe.valid_modes or peer_plan.get("rejected"):
+            support["peer_devices"] = probe.profile.peer_gpus if "peer" in probe.valid_modes else str(probe.profile.main_gpu)
+            support["rejected"] = peer_plan.get("rejected", {})
+            support["group_error"] = peer_plan.get("group_error")
         if a.json and requested in ("peer", "split") and requested not in probe.valid_modes:
-            if requested not in support:
+            if probe.mode_plans.get(requested, {}).get("inconclusive"):
                 reason = f"Basalt could not check {requested} placement. Retry the preview."
             else:
                 detail = probe.mode_plans.get(requested, {}).get("error")
                 reason = f"Basalt cannot use {requested} with this pack on the detected GPUs."
                 if isinstance(detail, str) and detail.strip():
                     reason = f"{requested.capitalize()} unavailable. " + detail.strip().rstrip(".") + "."
-                reason += " Choose No comparison." if a.isolate == "gpu" else " Set GPU mode to Auto."
+                if peer_selection is not None:
+                    reason += " Choose different cards or select Peer again for automatic selection."
+                else:
+                    reason += " Choose No comparison." if a.isolate == "gpu" else " Set GPU mode to Auto."
             print(json.dumps(dict(mode="placement-blocked", valid=False, planned_configs=0,
                                   placement_support=support, blocked=reason, pack_identity=pack_identity)))
             return 0
@@ -989,13 +1065,15 @@ def _execute(ap, a):
             if reference:
                 oa_name = "Auto · native context first, second profile if below community target"
             preview_candidates = [anchor, *choices[:max(0, planned - 1)]]
-            preview_candidates = [_apply_vision(c, probe, a) for c in preview_candidates]
+            preview_candidates = [normalize_gpu_share(_apply_vision(c, probe, a), probe)
+                                  for c in preview_candidates]
             anchor = preview_candidates[0]
         else:
-            anchor = _apply_vision(anchor, probe, a)
+            anchor = normalize_gpu_share(_apply_vision(anchor, probe, a), probe)
         # Show which levels the initial design actually uses. Extra columns
         # beyond the array's capacity stay fixed until a later refinement.
-        design = preview_candidates or [_size_context(c, probe, uc, a) for c in cfgs]
+        design = preview_candidates or [
+            normalize_gpu_share(_size_context(c, probe, uc, a), probe) for c in cfgs]
         factor_plan = []
         for factor in factors:
             sampled = []
@@ -1011,6 +1089,7 @@ def _execute(ap, a):
             "quant": probe.pack.quant,
             "valid_modes": probe.valid_modes,
             "single_gpu": probe.profile.main_gpu,
+            "peer_devices": probe.profile.peer_gpus if "peer" in probe.valid_modes else None,
             "baseline_matches": len(baseline.top_matches),
             "reference": comparable_reference(baseline, probe, anchor, uc.fixtures) if uc.driver == "bench" else None,
             "use_case": uc.name,
@@ -1081,8 +1160,39 @@ def _execute(ap, a):
     if a.workload == "quality" and grading and grading not in ({1}, {2}):
         ap.error("This run contains incompatible answer scores. Start a new Quality run.")
     quality_version = 1 if grading == {1} else 2
-    ledger.save_json("probe.json", probe.to_dict())
-    ledger.save_json("baseline.json", baseline.to_dict())
+    probe_path = out_dir / "probe.json"
+    prior_probe: dict[str, Any] | None = None
+    if previous and probe_path.is_file():
+        try:
+            loaded_probe = json.loads(probe_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            loaded_probe = None
+        if isinstance(loaded_probe, dict):
+            prior_probe = loaded_probe
+    peer_inconclusive = _peer_probe_inconclusive(probe)
+    if isinstance(prior_probe, dict) and peer_selection is None and peer_inconclusive:
+        prior_profile = prior_probe.get("profile")
+        prior_modes = prior_probe.get("valid_modes")
+        prior_group = prior_profile.get("peer_gpus") if isinstance(prior_profile, dict) else None
+        if (isinstance(prior_modes, list) and "peer" in prior_modes
+                and isinstance(prior_group, str) and "," in prior_group):
+            # Keep the last verified Peer placement when this probe could not confirm one.
+            probe.profile.peer_gpus = prior_group
+            if "peer" not in probe.valid_modes:
+                probe.valid_modes.append("peer")
+            prior_plans = prior_probe.get("mode_plans")
+            if isinstance(prior_plans, dict) and isinstance(prior_plans.get("peer"), dict):
+                probe.mode_plans["peer"] = prior_plans["peer"]
+    if (isinstance(prior_probe, dict) and peer_selection is None
+            and _used_peer_placement(previous)):
+        changed = _auto_peer_group_changed(prior_probe, probe, pins, factor_overrides)
+        if changed:
+            print(json.dumps({"error": changed}) if a.json else f"error: {changed}",
+                  file=sys.stdout if a.json else sys.stderr)
+            return 2
+    if not (isinstance(prior_probe, dict) and peer_inconclusive):
+        ledger.save_json("probe.json", probe.to_dict())
+        ledger.save_json("baseline.json", baseline.to_dict())
 
     cache = MeasurementCache(out_dir.resolve().parent / ".forge-cache", repo_root,
                              engine_bin, bench_bin, resolved_model, probe,
@@ -1161,6 +1271,7 @@ def _execute(ap, a):
             cfg = _size_context(cfg, probe, uc, a)
         if not retry_key or confirm:
             cfg = _apply_vision(cfg, probe, a)
+        cfg = normalize_gpu_share(cfg, probe)
         ckey = retry_key or config_key({"config": cfg, "context": context})
         existing = ledger.get(ckey)
         reusable = (not a.compare_config and not a.isolate and not confirm and existing is not None

@@ -298,6 +298,13 @@ fn parse_rate(label: &str, raw: &str) -> Result<f64, String> {
     Ok(number)
 }
 
+pub fn peer_devices(pins: &str) -> Option<&str> {
+    pins.lines()
+        .filter_map(|s| s.split_once('='))
+        .rfind(|(k, _)| k.trim() == "peer_devices")
+        .map(|(_, v)| v.trim())
+}
+
 fn parse_pairs(raw: &str, kind: &str) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     for (index, line) in raw.lines().enumerate() {
@@ -351,6 +358,21 @@ fn validate(opts: &FormOptions) -> Result<(Numbers, Pairs, Pairs), String> {
     }
     let pins = parse_pairs(&opts.pins, "Pin")?;
     let factors = parse_pairs(&opts.factors, "Factor")?;
+    if let Some((_, devices)) = pins.iter().find(|(k, _)| k == "peer_devices") {
+        let mut seen = std::collections::HashSet::new();
+        if !pins.iter().any(|(k, v)| k == "gpu_topology" && v == "peer")
+            || factors.iter().any(|(k, _)| k == "gpu_topology")
+            || pins.iter().filter(|(k, _)| k == "peer_devices").count() != 1
+            || !devices
+                .split(',')
+                .all(|id| id.parse::<usize>().is_ok_and(|n| seen.insert(n)))
+            || seen.len() < 2
+        {
+            return Err(
+                "Choose Peer, then select a primary GPU and at least one different peer.".into(),
+            );
+        }
+    }
     if let Some((_, gpu)) = pins.iter().find(|(k, _)| k == "gpu_device")
         && (gpu.parse::<usize>().is_err()
             || !pins
@@ -496,12 +518,16 @@ impl FormOptions {
                 .filter(|line| {
                     !line.split_once('=').is_some_and(|(k, v)| {
                         (f.isolate == "gpu"
-                            && matches!(k.trim(), "gpu_topology" | "gpu_share" | "gpu_device"))
+                            && matches!(
+                                k.trim(),
+                                "gpu_topology" | "gpu_share" | "gpu_device" | "peer_devices"
+                            ))
                             || (f.isolate == "spec" && k.trim() == "spec")
                             || (k.trim() == "gpu_topology"
                                 && ((!multi_gpu && matches!(v.trim(), "peer" | "split"))
                                     || (!pool_allowed && v.trim() == "pool")))
-                            || (!multi_gpu && matches!(k.trim(), "gpu_share" | "gpu_device"))
+                            || (!multi_gpu
+                                && matches!(k.trim(), "gpu_share" | "gpu_device" | "peer_devices"))
                     })
                 })
                 .collect::<Vec<_>>()
