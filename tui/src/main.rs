@@ -229,7 +229,11 @@ fn run(terminated: Arc<AtomicBool>) -> io::Result<()> {
                     Event::Paste(text) => screen.paste(&mut app, &text),
                     _ => {}
                 }
-                if app.quit || stop() || !event::poll(Duration::ZERO).unwrap_or(false) {
+                if app.quit
+                    || stop()
+                    || screen.take_layout_dirty()
+                    || !event::poll(Duration::ZERO).unwrap_or(false)
+                {
                     break;
                 }
             }

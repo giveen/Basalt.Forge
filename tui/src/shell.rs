@@ -27,6 +27,7 @@ pub struct Screen {
     dialog_scroll: usize,
     dialog_title: String,
     dialog_focus: String,
+    layout_dirty: bool,
 }
 
 fn nav_items(app: &App) -> Vec<(Page, String)> {
@@ -124,6 +125,23 @@ fn status_card(app: &App, width: u16, focus: &str) -> Doc {
             ui::act(|a| a.open_install_settings()),
         )]);
     });
+    d
+}
+
+fn compact_status_card(app: &App, width: u16, focus: &str, room: u16) -> Doc {
+    let mut d = Doc::new(width, focus, 0);
+    if room == 0 {
+        return d;
+    }
+    let (status, hex) = status_line(app);
+    d.styled(&ui::clip(&format!("● {status}"), width as usize), fg(hex));
+    if room >= 2 {
+        d.row(vec![ui::link(
+            "nav:change-install",
+            "Change install",
+            ui::act(|a| a.open_install_settings()),
+        )]);
+    }
     d
 }
 
@@ -245,22 +263,41 @@ impl Screen {
             let side = 28u16;
             fill(frame, Rect::new(0, 0, side, full.height - footer), ui::SIDE);
             let doc = sidebar(app, side - 2, &app.focus);
+            let available = full.height - footer;
+            let nav_height = (doc.lines.len() as u16).min(available);
             paint(
                 frame,
                 &doc,
-                Rect::new(1, 0, side - 2, full.height - footer),
+                Rect::new(1, 0, side - 2, nav_height),
                 0,
                 &mut nav_hits,
             );
-            let card = status_card(app, side - 2, &app.focus);
-            let tall = (card.lines.len() as u16).min(full.height - footer);
-            paint(
-                frame,
-                &card,
-                Rect::new(1, full.height - footer - tall, side - 2, tall),
-                0,
-                &mut nav_hits,
-            );
+            let room = available.saturating_sub(doc.lines.len() as u16);
+            if room > 0 {
+                let card = status_card(app, side - 2, &app.focus);
+                if card.lines.len() as u16 <= room {
+                    let tall = card.lines.len() as u16;
+                    paint(
+                        frame,
+                        &card,
+                        Rect::new(1, available - tall, side - 2, tall),
+                        0,
+                        &mut nav_hits,
+                    );
+                } else {
+                    let compact = compact_status_card(app, side - 2, &app.focus, room);
+                    let tall = (compact.lines.len() as u16).min(room);
+                    if tall > 0 {
+                        paint(
+                            frame,
+                            &compact,
+                            Rect::new(1, available - tall, side - 2, tall),
+                            0,
+                            &mut nav_hits,
+                        );
+                    }
+                }
+            }
             Rect::new(side + 2, 1, full.width - side - 3, full.height - footer - 1)
         } else {
             let mut doc = Doc::new(full.width - 2, &app.focus, 0);
@@ -433,7 +470,11 @@ impl Screen {
         } else {
             &mut app.scroll
         };
+        let before = *at;
         *at = at.saturating_add_signed(lines).min(end);
+        if *at != before {
+            self.layout_dirty = true;
+        }
     }
 
     fn footer(&self, app: &App, frame: &mut Frame) {
@@ -494,7 +535,7 @@ impl Screen {
         self.hits.iter().position(|h| h.widget.id == app.focus)
     }
 
-    fn step(&self, app: &mut App, delta: isize) {
+    fn step(&mut self, app: &mut App, delta: isize) {
         if self.hits.is_empty() {
             return;
         }
@@ -503,11 +544,18 @@ impl Screen {
         app.focus = self.hits[next].widget.id.clone();
         app.cursor = usize::MAX;
         app.reveal = true;
+        self.layout_dirty = true;
     }
 
-    fn activate(&self, app: &mut App, action: Action) {
+    fn activate(&mut self, app: &mut App, action: Action) {
         action(app);
         app.reveal = true;
+        self.layout_dirty = true;
+    }
+
+    /// True once since the last draw when an event changed the input targets.
+    pub fn take_layout_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.layout_dirty)
     }
 
     pub fn paste(&mut self, app: &mut App, text: &str) {
@@ -526,6 +574,10 @@ impl Screen {
                 *at += 1;
             }
         });
+        app.reveal = true;
+        if spec.multiline {
+            self.layout_dirty = true;
+        }
     }
 
     pub fn mouse(&mut self, app: &mut App, mouse: MouseEvent) {
@@ -541,8 +593,11 @@ impl Screen {
                 if let Some(hit) = hit {
                     app.focus = hit.widget.id.clone();
                     match hit.widget.kind {
-                        Kind::Button(action) => action(app),
-                        Kind::Field(_) => app.cursor = usize::MAX,
+                        Kind::Button(action) => self.activate(app, action),
+                        Kind::Field(_) => {
+                            app.cursor = usize::MAX;
+                            app.reveal = true;
+                        }
                     }
                 }
             }
@@ -575,35 +630,73 @@ impl Screen {
         let current = self.focused(app).map(|i| self.hits[i].widget.kind.clone());
         if app.modal.is_some() {
             if key.code == KeyCode::Esc {
-                return app.close_modal();
+                app.close_modal();
+                self.layout_dirty = true;
+                return;
             }
         } else {
             match key.code {
-                KeyCode::F(1) => return app.toggle_guide(),
-                KeyCode::F(2) => return app.navigate(Page::Optimize),
-                KeyCode::F(3) => return app.navigate(Page::Run),
-                KeyCode::F(4) => return app.navigate(Page::Runs),
-                KeyCode::F(5) => return app.navigate(Page::Hardware),
-                KeyCode::F(6) => return app.navigate(Page::Settings),
-                KeyCode::F(8) if app.result.is_some() => return app.navigate(Page::Result),
-                KeyCode::Char('r') if ctrl => return app.primary_action(),
+                KeyCode::F(1) => {
+                    app.toggle_guide();
+                    self.layout_dirty = true;
+                    return;
+                }
+                KeyCode::F(2) => {
+                    app.navigate(Page::Optimize);
+                    self.layout_dirty = true;
+                    return;
+                }
+                KeyCode::F(3) => {
+                    app.navigate(Page::Run);
+                    self.layout_dirty = true;
+                    return;
+                }
+                KeyCode::F(4) => {
+                    app.navigate(Page::Runs);
+                    self.layout_dirty = true;
+                    return;
+                }
+                KeyCode::F(5) => {
+                    app.navigate(Page::Hardware);
+                    self.layout_dirty = true;
+                    return;
+                }
+                KeyCode::F(6) => {
+                    app.navigate(Page::Settings);
+                    self.layout_dirty = true;
+                    return;
+                }
+                KeyCode::F(8) if app.result.is_some() => {
+                    app.navigate(Page::Result);
+                    self.layout_dirty = true;
+                    return;
+                }
+                KeyCode::Char('r') if ctrl => {
+                    app.primary_action();
+                    self.layout_dirty = true;
+                    return;
+                }
                 KeyCode::Char('p') if ctrl => {
                     if app.page == Page::Optimize && pages::optimize::can_preview(app) {
                         app.preview();
+                        self.layout_dirty = true;
                     }
                     return;
                 }
                 KeyCode::Char('s') if ctrl => {
                     if app.page == Page::Settings && app.settings_dirty() {
                         app.save_settings();
+                        self.layout_dirty = true;
                     }
                     return;
                 }
                 KeyCode::Esc => {
                     if app.selected_trial.is_some() {
                         app.selected_trial = None;
+                        self.layout_dirty = true;
                     } else if app.page == Page::Guide {
                         app.guide_back();
+                        self.layout_dirty = true;
                     }
                     return;
                 }
@@ -633,7 +726,10 @@ impl Screen {
                 }
                 KeyCode::Home => self.scroll_input(app, -(self.total as isize)),
                 KeyCode::End => self.scroll_input(app, self.total as isize),
-                KeyCode::Char('?') if app.modal.is_none() => app.open_modal(Modal::Help),
+                KeyCode::Char('?') if app.modal.is_none() => {
+                    app.open_modal(Modal::Help);
+                    self.layout_dirty = true;
+                }
                 KeyCode::Char('q') if app.modal.is_none() => app.request_quit(),
                 _ => {}
             },
@@ -688,6 +784,9 @@ impl Screen {
             KeyCode::Up => self.step(app, -1),
             KeyCode::Down => self.step(app, 1),
             _ => {}
+        }
+        if spec.changed.is_some() || spec.multiline {
+            self.layout_dirty = true;
         }
     }
 }

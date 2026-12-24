@@ -554,6 +554,7 @@ fn gpu_modes(app: &App, d: &mut Doc) {
         .rfind(|(k, _)| k.trim() == "gpu_topology")
         .map_or("", |(_, v)| v.trim())
         .to_owned();
+    let multi = app.has_multiple_gpus();
     let pooled = matches!(form.goal, Goal::Agents | Goal::MultiUser);
     d.row(
         [
@@ -565,10 +566,10 @@ fn gpu_modes(app: &App, d: &mut Doc) {
         ]
         .into_iter()
         .enumerate()
-        .filter(|(_, (_, mode))| {
-            (*mode != "pool" || pooled)
-                && (!matches!(*mode, "peer" | "split")
-                    || app.placement_supported(mode) != Some(false))
+        .filter(|(_, (_, mode))| match *mode {
+            "" | "single" => true,
+            "pool" => multi && pooled,
+            _ => multi && app.placement_supported(mode) != Some(false),
         })
         .map(|(i, (name, mode))| {
             ui::chip(

@@ -430,10 +430,10 @@ impl Doc {
         let mut rows = vec![String::new()];
         let (mut used, mut caret) = (0usize, (0usize, 0usize));
         for (i, &ch) in chars.iter().enumerate() {
-            if i == cursor {
-                caret = (rows.len() - 1, used);
-            }
             if ch == '\n' && spec.multiline {
+                if i == cursor {
+                    caret = (rows.len() - 1, used);
+                }
                 rows.push(String::new());
                 used = 0;
                 continue;
@@ -443,6 +443,9 @@ impl Doc {
             if spec.multiline && used + cw >= inner {
                 rows.push(String::new());
                 used = 0;
+            }
+            if i == cursor {
+                caret = (rows.len() - 1, used);
             }
             rows.last_mut().unwrap().push(ch);
             used += cw;
@@ -454,6 +457,16 @@ impl Doc {
         let mut skip = 0;
         if !spec.multiline && caret.1 >= inner {
             skip = caret.1 + 1 - inner;
+            // Start at a character boundary so a wide character is not
+            // half-skipped and the cursor stays aligned with the text.
+            let mut at = 0;
+            for ch in rows[caret.0].chars() {
+                at += ch.width().unwrap_or(0);
+                if at >= skip {
+                    break;
+                }
+            }
+            skip = at;
         }
         if spec.multiline {
             while rows.len() < 3 {
@@ -758,16 +771,33 @@ impl Doc {
         self.place(b, top, lw + 2);
     }
 
-    /// A fixed-column table; the first column absorbs the spare width.
+    /// A column table; the first column absorbs spare width and all columns
+    /// shrink together when the terminal is narrower than the requested layout.
     pub fn table_line(&self, widths: &[u16], cells: &[String]) -> String {
-        let fixed: u16 = widths.iter().skip(1).map(|w| w + 1).sum();
-        let first = self
-            .width
-            .saturating_sub(fixed)
-            .max(widths[0].min(self.width));
+        if widths.is_empty() {
+            return String::new();
+        }
+        let gaps = widths.len().saturating_sub(1) as u16;
+        let available = self.width.saturating_sub(gaps).max(1);
+        let desired: u16 = widths.iter().sum();
+        let cols: Vec<u16> = if desired <= available {
+            let mut cols = widths.to_vec();
+            cols[0] += available - desired;
+            cols
+        } else {
+            let scaled: Vec<u16> = widths
+                .iter()
+                .map(|w| (u32::from(*w) * u32::from(available) / u32::from(desired)) as u16)
+                .map(|w| w.max(1))
+                .collect();
+            let used: u16 = scaled.iter().sum();
+            let mut cols = scaled;
+            cols[0] += available.saturating_sub(used);
+            cols
+        };
         let mut out = String::new();
         for (i, cell) in cells.iter().enumerate() {
-            let w = if i == 0 { first } else { widths[i] } as usize;
+            let w = cols.get(i).copied().unwrap_or(0) as usize;
             let cell = clip(cell, w);
             out.push_str(&cell);
             out.push_str(&" ".repeat(w.saturating_sub(cell.width()) + 1));

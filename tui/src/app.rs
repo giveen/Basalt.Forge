@@ -81,6 +81,7 @@ pub enum Modal {
 pub struct Picker {
     pub mode: Option<PickerMode>,
     pub path_text: String,
+    pub request_path: String,
     pub filter: String,
     pub listing: Option<Listing>,
     pub selected_file: Option<String>,
@@ -416,7 +417,12 @@ impl App {
     }
 
     pub fn guide_back(&mut self) {
-        self.navigate(self.guide_return);
+        let target = if self.guide_return == Page::Run && self.active_run.is_none() {
+            Page::Result
+        } else {
+            self.guide_return
+        };
+        self.navigate(target);
     }
 
     pub fn open_guide(&mut self, key: &str) {
@@ -1135,7 +1141,7 @@ impl App {
         let control = match process::spawn_streaming(&python, &args, &root, tx, None) {
             Ok(control) => control,
             Err(e) => {
-                self.notice(format!("Profile check failed: {e}"), true);
+                self.record_check(environment, extended, Err(e));
                 return;
             }
         };
@@ -1185,8 +1191,13 @@ impl App {
         }
     }
 
-    fn finish_check(&mut self, result: Result<verify::VerifyReport, String>) {
-        let (Some(verify), Some(res)) = (self.verify.take(), self.result.as_mut()) else {
+    fn record_check(
+        &mut self,
+        environment: crate::checks::Environment,
+        extended: bool,
+        result: Result<verify::VerifyReport, String>,
+    ) {
+        let Some(res) = self.result.as_mut() else {
             return;
         };
         res.refresh_checks(self.report.as_ref());
@@ -1194,18 +1205,18 @@ impl App {
             Ok(report) => (Some(report), None),
             Err(error) => (None, Some(error)),
         };
-        if res.checks.current.as_ref() != Some(&verify.environment) && error.is_none() {
+        if res.checks.current.as_ref() != Some(&environment) && error.is_none() {
             error = Some("Profile or environment changed during verification. Reopen the run and check again.".into());
         }
         let check = crate::checks::Check {
             date: chrono::Local::now()
                 .format("%Y-%m-%d %H:%M:%S %:z")
                 .to_string(),
-            environment: verify.environment,
+            environment,
             report,
             error,
         };
-        let passed = check.passed(verify.extended);
+        let passed = check.passed(extended);
         let message = if let Some(error) = &check.error {
             format!("Profile check failed: {error}")
         } else if passed {
@@ -1213,11 +1224,18 @@ impl App {
         } else {
             "Check finished. Review the service targets and answer checks.".into()
         };
-        if let Err(e) = res.save_check(check, verify.extended) {
+        if let Err(e) = res.save_check(check, extended) {
             self.notice(format!("Could not save check results. {e}"), true);
         } else {
             self.notice(message, !passed);
         }
+    }
+
+    fn finish_check(&mut self, result: Result<verify::VerifyReport, String>) {
+        let Some(verify) = self.verify.take() else {
+            return;
+        };
+        self.record_check(verify.environment, verify.extended, result);
     }
 
     // ----- background messages -----
@@ -1232,7 +1250,7 @@ impl App {
                 self.picker.loading = false;
                 self.picker.selected_file = None;
                 self.picker.error = listing.error.clone();
-                if listing.error.is_none() {
+                if listing.error.is_none() && self.picker.path_text == self.picker.request_path {
                     self.picker.path_text = listing.path.clone();
                 }
                 self.picker.listing = Some(listing);
@@ -1582,7 +1600,9 @@ impl App {
         let Some(mode) = self.picker.mode else { return };
         self.picker.serial += 1;
         let serial = self.picker.serial;
-        self.picker.path_text = path.to_string_lossy().into_owned();
+        let path_text = path.to_string_lossy().into_owned();
+        self.picker.path_text = path_text.clone();
+        self.picker.request_path = path_text;
         self.picker.filter.clear();
         self.picker.loading = true;
         self.picker.listing = None;
