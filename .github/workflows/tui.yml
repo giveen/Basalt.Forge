@@ -9,6 +9,7 @@ on:
       - 'tui/**'
       - 'src/**'
       - 'optimizer/**'
+      - '.cargo/**'
       - '.github/workflows/tui.yml'
   pull_request:
     paths: *sources
@@ -41,6 +42,7 @@ jobs:
         with:
           workspaces: tui
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Run Clippy
