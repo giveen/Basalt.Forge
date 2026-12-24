@@ -3,12 +3,15 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore: &ignored
+    # Release artifacts require a successful CI run for the tagged commit.
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+  pull_request:
+    paths-ignore:
       - 'docs/**'
       - 'tui/**'
       - '*.md'
-  pull_request:
-    paths-ignore: *ignored
   workflow_dispatch:
 
 permissions:
