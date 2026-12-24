@@ -3,11 +3,12 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore: &docs
+    paths-ignore: &ignored
       - 'docs/**'
+      - 'tui/**'
       - '*.md'
   pull_request:
-    paths-ignore: *docs
+    paths-ignore: *ignored
   workflow_dispatch:
 
 permissions:
@@ -35,6 +36,8 @@ jobs:
           vars.FORGE_LINUX_RUNNER || matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          clean: ${{ runner.environment != 'self-hosted' }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -44,14 +47,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential libxcb1-dev libxkbcommon-dev libxkbcommon-x11-0 squashfs-tools xvfb xdotool mesa-vulkan-drivers
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Use self-hosted build jobs
+        if: runner.environment == 'self-hosted' && runner.os == 'Linux'
+        run: echo "CARGO_BUILD_JOBS=8" >> "$GITHUB_ENV"
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
       - name: Run Rust tests
-        run: cargo test
+        run: cargo test --locked
       - name: Build release binary
         if: runner.os == 'Linux' || env.RELEASE_BUILD == 'true'
         run: cargo build --release --locked
@@ -121,6 +129,8 @@ jobs:
     runs-on: *runner
     steps:
       - uses: actions/checkout@v7
+        with:
+          clean: ${{ runner.environment != 'self-hosted' }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
