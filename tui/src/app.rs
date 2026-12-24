@@ -1138,13 +1138,12 @@ impl App {
             );
             return;
         };
-        let current = self
-            .report
-            .as_ref()
-            .filter(|r| {
-                r.valid && install::report_matches(r, &self.settings.root, &self.settings.python)
-            })
-            .cloned();
+        let current = install::active_report(
+            self.report.as_ref(),
+            &self.settings.root,
+            &self.settings.python,
+        )
+        .cloned();
         let (root, python, python_override) = match &current {
             Some(report) => (
                 report.root.clone(),
