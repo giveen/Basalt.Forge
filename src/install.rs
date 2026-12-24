@@ -133,6 +133,24 @@ pub fn report_matches(report: &InstallReport, root: &str, python_override: &str)
     crate::paths::same_path(&python, Path::new(&report.python))
 }
 
+/// The install report that belongs to the currently selected settings.
+pub fn active_report<'a>(
+    report: Option<&'a InstallReport>,
+    root: &str,
+    python_override: &str,
+) -> Option<&'a InstallReport> {
+    report.filter(|report| report_matches(report, root, python_override))
+}
+
+/// Root of the currently selected install, if it has been validated.
+pub fn active_root<'a>(
+    report: Option<&'a InstallReport>,
+    root: &str,
+    python_override: &str,
+) -> Option<&'a Path> {
+    active_report(report, root, python_override).map(|report| report.root.as_path())
+}
+
 fn is_basalt_engine(name: &str) -> bool {
     matches!(
         name,
@@ -1391,6 +1409,15 @@ exit 2
             root.to_str().unwrap(),
             "other/python"
         ));
+        assert_eq!(
+            active_root(Some(&report), root.to_str().unwrap(), ""),
+            Some(report.root.as_path())
+        );
+        assert_eq!(
+            active_root(Some(&report), temp.path().to_str().unwrap(), ""),
+            None
+        );
+        assert_eq!(active_root(Some(&report), "", ""), None);
     }
 
     #[test]

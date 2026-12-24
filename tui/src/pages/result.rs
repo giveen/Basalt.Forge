@@ -986,6 +986,16 @@ fn summary(
     true
 }
 
+fn command_root(app: &App, request: &crate::optimizer::RunRequest) -> PathBuf {
+    crate::install::active_root(
+        app.report.as_ref(),
+        &app.settings.root,
+        &app.settings.python,
+    )
+    .map(Path::to_path_buf)
+    .unwrap_or_else(|| request.root_path())
+}
+
 fn saved_profile(app: &App, res: &ResultData, folder: &str, d: &mut Doc) {
     let Some(path) = res.config_path.as_ref().filter(|_| res.status == "done") else {
         d.panel("Run files", ui::LINE, |d| {
@@ -996,7 +1006,7 @@ fn saved_profile(app: &App, res: &ResultData, folder: &str, d: &mut Doc) {
     };
     let path_text = path.to_string_lossy().into_owned();
     let command = res.request.as_ref().map(|request| {
-        let bin = crate::install::bin_path(Path::new(&request.root), "basalt");
+        let bin = crate::install::bin_path(&command_root(app, request), "basalt");
         start_command(&bin.to_string_lossy(), &path_text)
     });
     d.panel("Saved profile", ui::LINE, |d| {
@@ -1631,11 +1641,15 @@ fn instant(app: &App, res: &ResultData, folder: &str, d: &mut Doc) {
             if let Some(path) = &path {
                 d.styled(&saved_limits(&config, &doc["gpu_labels"]), ui::fg(ui::FG));
                 d.text(path);
-                if let Some(root) = res.request.as_ref().map(|r| &r.root) {
-                    let bin = crate::install::bin_path(Path::new(root), "basalt");
+                if let Some(request) = res.request.as_ref() {
+                    let root = command_root(app, request);
+                    let bin = crate::install::bin_path(&root, "basalt");
                     let command = start_command(&bin.to_string_lossy(), path);
                     d.muted("Start with:");
                     d.code(&command);
+                    if cfg!(windows) {
+                        d.muted("Keep the leading & to run a quoted path in PowerShell.");
+                    }
                     row.push(copy_item(
                         "copy-command",
                         "Copy command",

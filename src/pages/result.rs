@@ -1623,8 +1623,8 @@ fn copy_start_button(command: String, cx: &Context<Forge>) -> Stateful<Div> {
     )
 }
 
-fn start_with_card(root: &str, config_path: &str, cx: &Context<Forge>) -> Div {
-    let bin = crate::install::bin_path(std::path::Path::new(root), "basalt");
+fn start_with_card(root: &std::path::Path, config_path: &str, cx: &Context<Forge>) -> Div {
+    let bin = crate::install::bin_path(root, "basalt");
     let command = start_command(&bin.to_string_lossy(), config_path);
     col()
         .w_full()
@@ -1647,6 +1647,16 @@ fn start_with_card(root: &str, config_path: &str, cx: &Context<Forge>) -> Div {
 }
 
 impl Forge {
+    fn command_root(&self, request: &crate::optimizer::RunRequest) -> std::path::PathBuf {
+        crate::install::active_root(
+            self.s.report.as_ref(),
+            &self.s.settings.root,
+            &self.s.settings.python,
+        )
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| request.root_path())
+    }
+
     fn settings_disclosure(&self, cx: &Context<Self>) -> Stateful<Div> {
         action(
             cx,
@@ -2616,8 +2626,9 @@ impl Forge {
                 FG,
             ));
             instant = instant.child(mono(path.clone(), 11.5, SOFT).w_full().min_w_0());
-            if let Some(root) = res.request.as_ref().map(|r| &r.root) {
-                instant = instant.child(start_with_card(root, path, cx));
+            if let Some(request) = res.request.as_ref() {
+                let root = self.command_root(request);
+                instant = instant.child(start_with_card(&root, path, cx));
             }
         }
         if config.is_object() {
@@ -3070,7 +3081,7 @@ impl Forge {
                                 let path_text = path.to_string_lossy().into_owned();
                                 let command = res.request.as_ref().map(|request| {
                                     let bin = crate::install::bin_path(
-                                        std::path::Path::new(&request.root),
+                                        &self.command_root(request),
                                         "basalt",
                                     );
                                     start_command(&bin.to_string_lossy(), &path_text)

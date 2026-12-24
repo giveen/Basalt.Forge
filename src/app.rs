@@ -684,15 +684,12 @@ impl Forge {
             );
             return;
         };
-        let current = self
-            .s
-            .report
-            .as_ref()
-            .filter(|r| {
-                r.valid
-                    && install::report_matches(r, &self.s.settings.root, &self.s.settings.python)
-            })
-            .cloned();
+        let current = install::active_report(
+            self.s.report.as_ref(),
+            &self.s.settings.root,
+            &self.s.settings.python,
+        )
+        .cloned();
         let (root, python, python_override) = match &current {
             Some(report) => (
                 report.root.clone(),

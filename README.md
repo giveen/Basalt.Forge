@@ -20,7 +20,7 @@ Forge includes the optimizer. You’ll need an existing Basalt installation, Pyt
 1. **Launch Forge.** On Windows, open `basalt-forge.exe`. On Linux, run `chmod +x Basalt-Forge-x86_64.AppImage` and open the AppImage.
 2. **Check your install.** Choose the Basalt folder and select **Check install**. Set **Models folder** if you store packs elsewhere, then select **Continue to Optimize**.
 3. **Pick a pack.** Start with the **Auto** goal and choose a depth below.
-4. **Review the result.** Open **Profiles & runs** to find the saved profile. Use **Verify profile** to test it locally or **Copy command** to launch Basalt with it.
+4. **Review the result.** Open **Profiles & runs** to find the saved profile. Use **Verify profile** to test it locally or **Copy command** to launch the currently selected Basalt install with it.
 
 | Depth | When to use it |
 | --- | --- |
