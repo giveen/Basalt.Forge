@@ -1,4 +1,5 @@
 """Run the whole optimizer the way Forge does, against a fake Basalt engine."""
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -58,7 +59,8 @@ class EndToEnd(unittest.TestCase):
         if os.name == "nt":
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
         else:
-            os.killpg(process.pid, signal.SIGTERM)
+            with contextlib.suppress(ProcessLookupError):  # it already ended
+                os.killpg(process.pid, signal.SIGTERM)
         process.communicate(timeout=10)
 
     def trials(self):
