@@ -52,103 +52,6 @@ pub fn page_after_result_delete(page: Page) -> Option<Page> {
     (page == Page::Result).then_some(Page::Runs)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn close_prompt_prioritizes_active_work() {
-        assert_eq!(close_prompt(false, false), None);
-        assert_eq!(
-            close_prompt(true, false),
-            Some(PickPurpose::DiscardAndClose)
-        );
-        assert_eq!(close_prompt(false, true), Some(PickPurpose::StopAndClose));
-        assert_eq!(close_prompt(true, true), Some(PickPurpose::StopAndClose));
-    }
-
-    #[test]
-    fn picker_only_commits_the_current_ready_listing() {
-        let mut picker = PickerState {
-            path_text: "A".into(),
-            listing: Some(Listing {
-                path: "A".into(),
-                parent: None,
-                entries: vec![],
-                error: None,
-            }),
-            ..Default::default()
-        };
-        for mode in [
-            PickerMode::Install,
-            PickerMode::ModelsFolder,
-            PickerMode::OutputFolder,
-            PickerMode::Profile,
-        ] {
-            picker.mode = mode;
-            picker.selected_file = Some("A/file".into());
-            assert!(picker.confirm_path().is_some());
-            picker.loading = true;
-            assert!(picker.confirm_path().is_none());
-            picker.loading = false;
-            picker.path_text = "B".into();
-            assert!(picker.confirm_path().is_none());
-            picker.path_text = "A".into();
-            picker.listing.as_mut().unwrap().error = Some("failed".into());
-            assert!(picker.confirm_path().is_none());
-            picker.listing.as_mut().unwrap().error = None;
-        }
-        picker.selected_file = None;
-        assert!(picker.confirm_path().is_none());
-    }
-
-    #[test]
-    fn background_completion_preserves_the_open_trial() {
-        let mut state = ForgeState {
-            page: Page::Result,
-            result: Some(ResultData::default()),
-            selected_trial: Some(("single".into(), Value::Null)),
-            show_settings_detail: true,
-            ..Default::default()
-        };
-        assert!(!state.finish_run_view());
-        assert!(state.unseen_run && state.show_settings_detail && state.selected_trial.is_some());
-        state.page = Page::Run;
-        assert!(state.finish_run_view());
-        assert_eq!(state.page, Page::Result);
-        assert!(!state.unseen_run);
-        assert!(state.selected_trial.is_none() && !state.show_settings_detail);
-    }
-
-    #[test]
-    fn history_errors_survive_modal_dismissal_until_a_save() {
-        let mut state = ForgeState {
-            modal: Some(Modal::Picker),
-            install_error: Some("missing root".into()),
-            ..Default::default()
-        };
-        state.history_saved(Err(anyhow::anyhow!("disk full")));
-        state.dismiss_modal();
-        assert!(state.modal.is_none());
-        assert_eq!(state.install_error.as_deref(), Some("missing root"));
-        assert!(
-            state
-                .history_notice
-                .as_deref()
-                .unwrap()
-                .contains("disk full")
-        );
-        state.history_saved(Ok(()));
-        assert!(state.history_notice.is_none());
-    }
-
-    #[test]
-    fn deleting_the_open_result_returns_to_runs() {
-        assert_eq!(page_after_result_delete(Page::Result), Some(Page::Runs));
-        assert_eq!(page_after_result_delete(Page::Runs), None);
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickPurpose {
     ConfirmRun,
@@ -409,5 +312,102 @@ impl Default for ForgeState {
             modal: None,
             picker: PickerState::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_prompt_prioritizes_active_work() {
+        assert_eq!(close_prompt(false, false), None);
+        assert_eq!(
+            close_prompt(true, false),
+            Some(PickPurpose::DiscardAndClose)
+        );
+        assert_eq!(close_prompt(false, true), Some(PickPurpose::StopAndClose));
+        assert_eq!(close_prompt(true, true), Some(PickPurpose::StopAndClose));
+    }
+
+    #[test]
+    fn picker_only_commits_the_current_ready_listing() {
+        let mut picker = PickerState {
+            path_text: "A".into(),
+            listing: Some(Listing {
+                path: "A".into(),
+                parent: None,
+                entries: vec![],
+                error: None,
+            }),
+            ..Default::default()
+        };
+        for mode in [
+            PickerMode::Install,
+            PickerMode::ModelsFolder,
+            PickerMode::OutputFolder,
+            PickerMode::Profile,
+        ] {
+            picker.mode = mode;
+            picker.selected_file = Some("A/file".into());
+            assert!(picker.confirm_path().is_some());
+            picker.loading = true;
+            assert!(picker.confirm_path().is_none());
+            picker.loading = false;
+            picker.path_text = "B".into();
+            assert!(picker.confirm_path().is_none());
+            picker.path_text = "A".into();
+            picker.listing.as_mut().unwrap().error = Some("failed".into());
+            assert!(picker.confirm_path().is_none());
+            picker.listing.as_mut().unwrap().error = None;
+        }
+        picker.selected_file = None;
+        assert!(picker.confirm_path().is_none());
+    }
+
+    #[test]
+    fn background_completion_preserves_the_open_trial() {
+        let mut state = ForgeState {
+            page: Page::Result,
+            result: Some(ResultData::default()),
+            selected_trial: Some(("single".into(), Value::Null)),
+            show_settings_detail: true,
+            ..Default::default()
+        };
+        assert!(!state.finish_run_view());
+        assert!(state.unseen_run && state.show_settings_detail && state.selected_trial.is_some());
+        state.page = Page::Run;
+        assert!(state.finish_run_view());
+        assert_eq!(state.page, Page::Result);
+        assert!(!state.unseen_run);
+        assert!(state.selected_trial.is_none() && !state.show_settings_detail);
+    }
+
+    #[test]
+    fn history_errors_survive_modal_dismissal_until_a_save() {
+        let mut state = ForgeState {
+            modal: Some(Modal::Picker),
+            install_error: Some("missing root".into()),
+            ..Default::default()
+        };
+        state.history_saved(Err(anyhow::anyhow!("disk full")));
+        state.dismiss_modal();
+        assert!(state.modal.is_none());
+        assert_eq!(state.install_error.as_deref(), Some("missing root"));
+        assert!(
+            state
+                .history_notice
+                .as_deref()
+                .unwrap()
+                .contains("disk full")
+        );
+        state.history_saved(Ok(()));
+        assert!(state.history_notice.is_none());
+    }
+
+    #[test]
+    fn deleting_the_open_result_returns_to_runs() {
+        assert_eq!(page_after_result_delete(Page::Result), Some(Page::Runs));
+        assert_eq!(page_after_result_delete(Page::Runs), None);
     }
 }
