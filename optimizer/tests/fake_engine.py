@@ -16,6 +16,7 @@ Forge asked for. For a stand-in chat server, use Basalt's own `--mock-engine`.
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import sys
@@ -44,8 +45,11 @@ def install(root, runs):
     paths = []
     for name in ("basalt", "basalt-bench"):
         path = root / "bin" / (name + SUFFIX)
-        command = f'"{sys.executable}" "{Path(__file__).resolve()}" "{root}" {name}'
-        path.write_text(f"@{command} %*\n" if os.name == "nt" else f'#!/bin/sh\nexec {command} "$@"\n')
+        command = [sys.executable, str(Path(__file__).resolve()), str(root), name]
+        if os.name == "nt":
+            path.write_text("@" + " ".join(f'"{part}"' for part in command) + " %*\n")
+        else:
+            path.write_text(f'#!/bin/sh\nexec {shlex.join(command)} "$@"\n')
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
         paths.append(path)
     script(root, runs)
