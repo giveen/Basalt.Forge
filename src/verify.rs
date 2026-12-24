@@ -42,6 +42,10 @@ pub struct QualityResult {
     pub baseline: Option<String>,
     pub comparison: Option<String>,
     pub reason: Option<String>,
+    #[serde(default)]
+    pub reply: Option<String>,
+    #[serde(default)]
+    pub extra_text: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -209,6 +213,23 @@ mod tests {
         report.quality[0].status = "passed".into();
         report.quality[0].baseline = Some("failed".into());
         assert!(report.needs_review());
+    }
+
+    #[test]
+    fn extra_text_pass_keeps_the_reply_without_marking_review() {
+        let json = r#"{"ok":true,"prompts":[{"name":"Code"}],
+            "quality":[{"name":"Code reading","status":"passed","reason":"Right answer with extra text","reply":"30 because the sum is 30","extra_text":true}],
+            "service":[{"concurrency":2,"elapsed_s":10.5,"attempted":8,"failed":0,"unstarted":0,
+            "followups":4,"within_targets":8,"ttft_target_s":2,"latency_target_s":10,
+            "goodput_rps":3.2,"aggregate_tps":120,"worst_tps":43}]}"#;
+        let report = parse_output(json, "", Some(0)).unwrap();
+        assert!(report.passed_extended());
+        assert!(!report.needs_review());
+        assert_eq!(
+            report.quality[0].reply.as_deref(),
+            Some("30 because the sum is 30")
+        );
+        assert!(report.quality[0].extra_text);
     }
 
     #[test]

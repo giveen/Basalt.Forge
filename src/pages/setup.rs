@@ -56,12 +56,16 @@ fn check_list(report: &InstallReport, compact: bool) -> Div {
                 ),
         );
     }
-    if !report.errors.is_empty() {
+    let extra_errors = report
+        .errors
+        .iter()
+        .filter(|err| !report.checks.iter().any(|check| check.detail == **err))
+        .collect::<Vec<_>>();
+    if !extra_errors.is_empty() {
         rows = rows.child(
             col().w_full().gap(px(5.)).pt(px(6.)).children(
-                report
-                    .errors
-                    .iter()
+                extra_errors
+                    .into_iter()
                     .map(|err| label(err.clone(), 13., RED).line_height(px(19.))),
             ),
         );

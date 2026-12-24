@@ -593,6 +593,87 @@ fn speed_metrics(trial: &Value, metric: &str) -> [(&'static str, String); 2] {
     }
 }
 
+fn profile_note(trial: &Value, metric: &str) -> String {
+    let mut note = if metric == "agg_tps" {
+        "Total includes the wait for first tokens across all streams. Per-stream decode starts after the first token, so it can be higher.".to_owned()
+    } else {
+        "Decode uses a short prompt. Speed can change at longer contexts.".to_owned()
+    };
+    if metric != "agg_tps"
+        && rate_of(trial, "pp_tps") > 0.
+        && let Some(depth) = trial["pp_by_depth"].as_object().and_then(|depths| {
+            depths
+                .iter()
+                .filter(|(_, v)| v.as_f64() == trial["pp_tps"].as_f64())
+                .filter_map(|(k, _)| k.parse::<u64>().ok())
+                .min_by_key(|&depth| (depth != 16384, depth))
+        })
+    {
+        note.push_str(&format!(
+            " Prefill was measured at {} tokens.",
+            grouped_number(depth)
+        ));
+    }
+    if let Some(ttft) = ttft_ms_of(trial) {
+        let wait = if ttft >= 1000.0 {
+            format!("{:.1} s", ttft / 1000.0)
+        } else {
+            super::fmt_ms(ttft)
+        };
+        note.push_str(&format!(" First token wait: {wait}."));
+    }
+    note
+}
+
+fn lossy_config_note(config: &Value) -> Option<String> {
+    if !config.is_object() {
+        return None;
+    }
+    let model = &config["models"][0];
+    let engine = &config["engine"];
+    let kv = model
+        .get("kv")
+        .and_then(Value::as_str)
+        .or_else(|| engine.get("kv").and_then(Value::as_str))
+        .unwrap_or("");
+    let lossy_kv = matches!(kv.to_ascii_lowercase().as_str(), "nvfp4" | "k8v4" | "q4_0");
+    let mut settings = Vec::new();
+    for (key, name) in [
+        ("relaxed-drafting", "relaxed drafting"),
+        ("route-tail-skip", "route tail skip"),
+        ("route-prior", "route prior"),
+    ] {
+        let enabled = [model, engine].iter().any(|section| {
+            let Some(value) = section.get(key) else {
+                return false;
+            };
+            value.as_bool() == Some(true)
+                || value.as_u64().is_some_and(|v| v > 0)
+                || value.as_str().is_some_and(|s| {
+                    !matches!(s.to_ascii_lowercase().as_str(), "" | "off" | "false" | "0")
+                })
+        });
+        if enabled && !settings.contains(&name) {
+            settings.push(name);
+        }
+    }
+    if !lossy_kv && settings.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if lossy_kv {
+        parts.push(format!("{} KV is lossy", kv.to_ascii_uppercase()));
+    }
+    if !settings.is_empty() {
+        parts.push(format!("Lossy settings enabled: {}", settings.join(", ")));
+    }
+    let mut note = parts.join(". ");
+    if lossy_kv {
+        note.push_str(". Choose Near lossless to exclude it from future runs.");
+    }
+    Some(note)
+}
+
 fn speed_tiles(trial: &Value, metric: &str) -> Div {
     row().w_full().gap(px(10.)).children(
         speed_metrics(trial, metric)
@@ -997,34 +1078,16 @@ fn profile_summary(
                 .filter_map(|key| trial["config"].get(key).map(|v| setting(key, Some(v))))
                 .collect::<Vec<_>>()
                 .join(" · ");
-            card = card.child(label(settings, 13., SOFT));
+            card = card
+                .child(label(settings, 13., SOFT))
+                .child(label(profile_note(trial, metric), 12., MUTED).w_full());
         } else {
             card = card
                 .when_some(speed_comparison(trial, trials, metric), |d, comparison| {
                     d.child(label(comparison, 13., FG))
                 })
-                .child(label(config_brief(trial), 13., SOFT).w_full());
-            let mut note = if metric == "agg_tps" {
-                "Total includes the wait for first tokens across all streams. Per-stream decode starts after the first token, so it can be higher.".to_owned()
-            } else {
-                "Decode uses a short prompt. Speed can change at longer contexts.".to_owned()
-            };
-            if metric != "agg_tps"
-                && rate_of(trial, "pp_tps") > 0.
-                && let Some(depth) = trial["pp_by_depth"].as_object().and_then(|depths| {
-                    depths
-                        .iter()
-                        .filter(|(_, v)| v.as_f64() == trial["pp_tps"].as_f64())
-                        .filter_map(|(k, _)| k.parse::<u64>().ok())
-                        .min_by_key(|&depth| (depth != 16384, depth))
-                })
-            {
-                note.push_str(&format!(
-                    " Prefill was measured at {} tokens.",
-                    grouped_number(depth)
-                ));
-            }
-            card = card.child(label(note, 12., MUTED));
+                .child(label(config_brief(trial), 13., SOFT).w_full())
+                .child(label(profile_note(trial, metric), 12., MUTED).w_full());
         }
     }
     if compact && saved {
@@ -1037,6 +1100,20 @@ fn profile_summary(
                     AMBER,
                 ));
             }
+        }
+        if single_context {
+            card = card.child(label(
+                if goal == "auto" {
+                    "Auto only compared successful trials at one context limit. The resident estimate is a capacity estimate. Choose Max context to test a larger window."
+                } else {
+                    "Only one context limit was measured successfully."
+                },
+                12.,
+                MUTED,
+            ).w_full());
+        }
+        if let Some(note) = lossy_config_note(&res.config) {
+            card = card.child(label(note, 13., AMBER).w_full());
         }
         return Some(card);
     }
@@ -1112,6 +1189,9 @@ fn profile_summary(
             AMBER,
         ));
     }
+    if saved && let Some(note) = lossy_config_note(&res.config) {
+        card = card.child(label(note, 13., AMBER).w_full());
+    }
     for (title, trial, _) in cards {
         if Some(trial) == winner {
             continue;
@@ -1184,25 +1264,35 @@ fn check_status(res: &crate::artifacts::ResultData, details: bool) -> Div {
         } else {
             "needs review"
         };
-        let color = if !changes.is_empty() || !passed {
-            AMBER
-        } else {
-            GREEN
-        };
+        let color = if passed { GREEN } else { AMBER };
         let mut block = col().w_full().gap(px(4.)).child(label(
             format!("{title} {verdict} · {}", check.date),
             13.,
             color,
         ));
         if !changes.is_empty() {
-            block = block.child(label(
-                format!(
-                    "Verify again · Changed or unavailable — {}",
-                    changes.join(", ")
-                ),
-                13.,
-                AMBER,
-            ));
+            let message =
+                if let Some(upgrade) = check.environment.checked_with(checks.current.as_ref()) {
+                    let others = changes
+                        .iter()
+                        .filter(|change| !change.starts_with("Basalt engine"))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if others.is_empty() {
+                        format!("Verify again · {upgrade}")
+                    } else {
+                        format!(
+                            "Verify again · {upgrade} Other changes: {}.",
+                            others.join(", ")
+                        )
+                    }
+                } else {
+                    format!(
+                        "Verify again · Changed or unavailable — {}",
+                        changes.join(", ")
+                    )
+                };
+            block = block.child(label(message, 13., AMBER));
         }
         if details {
             let env = &check.environment;
@@ -1413,6 +1503,7 @@ fn verify_panel(
                     13.,
                     if check.status == "passed"
                         && check.baseline.as_deref().unwrap_or("passed") == "passed"
+                        && !check.extra_text
                     {
                         SOFT
                     } else {
@@ -1421,6 +1512,18 @@ fn verify_panel(
                 )
                 .w_full(),
             );
+            if (check.status != "passed" || check.extra_text)
+                && let Some(reply) = check
+                    .reply
+                    .as_deref()
+                    .filter(|reply| !reply.trim().is_empty())
+            {
+                card = card.child(
+                    label(format!("Reply: {}", reply.trim()), 12., SOFT)
+                        .w_full()
+                        .min_w_0(),
+                );
+            }
         }
     }
     let reasoning: u64 = report.prompts.iter().map(|p| p.reasoning_tokens).sum();
@@ -1888,8 +1991,7 @@ impl Forge {
         let mut body = col().w_full().gap(px(14.));
         if self.s.verify.is_some() {
             body = body.child(verify_panel(true, None, None));
-        }
-        if res.config_path.is_some() || res.checks.has_records() {
+        } else if res.config_path.is_some() || res.checks.has_records() {
             body = body.child(check_status(res, true));
         }
         let toggle_output = action(
@@ -1986,22 +2088,21 @@ impl Forge {
 
     fn result_memory(&self, res: &crate::artifacts::ResultData) -> Div {
         let mut body = col().w_full().gap(px(14.));
-        let mut memory = panel().child(section_title("Context and placement","Estimates describe the run snapshot. Only benchmarked contexts have measured performance."));
-        if res.config_path.is_some() {
-            memory = memory.child(label(
-                saved_limits(&res.config, &res.outcome["gpu_labels"]),
-                13.,
-                FG,
-            ));
-        }
         if let Some(note) = recommendation(res).and_then(|info| info.memory_note) {
-            memory = memory.child(label(
-                memory_label(note, &res.outcome["gpu_labels"]),
-                13.,
-                SOFT,
-            ));
+            body = body.child(
+                panel()
+                    .child(section_title(
+                        "Context and placement",
+                        "How Basalt placed the model at this profile's context.",
+                    ))
+                    .child(label(
+                        memory_label(note, &res.outcome["gpu_labels"]),
+                        13.,
+                        SOFT,
+                    )),
+            );
         }
-        body = body.child(memory).child(self.last_run_hardware());
+        body = body.child(self.last_run_hardware());
         let mut facts = Vec::new();
         let ceiling = if res.summary.get("ceiling").is_some_and(|v| v.is_object()) {
             &res.summary["ceiling"]
@@ -2176,6 +2277,15 @@ impl Forge {
         cx: &Context<Self>,
     ) -> Div {
         let doc = &res.outcome;
+        if res.status == "cancelled" {
+            return panel()
+                .child(section_title("Preview canceled", "No plan was generated."))
+                .child(label(
+                    "Start the preview again when you are ready.",
+                    13.,
+                    SOFT,
+                ));
+        }
         let mut plan = panel().child(section_title("What Forge will test", preview_scope(doc)));
         if doc["blocked"].is_string() {
             plan = panel().child(section_title(
@@ -2318,6 +2428,17 @@ impl Forge {
             } else {
                 "Context is an estimate. Forge checks available memory again before benchmarking, so the tested limit can change."
             };
+            if let Some(tokens) = doc["memory_context"]["tokens"].as_u64() {
+                plan = plan.child(
+                    label(
+                        format!("Capacity: {} tokens", grouped_number(tokens)),
+                        22.,
+                        FG,
+                    )
+                    .font_family("BasaltSemibold")
+                    .w_full(),
+                );
+            }
             plan = plan
                 .child(rows)
                 .child(label(caveat, 12., MUTED).w_full())
@@ -2595,7 +2716,11 @@ impl Forge {
             .unwrap_or_else(|| "auto".into());
         let title = match res.status.as_str() {
             "failed" => "Run failed",
-            "cancelled" => "Run stopped",
+            "cancelled" => match mode {
+                Mode::Plan => "Preview canceled",
+                Mode::Instant => "Instant profile canceled",
+                Mode::Run => "Run stopped",
+            },
             "interrupted" => "Run interrupted",
             _ => match mode {
                 Mode::Run => "Optimized profile",
@@ -2740,7 +2865,8 @@ impl Forge {
                 })
         };
         let banner = panel()
-            .min_w_full()
+            .w_full()
+            .min_w_0()
             .bg(rgba((status_color << 8) | 0x0b))
             .border_color(rgba((status_color << 8) | 0x4d))
             .gap(px(6.))
@@ -2749,8 +2875,8 @@ impl Forge {
                 row()
                     .items_start()
                     .w_full()
+                    .min_w_0()
                     .gap(px(10.))
-                    .flex_wrap()
                     .child(
                         icon(if verifying {
                             "bulb"
@@ -2830,6 +2956,15 @@ impl Forge {
         let mut body = col().w_full().gap(px(14.));
         if tab == ResultTab::Summary || res.status != "done" || verifying {
             body = body.child(banner);
+        }
+        if let Some(notice) = &self.s.history_notice {
+            let mut warning = panel().child(label(notice.clone(), 13., AMBER).w_full());
+            if self.s.show_settings_detail
+                && let Some(detail) = &self.s.history_detail
+            {
+                warning = warning.child(label(detail.clone(), 11.5, MUTED).w_full().min_w_0());
+            }
+            body = body.child(warning);
         }
         if (profile_path.is_some() || res.checks.has_records()) && tab == ResultTab::Summary {
             body = body.child(check_status(res, false));
@@ -2982,19 +3117,19 @@ impl Forge {
                                     .children(folder_button)
                                     .child(self.settings_disclosure(cx));
                                 profile = profile.child(files);
+                                if cfg!(windows) {
+                                    profile = profile.child(label(
+                                        "Keep the leading & to run a quoted path in PowerShell.",
+                                        12.,
+                                        MUTED,
+                                    ));
+                                }
                                 if self.s.show_settings_detail {
                                     profile = profile.child(
                                         mono(command.unwrap_or(path_text), 12., SECOND)
                                             .w_full()
                                             .min_w_0(),
                                     );
-                                    if cfg!(windows) {
-                                        profile = profile.child(label(
-                                "Keep the leading & to run a quoted path in PowerShell.",
-                                12.,
-                                MUTED,
-                            ));
-                                    }
                                     if !res.config.is_null() {
                                         profile = profile.child(config_json_block(
                                             &res.config,
@@ -3040,7 +3175,7 @@ impl Forge {
                                         "A trial matched a reference with {other} KV. The saved profile uses {kv} KV."
                                     ),
                                     None => format!(
-                                        "Preview uses the starting configuration. The saved profile uses {kv} KV. The workload, hardware, quantization and GPU mode must also match."
+                                        "The saved profile uses {kv} KV. The workload, hardware, quantization and GPU mode must also match for a community reference to apply."
                                     ),
                                 };
                                 facts.push(fact_card(
@@ -3116,6 +3251,29 @@ mod tests {
         for mode in [Mode::Instant, Mode::Plan] {
             assert_eq!(titles(mode), ["Summary", "Memory", "Diagnostics"]);
         }
+    }
+
+    #[test]
+    fn profile_notes_explain_total_speed_and_first_token_wait() {
+        let trial = json!({"agg_tps":34.1,"tg_tps":60.3,"ttft_ms":13000.0});
+        let note = super::profile_note(&trial, "agg_tps");
+        assert!(note.contains("Total includes the wait for first tokens"));
+        assert!(note.contains("First token wait: 13.0 s."));
+    }
+
+    #[test]
+    fn lossy_config_notes_flag_nvfp4_and_lossy_knobs() {
+        let nvfp4 = json!({"models":[{"kv":"nvfp4"}],"engine":{}});
+        let note = super::lossy_config_note(&nvfp4).unwrap();
+        assert!(note.contains("NVFP4 KV is lossy"));
+        assert!(note.contains("Near lossless"));
+        assert!(super::lossy_config_note(&json!({"models":[{"kv":"int8"}]})).is_none());
+        let knobs = json!({"models":[{"kv":"int8"}],"engine":{"route-tail-skip":6}});
+        assert!(
+            super::lossy_config_note(&knobs)
+                .unwrap()
+                .contains("route tail skip")
+        );
     }
 
     #[test]

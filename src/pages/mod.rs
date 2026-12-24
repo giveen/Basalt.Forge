@@ -143,7 +143,7 @@ impl Forge {
                                 .bg(rgb(ACCENT)),
                         )
                     });
-                action(cx, id, base, move |ui, window, cx| {
+                let item = action(cx, id, base, move |ui, window, cx| {
                     let page = match id {
                         "optimize" => Page::Optimize,
                         "run" => Page::Run,
@@ -155,8 +155,14 @@ impl Forge {
                     };
                     ui.navigate(page, window, cx);
                 })
-                .hover(|d| d.bg(rgb(HOVER)))
-                .tooltip(move |_, cx| cx.new(|_| runs::PathTooltip { text: title.into() }).into())
+                .hover(|d| d.bg(rgb(HOVER)));
+                if rail {
+                    item.tooltip(move |_, cx| {
+                        cx.new(|_| runs::PathTooltip { text: title.into() }).into()
+                    })
+                } else {
+                    item
+                }
             };
         nav = nav
             .child(item(
@@ -334,6 +340,57 @@ impl Forge {
                 );
                 side = side.child(run_card).child(div().flex_1());
             }
+        } else if let Some(done_id) = &s.done_run
+            && let Some(record) = s.recent.iter().find(|r| r.id == *done_id)
+        {
+            if rail {
+                side = side.child(div().flex_1());
+            } else {
+                let name = if record.model_name.is_empty() {
+                    record.model.rsplit(['/', '\\']).next().unwrap_or_default()
+                } else {
+                    &record.model_name
+                };
+                let id = record.id.clone();
+                let card = action(
+                    cx,
+                    "sidebar-done-card",
+                    col()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .mt(px(12.))
+                        .p(px(8.))
+                        .rounded(px(8.))
+                        .bg(rgb(WELL))
+                        .border_1()
+                        .border_color(rgba(BORDER_SUBTLE))
+                        .hover(|d| d.bg(rgb(HOVER)))
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w_0()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .size(px(6.))
+                                        .flex_none()
+                                        .rounded(px(3.))
+                                        .bg(rgb(GREEN)),
+                                )
+                                .child(label("Done", 11., MUTED).flex_1().truncate()),
+                        )
+                        .child(
+                            label(short_model(name), 11.5, FG)
+                                .font_family("BasaltMedium")
+                                .w_full()
+                                .min_w_0(),
+                        )
+                        .child(label("Open result", 10.5, ACCENT).w_full()),
+                    move |ui, window, cx| ui.open_record(&id, window, cx),
+                );
+                side = side.child(card).child(div().flex_1());
+            }
         } else {
             side = side.child(div().flex_1());
         }
@@ -380,26 +437,20 @@ impl Forge {
                         .child(label(status_text, 11.5, SOFT).flex_1().truncate()),
                 )
                 .child(
-                    row()
+                    label(root_name, 11., MUTED)
+                        .font(mono_font())
                         .w_full()
-                        .min_w_0()
-                        .gap(px(6.))
-                        .child(
-                            label(root_name, 11., MUTED)
-                                .font(mono_font())
-                                .flex_1()
-                                .truncate(),
-                        )
-                        .child(action(
-                            cx,
-                            "sidebar-change",
-                            row()
-                                .gap(px(4.))
-                                .child(icon("folder").size(px(11.)))
-                                .child(label("Change install", 11.5, SECOND)),
-                            |ui, window, cx| ui.open_install_settings(window, cx),
-                        )),
-                );
+                        .min_w_0(),
+                )
+                .child(action(
+                    cx,
+                    "sidebar-change",
+                    row()
+                        .gap(px(4.))
+                        .child(icon("folder").size(px(11.)))
+                        .child(label("Change install", 11.5, SECOND)),
+                    |ui, window, cx| ui.open_install_settings(window, cx),
+                ));
             side.child(footer)
         }
     }
@@ -538,7 +589,14 @@ impl Forge {
 
     fn stop_and_close_view(&self, cx: &Context<Self>) -> Div {
         let (title, body) = match self.s.active_run.as_ref() {
-            Some(run) => ("A run is in progress", stop_message(run.request.mode, true)),
+            Some(run) => (
+                match run.request.mode {
+                    crate::optimizer::Mode::Plan => "A preview is in progress",
+                    crate::optimizer::Mode::Instant => "An instant profile is in progress",
+                    crate::optimizer::Mode::Run => "A run is in progress",
+                },
+                stop_message(run.request.mode, true),
+            ),
             None if self.s.verify.is_some() => (
                 "A profile check is in progress",
                 "Stop the profile check and close Forge?",
@@ -604,10 +662,21 @@ impl Forge {
     }
 
     fn confirm_stop_view(&self, cx: &Context<Self>) -> Div {
+        use crate::optimizer::Mode;
+        let mode = self.s.active_run.as_ref().map(|run| run.request.mode);
+        let (title, keep, stop) = match mode {
+            Some(Mode::Plan) => ("Cancel preview?", "Keep previewing", "Cancel preview"),
+            Some(Mode::Instant) => (
+                "Cancel instant profile?",
+                "Keep generating",
+                "Cancel generation",
+            ),
+            _ => ("Stop the optimizer?", "Keep running", "Stop run"),
+        };
         let body = col()
             .w_full()
             .gap(px(10.))
-            .child(label("Stop the optimizer?", 18., FG).font_family("BasaltSemibold"))
+            .child(label(title, 18., FG).font_family("BasaltSemibold"))
             .child(label(
                 self.s
                     .active_run
@@ -626,13 +695,13 @@ impl Forge {
             .child(action(
                 cx,
                 "confirm-stop-cancel",
-                secondary_button("Keep running"),
+                secondary_button(keep),
                 |ui, window, cx| ui.close_modal(window, cx),
             ))
             .child(action(
                 cx,
                 "confirm-stop-run",
-                danger_button("Stop run"),
+                danger_button(stop),
                 |ui, window, cx| ui.confirm_modal(window, cx),
             ));
         modal_layer(

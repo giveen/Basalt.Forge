@@ -204,6 +204,58 @@ fn table_rows_fit_narrow_terminals() {
 }
 
 #[test]
+fn new_run_lands_on_latest_tab_and_keeps_done_card() {
+    use crate::settings::RunRecord;
+    let mut app = app();
+    app.recent = vec![
+        RunRecord {
+            id: "qwen".into(),
+            model: "/models/Qwen4-35B.basalt".into(),
+            model_name: "Qwen4-35B.basalt".into(),
+            mode: "run".into(),
+            status: "done".into(),
+            goal: "auto".into(),
+            created: "2026-01-02T00:00:00".into(),
+            updated: "2026-01-02T00:00:00".into(),
+            ..Default::default()
+        },
+        RunRecord {
+            id: "gemma".into(),
+            model: "/models/Gemma-4.basalt".into(),
+            model_name: "Gemma-4.basalt".into(),
+            mode: "run".into(),
+            status: "done".into(),
+            goal: "auto".into(),
+            created: "2026-01-01T00:00:00".into(),
+            updated: "2026-01-01T00:00:00".into(),
+            ..Default::default()
+        },
+    ];
+    app.history_model = Some("/models/Gemma-4.basalt".into());
+    app.unseen_run = true;
+    app.history_new = Some("qwen".into());
+    app.done_run = Some("qwen".into());
+    app.navigate(Page::Runs);
+    assert_eq!(app.page, Page::Runs);
+    assert!(app.history_latest && !app.unseen_run);
+    let mut screen = Screen::default();
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    terminal.draw(|frame| screen.draw(&mut app, frame)).unwrap();
+    let text: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(text.contains("Latest"));
+    assert!(text.contains("Models"));
+    assert!(text.contains("Qwen4"), "latest rows show the model");
+    assert!(text.contains("NEW"), "the finished row is marked");
+    assert!(text.contains("DONE"), "sidebar keeps the done card");
+}
+
+#[test]
 fn opening_a_dialog_ends_the_input_batch() {
     let mut app = app();
     let mut screen = Screen::default();

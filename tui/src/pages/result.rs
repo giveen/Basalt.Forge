@@ -34,6 +34,87 @@ fn mode_of(res: &ResultData) -> Mode {
         })
 }
 
+fn profile_note(trial: &Value, metric: &str) -> String {
+    let mut note = if metric == "agg_tps" {
+        "Total includes the wait for first tokens across all streams. Per-stream decode starts after the first token, so it can be higher.".to_owned()
+    } else {
+        "Decode uses a short prompt. Speed can change at longer contexts.".to_owned()
+    };
+    if metric != "agg_tps"
+        && rate_of(trial, "pp_tps") > 0.
+        && let Some(depth) = trial["pp_by_depth"].as_object().and_then(|depths| {
+            depths
+                .iter()
+                .filter(|(_, v)| v.as_f64() == trial["pp_tps"].as_f64())
+                .filter_map(|(k, _)| k.parse::<u64>().ok())
+                .max()
+        })
+    {
+        note.push_str(&format!(
+            " Prefill was measured at {} tokens.",
+            grouped_number(depth)
+        ));
+    }
+    if let Some(ttft) = ttft_ms_of(trial) {
+        let wait = if ttft >= 1000.0 {
+            format!("{:.1} s", ttft / 1000.0)
+        } else {
+            fmt_ms(ttft)
+        };
+        note.push_str(&format!(" First token wait: {wait}."));
+    }
+    note
+}
+
+fn lossy_config_note(config: &Value) -> Option<String> {
+    if !config.is_object() {
+        return None;
+    }
+    let model = &config["models"][0];
+    let engine = &config["engine"];
+    let kv = model
+        .get("kv")
+        .and_then(Value::as_str)
+        .or_else(|| engine.get("kv").and_then(Value::as_str))
+        .unwrap_or("");
+    let lossy_kv = matches!(kv.to_ascii_lowercase().as_str(), "nvfp4" | "k8v4" | "q4_0");
+    let mut settings = Vec::new();
+    for (key, name) in [
+        ("relaxed-drafting", "relaxed drafting"),
+        ("route-tail-skip", "route tail skip"),
+        ("route-prior", "route prior"),
+    ] {
+        let enabled = [model, engine].iter().any(|section| {
+            let Some(value) = section.get(key) else {
+                return false;
+            };
+            value.as_bool() == Some(true)
+                || value.as_u64().is_some_and(|v| v > 0)
+                || value.as_str().is_some_and(|s| {
+                    !matches!(s.to_ascii_lowercase().as_str(), "" | "off" | "false" | "0")
+                })
+        });
+        if enabled && !settings.contains(&name) {
+            settings.push(name);
+        }
+    }
+    if !lossy_kv && settings.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if lossy_kv {
+        parts.push(format!("{} KV is lossy", kv.to_ascii_uppercase()));
+    }
+    if !settings.is_empty() {
+        parts.push(format!("Lossy settings enabled: {}", settings.join(", ")));
+    }
+    let mut note = parts.join(". ");
+    if lossy_kv {
+        note.push_str(". Choose Near lossless to exclude it from future runs.");
+    }
+    Some(note)
+}
+
 fn goal_of(res: &ResultData) -> String {
     res.request
         .as_ref()
@@ -144,7 +225,11 @@ pub fn view(app: &App, d: &mut Doc) {
         .unwrap_or_else(|| "Model".into());
     let title = match res.status.as_str() {
         "failed" => "Run failed",
-        "cancelled" => "Run stopped",
+        "cancelled" => match mode {
+            Mode::Plan => "Preview canceled",
+            Mode::Instant => "Instant profile canceled",
+            Mode::Run => "Run stopped",
+        },
         "interrupted" => "Run interrupted",
         _ => match mode {
             Mode::Run => "Optimized profile",
@@ -278,6 +363,15 @@ pub fn view(app: &App, d: &mut Doc) {
         );
         d.gap();
     }
+    if let Some(notice) = &app.history_notice {
+        d.warn(notice);
+        if app.show_details
+            && let Some(detail) = &app.history_detail
+        {
+            d.muted(detail);
+        }
+        d.gap();
+    }
     if (profile.is_some() || res.checks.has_records()) && tab == ResultTab::Summary {
         check_status(res, false, d);
         d.gap();
@@ -382,20 +476,34 @@ fn check_status(res: &ResultData, details: bool, d: &mut Doc) {
         } else {
             "needs review"
         };
-        let hex = if !changes.is_empty() || !passed {
-            ui::AMBER
-        } else {
-            ui::GREEN
-        };
+        let hex = if passed { ui::GREEN } else { ui::AMBER };
         d.styled(
             &format!("{title} {verdict} · {}", check.date),
             ui::bold(hex),
         );
         if !changes.is_empty() {
-            d.warn(&format!(
-                "Verify again · Changed or unavailable — {}",
-                changes.join(", ")
-            ));
+            let message =
+                if let Some(upgrade) = check.environment.checked_with(checks.current.as_ref()) {
+                    let others = changes
+                        .iter()
+                        .filter(|change| !change.starts_with("Basalt engine"))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if others.is_empty() {
+                        format!("Verify again · {upgrade}")
+                    } else {
+                        format!(
+                            "Verify again · {upgrade} Other changes: {}.",
+                            others.join(", ")
+                        )
+                    }
+                } else {
+                    format!(
+                        "Verify again · Changed or unavailable — {}",
+                        changes.join(", ")
+                    )
+                };
+            d.warn(&message);
         }
         if details {
             let env = &check.environment;
@@ -466,8 +574,15 @@ fn verify_panel(error: Option<&String>, report: Option<&crate::verify::VerifyRep
                 let baseline = check.baseline.as_ref().map(|b| format!(" · baseline {b}")).unwrap_or_default();
                 let reason = check.reason.as_ref().map(|r| format!(" · {r}")).unwrap_or_default();
                 let comparison = check.comparison.as_ref().map(|c| format!(" · {c}")).unwrap_or_default();
-                let good = check.status == "passed" && check.baseline.as_deref().unwrap_or("passed") == "passed";
+                let good = check.status == "passed"
+                    && check.baseline.as_deref().unwrap_or("passed") == "passed"
+                    && !check.extra_text;
                 d.styled(&format!("{} · {}{baseline}{reason}{comparison}", check.name, check.status), ui::fg(if good { ui::SOFT } else { ui::AMBER }));
+                if (check.status != "passed" || check.extra_text)
+                    && let Some(reply) = check.reply.as_deref().filter(|reply| !reply.trim().is_empty())
+                {
+                    d.muted(&format!("Reply: {}", reply.trim()));
+                }
             }
         }
         let reasoning: u64 = report.prompts.iter().map(|p| p.reasoning_tokens).sum();
@@ -484,8 +599,7 @@ fn diagnostics(app: &App, res: &ResultData, folder: &str, d: &mut Doc) {
         d.panel("Profile check", ui::ACCENT, |d| {
             d.styled("Starting basalt serve and running the prompts. The first model load can take a while.", ui::fg(ui::SOFT));
         });
-    }
-    if res.config_path.is_some() || res.checks.has_records() {
+    } else if res.config_path.is_some() || res.checks.has_records() {
         check_status(res, true, d);
     }
     let log = Path::new(folder).join("forge.log");
@@ -537,16 +651,13 @@ fn diagnostics(app: &App, res: &ResultData, folder: &str, d: &mut Doc) {
 }
 
 fn memory(app: &App, res: &ResultData, d: &mut Doc) {
-    d.panel("Context and placement", ui::LINE, |d| {
-        d.muted("Estimates describe the run snapshot. Only benchmarked contexts have measured performance.");
-        if res.config_path.is_some() {
-            d.styled(&saved_limits(&res.config, &res.outcome["gpu_labels"]), ui::fg(ui::FG));
-        }
-        if let Some(note) = recommendation(res).and_then(|i| i.memory_note) {
+    if let Some(note) = recommendation(res).and_then(|i| i.memory_note) {
+        d.panel("Context and placement", ui::LINE, |d| {
+            d.muted("How Basalt placed the model at this profile's context.");
             d.text(&memory_label(note, &res.outcome["gpu_labels"]));
-        }
-    });
-    d.gap();
+        });
+        d.gap();
+    }
     super::hardware::last_run(app, d);
     let ceiling = if res.summary.get("ceiling").is_some_and(Value::is_object) {
         &res.summary["ceiling"]
@@ -664,7 +775,7 @@ fn run_results(app: &App, res: &ResultData, goal: &str, tab: ResultTab, folder: 
                 "A trial matched a reference with {other} KV. The saved profile uses {kv} KV."
             ),
             None => format!(
-                "Preview uses the starting configuration. The saved profile uses {kv} KV. The workload, hardware, quantization and GPU mode must also match."
+                "The saved profile uses {kv} KV. The workload, hardware, quantization and GPU mode must also match for a community reference to apply."
             ),
         };
         d.panel("Community reference", ui::LINE, |d| {
@@ -781,29 +892,13 @@ fn summary(
                     .filter_map(|k| trial["config"].get(k).map(|v| setting(k, Some(v))))
                     .collect();
                 d.text(&settings.join(" · "));
+                d.muted(&profile_note(trial, metric));
             } else {
                 if let Some(comparison) = speed_comparison(trial, trials, metric) {
                     d.styled(&comparison, ui::fg(ui::FG));
                 }
                 d.text(&config_brief(trial));
-                let mut note = if metric == "agg_tps" {
-                    "Total includes the wait for first tokens across all streams. Per-stream decode starts after the first token, so it can be higher.".to_owned()
-                } else {
-                    "Decode uses a short prompt. Speed can change at longer contexts.".to_owned()
-                };
-                if metric != "agg_tps"
-                    && rate_of(trial, "pp_tps") > 0.
-                    && let Some(depth) = trial["pp_by_depth"].as_object().and_then(|depths| {
-                        depths
-                            .iter()
-                            .filter(|(_, v)| v.as_f64() == trial["pp_tps"].as_f64())
-                            .filter_map(|(k, _)| k.parse::<u64>().ok())
-                            .max()
-                    })
-                {
-                    note.push_str(&format!(" Prefill was measured at {} tokens.", grouped_number(depth)));
-                }
-                d.muted(&note);
+                d.muted(&profile_note(trial, metric));
             }
         }
         if compact && saved {
@@ -813,6 +908,16 @@ fn summary(
                 if !info.anomalies.is_empty() {
                     d.warn("Review measurement warnings in Performance.");
                 }
+            }
+            if single_context {
+                d.muted(if goal == "auto" {
+                    "Auto only compared successful trials at one context limit. The resident estimate is a capacity estimate. Choose Max context to test a larger window."
+                } else {
+                    "Only one context limit was measured successfully."
+                });
+            }
+            if let Some(note) = lossy_config_note(&res.config) {
+                d.warn(&note);
             }
             return;
         }
@@ -844,6 +949,9 @@ fn summary(
                     d.warn(&format!("• {anomaly}"));
                 }
             }
+        }
+        if saved && let Some(note) = lossy_config_note(&res.config) {
+            d.warn(&note);
         }
         d.gap();
         if !saved {
@@ -900,6 +1008,9 @@ fn saved_profile(app: &App, res: &ResultData, folder: &str, d: &mut Doc) {
             d.gap();
             d.muted("Start with:");
             d.code(command);
+            if cfg!(windows) {
+                d.muted("Keep the leading & to run a quoted path in PowerShell.");
+            }
         }
         let mut row = Vec::new();
         if let Some(command) = &command {
@@ -931,9 +1042,6 @@ fn saved_profile(app: &App, res: &ResultData, folder: &str, d: &mut Doc) {
         d.row(row);
         if app.show_details {
             d.code(&path_text);
-            if cfg!(windows) {
-                d.muted("Keep the leading & to run a quoted path in PowerShell.");
-            }
             if !res.config.is_null() {
                 d.code(&json_pretty(&res.config));
             }
@@ -1284,6 +1392,12 @@ fn trial_detail(res: &ResultData, use_case: &str, trial: &Value, d: &mut Doc) {
 
 fn plan(app: &App, res: &ResultData, folder: &str, d: &mut Doc) {
     let doc = &res.outcome;
+    if res.status == "cancelled" {
+        d.panel("Preview canceled", ui::AMBER, |d| {
+            d.muted("No plan was generated. Start the preview again when you are ready.");
+        });
+        return;
+    }
     let blocked = doc["blocked"].is_string();
     let title = if blocked {
         "Preview unavailable"
@@ -1317,6 +1431,13 @@ fn plan(app: &App, res: &ResultData, folder: &str, d: &mut Doc) {
 
 fn plan_body(app: &App, doc: &Value, d: &mut Doc) {
     let value = ui::fg(ui::FG);
+    if let Some(tokens) = doc["memory_context"]["tokens"].as_u64() {
+        d.gap();
+        d.styled(
+            &format!("Capacity: {} tokens", grouped_number(tokens)),
+            ui::bold(ui::FG),
+        );
+    }
     let line = |d: &mut Doc, label: &str, text: &str| d.pair(label, text, value);
     let plan_field = |d: &mut Doc, key: &str, one: &str, many: &str| {
         let text = plan_values(doc, key);

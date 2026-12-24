@@ -347,7 +347,7 @@ pub fn last_run(app: &App, d: &mut Doc) {
                     crate::pages::runs::short_time(&r.created)
                 )
             });
-            d.panel("Run snapshot", ui::LINE, |d| {
+            d.panel("PC used for this run", ui::LINE, |d| {
                 if !heading.is_empty() {
                     d.muted(&heading);
                 }
@@ -373,10 +373,11 @@ pub fn last_run(app: &App, d: &mut Doc) {
                     }
                 }
                 let memory = &probe["gpu_plan"]["memory"];
-                if let (Some(total), Some(host)) = (
-                    memory["experts"]["total"].as_u64(),
-                    memory["host"]["experts"].as_u64(),
-                ) {
+                if let Some(total) = memory["experts"]["total"]
+                    .as_u64()
+                    .filter(|total| *total > 0)
+                {
+                    let host = memory["host"]["experts"].as_u64().unwrap_or(0);
                     d.text(&format!(
                         "Planned expert placement   {host} of {total} experts in host memory"
                     ));

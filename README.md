@@ -65,7 +65,7 @@ Forge accepts the Basalt folder, its `tools` folder or the engine executable. It
 - `data/flags.toml` (recommended for flag metadata)
 - `docs/models/models.json` (recommended for model context metadata)
 
-The engine and Python are required. Both the bundled optimizer self-test (`--selftest`) and `basalt doctor --json` must pass. You can set a Python override in Settings.
+The engine and Python are required. Both the bundled optimizer self-test (`--selftest`) and `basalt doctor --json` must pass. You can set a Python override in Settings. On Windows, when the engine sits in a Basalt Desktop `Manager\engines\...` folder, Forge also adds the cuBLAS DLLs under `Manager\cuda\<version>` to the engine command PATH.
 
 Forge looks for `.basalt` files in these locations.
 
@@ -114,7 +114,7 @@ Max context uses Basalt’s estimates for the selected GPU mode. It counts capac
 
 Max context measures prefill at 16K, 32K and 64K. Forge shortens prompts when needed to leave 2,048 tokens free, so choose at least 67,584 tokens for the full 64K test. The selected trial shows each measured depth. The conversation decode fixture is separate from these prefill tests.
 
-Quick can try replacement candidates after failures. It can miss a faster configuration. Select **Exhaustive sweep** with Quick to run the wider one-repetition search. Explicit targets, screening, confirmation, custom levels, factor overrides or multiple iterations also enable the wider search. Full uses three repetitions and confirmation.
+Quick can try replacement candidates after failures. It can miss a faster configuration. When a longer context loses, Quick rechecks unstable trials and tries an intermediate context before falling back to the shorter one. Select **Exhaustive sweep** with Quick to run the wider one-repetition search. Explicit targets, screening, confirmation, custom levels, factor overrides or multiple iterations also enable the wider search. Full uses three repetitions and confirmation.
 
 Auto can test native context first when a community run scores at least 90% similarity. The reference must match the model, quantization, GPU layout, operating system, GPU mode and KV format. Forge checks reported power limits, requires a compatible engine release and a run from the past 90 days, and checks agreement between independent contributors. Older or incomplete rows can still guide the search. Quick stops early only if both conversation and 16K prefill reach 85% of the reference without measurement warnings.
 
@@ -197,11 +197,11 @@ Select **Verify profile** to start `basalt serve --config <profile>` and send sh
 
 **Summary** shows the saved settings, launch actions and check status. **Performance** explains the measured picks and confidence. **Memory** shows placement and context estimates. **Trials** lists individual measurements. **Diagnostics** contains verification details and optimizer output. Instant profiles and previews skip Performance and Trials.
 
-Forge saves the latest result of each check separately in `verification-basic.json` and `verification-extended.json` in the run folder, including timings, failures and the environment. Checks never change the ranking. A pass from an older `extended-check.json` is shown as historical.
+Forge saves the latest result of each check separately in `verification-basic.json` and `verification-extended.json` in the run folder, including timings, failures and the environment. Checks never change the ranking. A pass from an older `extended-check.json` is shown as historical. A check runs against the currently selected Basalt install; after an upgrade the result page says which version was checked and which version is now selected. Answers that give the right value with extra explanation are marked separately and do not fail review by themselves.
 
 Reopening a run compares the profile SHA-256, model and engine file identities (path, size and modification time), Forge version, and the latest installation scan’s engine version, driver and ordered GPU configuration. Free VRAM and current PCIe speed fluctuate and are ignored. After hardware or driver changes, use **Hardware → Rescan** and verify the profile again. An incomplete scan cannot confirm a previous pass.
 
-In **Profiles & runs**, select a model, then choose a variant if more than one pack is available. Forge groups recognizable model names and sizes for browsing. For example, Qwen4-35B-A3B has separate MXFP8 and Unbound-NVFP4 variants. Check the full pack path above the runs to distinguish copies in different folders. Each path keeps its own history, newest first. Use **Older** and **Newer** to browse five runs at a time.
+In **Profiles & runs**, **Latest** lists the newest runs from every model with the model name on each row. **Models** lets you select a model and choose a variant if more than one pack is available. Forge groups recognizable model names and sizes for browsing. For example, Qwen4-35B-A3B has separate MXFP8 and Unbound-NVFP4 variants. Check the full pack path above the runs to distinguish copies in different folders. Each path keeps its own history, newest first. Use **Older** and **Newer** to browse five runs at a time. A run that finishes while you are viewing something else stays on the sidebar as **Done** until you open its result.
 
 If a history record file is damaged, Forge keeps that file, shows any entries it can recover, and leaves the individual run folders intact. If the legacy `recent-runs.json` index is damaged, Forge leaves the original file in place and writes any recovered entries to the new record folder.
 
@@ -225,7 +225,7 @@ The data folder contains the following files and directories.
 
 - `settings.json`: install path, Python override, models folder, model path, runs folder, and saved window position and size.
 - `recent-runs.json`: legacy run history index. Forge reads it when `recent-runs.history/` is missing.
-- `recent-runs.history/`: one run history record file per entry.
+- `recent-runs.history/`: one run history record file per entry. If Forge cannot write history, the result page shows a short warning and the details are available under **Show technical details**.
 - `runs/`: one folder per run.
 - `optimizer/`: extracted built-in optimizer files.
 - `forge.lock`: single-instance lock file.

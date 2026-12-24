@@ -157,6 +157,37 @@ def _evaluate(name, message, *, strict=False):
     return data == {"bin": 42, "zone": "east"} and type(data["bin"]) is int
 
 
+def _leading_expected(name, content):
+    """A correct answer followed by an explanation or formatting."""
+    expected = _EXPECTED.get(name)
+    if not expected or not isinstance(content, str):
+        return False
+    text = content.strip()
+    if text.startswith("```"):
+        text = text.partition("\n")[2].lstrip()
+    for marker in ("**", "__", "`", "“", '"'):
+        while text.startswith(marker):
+            text = text[len(marker):].lstrip()
+    lower = text.lower()
+    if expected.isdigit():
+        match = re.match(r"\s*([+-]?\d+(?:\.\d+)?)(?![0-9.])", lower)
+        if not match:
+            return False
+        try:
+            if float(match.group(1)) != float(expected):
+                return False
+        except ValueError:
+            return False
+        rest = lower[match.end():]
+    else:
+        if not lower.startswith(expected):
+            return False
+        rest = lower[len(expected):]
+        if rest and (rest[0].isalnum() or rest[0] == "_"):
+            return False
+    return bool(re.search(r"[a-z0-9]", rest))
+
+
 def quality_checks(port, model, context, image, *, trial_deadline=None, strict=False):
     schema = dict(type="object", properties={"bin": {"type": "integer"}, "zone": {"type": "string"}},
                   required=["bin", "zone"], additionalProperties=False)
@@ -205,19 +236,29 @@ def quality_checks(port, model, context, image, *, trial_deadline=None, strict=F
                 raise ValueError("Retrieval input too short")
             result["prompt_tokens"] = prompt_tokens
             result["status"] = "failed"
+            message = choice["message"]
+            content = message.get("content") if isinstance(message, dict) else None
+            if isinstance(content, str) and content:
+                result["reply"] = content[:2000]
             finish = "tool_calls" if name == "Tool arguments" else "stop"
-            if choice["finish_reason"] == "length":
-                result["reason"] = "Cut off at the token limit"
-            elif choice["finish_reason"] != finish:
-                result["reason"] = "Unexpected response format"
-            elif _evaluate(name, choice["message"], strict=strict):
+            if choice["finish_reason"] == finish and _evaluate(name, message, strict=strict):
                 result["status"] = "passed"
             elif strict and name in _EXPECTED:
                 result["reason"] = "Did not match the original run’s exact answer"
+            elif name in _EXPECTED and _leading_expected(name, content):
+                result["status"] = "passed"
+                result["extra_text"] = True
+                result["reason"] = ("Right answer with extra text"
+                                    if choice["finish_reason"] != "length"
+                                    else "Right answer with extra text; cut off at the token limit")
+            elif choice["finish_reason"] == "length":
+                result["reason"] = "Cut off at the token limit"
+            elif choice["finish_reason"] != finish:
+                result["reason"] = "Unexpected response format"
             else:
                 expected = _EXPECTED.get(name)
                 if expected and expected.isdigit() and not re.fullmatch(
-                        r"[+-]?\d+(?:\.\d+)?", _plain_answer(choice["message"]["content"])):
+                        r"[+-]?\d+(?:\.\d+)?", _plain_answer(content)):
                     result["reason"] = "Expected only a number"
                 else:
                     result["reason"] = "Wrong value"

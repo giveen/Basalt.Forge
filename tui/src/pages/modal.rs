@@ -75,15 +75,28 @@ fn confirm(app: &App, d: &mut Doc, kind: Confirm) -> String {
                 .active_run
                 .as_ref()
                 .map_or(Mode::Run, |r| r.request.mode);
+            let (title, keep, stop) = match mode {
+                Mode::Plan => ("Cancel preview?", "Keep previewing", "Cancel preview"),
+                Mode::Instant => (
+                    "Cancel instant profile?",
+                    "Keep generating",
+                    "Cancel generation",
+                ),
+                Mode::Run => ("Stop the optimizer?", "Keep running", "Stop run"),
+            };
             d.text(stop_message(mode, false));
-            buttons(d, "Keep running", "Stop run", true);
-            "Stop the optimizer?".into()
+            buttons(d, keep, stop, true);
+            title.into()
         }
         Confirm::StopAndClose => {
             let dirty = app.settings_dirty();
             let title = if let Some(run) = &app.active_run {
                 d.text(stop_message(run.request.mode, true));
-                "A run is in progress"
+                match run.request.mode {
+                    Mode::Plan => "A preview is in progress",
+                    Mode::Instant => "An instant profile is in progress",
+                    Mode::Run => "A run is in progress",
+                }
             } else {
                 d.text("Closing stops the profile check.");
                 "A profile check is in progress"

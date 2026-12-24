@@ -93,17 +93,18 @@ class VerifyTests(unittest.TestCase):
         self.assertEqual(result["worst_tps"], 2)
 
     def test_answer_checks_keep_failures_separate_and_do_not_expose_text(self):
-        def answer(text):
-            return {"choices": [{"message": {"content": text}, "finish_reason": "stop"}],
+        def answer(text, finish="stop"):
+            return {"choices": [{"message": {"content": text}, "finish_reason": finish}],
                     "usage": {"prompt_tokens": 7898}}
         replies = [answer('{"bin":42,"zone":"east"}'), RuntimeError("private"),
-                   answer("private"), answer("37"), answer("Mira"), answer("30"), answer("lime 27"),
+                   answer("unexpected"), answer("37"), answer("Mira"), answer("30"), answer("lime 27"),
                    answer("121"), answer("RED BLUE")]
         with (patch.object(checks, "_post", side_effect=replies),
               patch.object(checks, "_retrieval", return_value="private")):
             results = checks.quality_checks(1, "model", 8192, verify._image_prompt())
         self.assertEqual([r["status"] for r in results], ["passed", "unavailable", "failed"] + ["passed"] * 6)
         self.assertNotIn("private", json.dumps(results))
+        self.assertEqual(results[2]["reply"], "unexpected")
         call = dict(name="lookup_bin", arguments='{"zone":"east","bin":42}')
         msg = dict(tool_calls=[dict(function=call)])
         self.assertTrue(checks._evaluate("Tool arguments", msg))
@@ -111,6 +112,39 @@ class VerifyTests(unittest.TestCase):
         self.assertFalse(checks._evaluate("Tool arguments", msg))
         self.assertFalse(checks._evaluate("Image colors", {"content": "blue red"}))
         self.assertFalse(checks._evaluate("Structured output", {"content": '{"bin":42.0,"zone":"east"}'}))
+
+    def test_right_answer_with_explanation_is_separate_and_not_a_review_failure(self):
+        def answer(text, finish="stop"):
+            return {"choices": [{"message": {"content": text}, "finish_reason": finish}],
+                    "usage": {"prompt_tokens": 7898}}
+        replies = [answer('{"bin":42,"zone":"east"}'),
+                   {"choices": [{"message": {"tool_calls": [{"function": {
+                       "name": "lookup_bin", "arguments": '{"bin":42,"zone":"east"}'}}]},
+                       "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 7898}},
+                   answer("734195"),
+                   answer("37 because 48 - 11 = 37."),
+                   answer("Mira arrived first because Luca arrived after Mira."),
+                   answer("30 because 0+1+4+9+16 = 30.", "length"),
+                   answer("lime 27 (18 plus nine)."),
+                   answer("121"),
+                   answer("red blue, left then right.")]
+        with (patch.object(checks, "_post", side_effect=replies),
+              patch.object(checks, "_retrieval", return_value="cobalt crate")):
+            results = checks.quality_checks(1, "model", 8192, verify._image_prompt())
+        by_name = {r["name"]: r for r in results}
+        self.assertTrue(all(r["status"] == "passed" for r in results))
+        self.assertEqual(by_name["Arithmetic"]["reason"], "Right answer with extra text")
+        self.assertTrue(by_name["Arithmetic"]["extra_text"])
+        self.assertEqual(by_name["Ordering"]["reason"], "Right answer with extra text")
+        self.assertEqual(by_name["Code reading"]["reason"],
+                         "Right answer with extra text; cut off at the token limit")
+        self.assertIn("because", by_name["Code reading"]["reply"])
+        self.assertTrue(by_name["Conversation update"]["extra_text"])
+        self.assertTrue(by_name["Image colors"]["extra_text"])
+        self.assertFalse(checks._leading_expected("Ordering", "The answer is Mira."))
+        self.assertFalse(checks._leading_expected("Code reading", "25 because 30? No."))
+        self.assertFalse(checks._leading_expected("Code reading", "300"))
+        self.assertTrue(checks._leading_expected("Code reading", "**30** because the sum is 30."))
 
     def check_profile(self, model, fail_image=False, extended=False):
         def measure(_port, _model, name, prompt, **kwargs):

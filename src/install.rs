@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -226,6 +227,78 @@ fn configure_command(_cmd: &mut Command) {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn collect_cublas_dirs(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut has_cublas = false;
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            subdirs.push(path);
+        } else if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                let lower = name.to_ascii_lowercase();
+                lower.starts_with("cublas") && lower.ends_with(".dll")
+            })
+        {
+            has_cublas = true;
+        }
+    }
+    if has_cublas {
+        out.push(dir.to_path_buf());
+    }
+    for subdir in subdirs {
+        collect_cublas_dirs(&subdir, depth - 1, out);
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn desktop_cuda_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut cursor = Some(root);
+    while let Some(base) = cursor {
+        let cuda = base.join("cuda");
+        if cuda.is_dir() {
+            collect_cublas_dirs(&cuda, 3, &mut dirs);
+            dirs.push(cuda);
+            break;
+        }
+        cursor = base.parent();
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+pub(crate) fn configure_command_for(_cmd: &mut Command, root: &Path) {
+    configure_command(_cmd);
+    #[cfg(windows)]
+    {
+        let dirs = desktop_cuda_dirs(root);
+        if !dirs.is_empty() {
+            let mut paths = dirs;
+            paths.extend(std::env::split_paths(
+                &std::env::var_os("PATH").unwrap_or_default(),
+            ));
+            if let Ok(joined) = std::env::join_paths(paths) {
+                _cmd.env("PATH", joined);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+    }
+}
+
 pub fn scan_metadata(
     report: &InstallReport,
     packs: &mut [crate::models::ModelPack],
@@ -235,7 +308,7 @@ pub fn scan_metadata(
         return Ok(Default::default());
     }
     let mut cmd = Command::new(&report.python);
-    configure_command(&mut cmd);
+    configure_command_for(&mut cmd, &report.root);
     let mut child = cmd
         .arg(crate::builtin_optimizer::script_path(&report.optimizer))
         .arg("--scan-metadata")
@@ -290,7 +363,7 @@ fn output_with_retry(cmd: &mut Command) -> std::io::Result<std::process::Output>
 fn run_quick(program: &Path, args: &[&str], cwd: &Path) -> Result<std::process::Output, String> {
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(cwd);
-    configure_command(&mut cmd);
+    configure_command_for(&mut cmd, cwd);
     output_with_retry(&mut cmd).map_err(|e| format!("Could not run {}: {e}", program.display()))
 }
 
@@ -817,7 +890,7 @@ pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
         let args = crate::builtin_optimizer::selftest_args(&script);
         let mut cmd = Command::new(&python_path);
         cmd.args(&args).current_dir(&root);
-        configure_command(&mut cmd);
+        configure_command_for(&mut cmd, &root);
         match output_with_retry(&mut cmd) {
             Ok(out) if out.status.success() => report.checks.push(CheckItem {
                 label: "Optimizer self-test".into(),
@@ -1388,6 +1461,26 @@ exit 2
         assert_eq!(
             failed_check(&report, "Device probe").status,
             CheckStatus::Warn
+        );
+    }
+
+    #[test]
+    fn desktop_cuda_directories_are_found_beside_engines() {
+        let temp = Temp::new("cuda");
+        let root = temp.path().join("Manager").join("engines").join("v1");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let cuda = temp
+            .path()
+            .join("Manager")
+            .join("cuda")
+            .join("13.0")
+            .join("bin");
+        fs::create_dir_all(&cuda).unwrap();
+        fs::write(cuda.join("cublas64_12.dll"), b"").unwrap();
+        let dirs = desktop_cuda_dirs(&root);
+        assert!(
+            dirs.iter().any(|path| crate::paths::same_path(path, &cuda)),
+            "missing cuBLAS directory in {dirs:?}"
         );
     }
 
