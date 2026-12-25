@@ -716,7 +716,7 @@ impl Doc {
     }
 
     /// Headline numbers side by side.
-    pub fn tiles(&mut self, items: &[(&str, String, u32)]) {
+    pub fn tiles(&mut self, items: &[(String, String, u32)]) {
         if items.is_empty() {
             return;
         }
@@ -733,7 +733,10 @@ impl Doc {
             for (slot, (label, value, hex)) in group.iter().enumerate() {
                 let left = (slot * (width + 1)) as u16;
                 let back = Style::default().bg(color(WELL));
-                for (row, text, style) in [(0, *label, bold(*hex)), (1, value.as_str(), bold(FG))] {
+                for (row, text, style) in [
+                    (0, label.as_str(), bold(*hex)),
+                    (1, value.as_str(), bold(FG)),
+                ] {
                     self.lines[top + row].push(Seg {
                         col: left,
                         text: " ".repeat(width),
