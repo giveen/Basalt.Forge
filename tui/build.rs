@@ -32,6 +32,7 @@ const ITEMS: &[(&str, &[&str])] = &[
             "result_has_anomalies",
             "speed_text",
             "speed_metrics",
+            "metric_tiles",
             "speed_comparison",
             "pick_title",
             "ResultActions",

@@ -60,11 +60,16 @@ class MeasurementCacheTests(unittest.TestCase):
         ):
             fit.return_value.ok = True
             fit.return_value.verdict = "fits"
+            fit.return_value.placements = [{"total_experts": 10, "host_experts": 0}]
+            fit.return_value.experts_on_gpu_share = 1.0
+            fit.return_value.host_ram_mib = 512
             self.assertFalse(run("first")[1]["recommendation"]["cached"])
             fit.return_value.verdict = "ram"
             _, second = run("second")
             self.assertTrue(second["recommendation"]["cached"])
             self.assertEqual(second["trials"][0]["fit_verdict"], "ram")
+            self.assertEqual(second["trials"][0]["fit_placements"][0]["host_experts"], 0)
+            self.assertEqual(second["trials"][0]["experts_on_gpu_share"], 1.0)
             bench.assert_called_once()
             fit.return_value.ok = False
             fit.return_value.why = "no free memory"

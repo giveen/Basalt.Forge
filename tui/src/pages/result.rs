@@ -34,26 +34,28 @@ fn mode_of(res: &ResultData) -> Mode {
         })
 }
 
-fn profile_note(trial: &Value, metric: &str) -> String {
+fn profile_note_with_depth(trial: &Value, metric: &str, depth: Option<u64>) -> String {
     let mut note = if metric == "agg_tps" {
         "Total includes the wait for first tokens across all streams. Per-stream decode starts after the first token, so it can be higher.".to_owned()
     } else {
         "Decode uses a short prompt. Speed can change at longer contexts.".to_owned()
     };
-    if metric != "agg_tps"
-        && rate_of(trial, "pp_tps") > 0.
-        && let Some(depth) = trial["pp_by_depth"].as_object().and_then(|depths| {
-            depths
-                .iter()
-                .filter(|(_, v)| v.as_f64() == trial["pp_tps"].as_f64())
-                .filter_map(|(k, _)| k.parse::<u64>().ok())
-                .max()
-        })
-    {
-        note.push_str(&format!(
-            " Prefill was measured at {} tokens.",
-            grouped_number(depth)
-        ));
+    if metric != "agg_tps" && rate_of(trial, "pp_tps") > 0. {
+        let depth = depth.or_else(|| {
+            trial["pp_by_depth"].as_object().and_then(|depths| {
+                depths
+                    .iter()
+                    .filter(|(_, v)| v.as_f64() == trial["pp_tps"].as_f64())
+                    .filter_map(|(k, _)| k.parse::<u64>().ok())
+                    .min_by_key(|&depth| (depth != 16384, depth))
+            })
+        });
+        if let Some(depth) = depth {
+            note.push_str(&format!(
+                " Prefill was measured at {} tokens.",
+                grouped_number(depth)
+            ));
+        }
     }
     if let Some(ttft) = ttft_ms_of(trial) {
         let wait = if ttft >= 1000.0 {
@@ -879,32 +881,36 @@ fn summary(
             }
             d.styled(&format!("{line} · {source}"), ui::fg(ui::GREEN));
             d.gap();
-            let tiles: Vec<(&str, String, u32)> = speed_metrics(trial, metric)
+            let tiles: Vec<(String, String, u32)> = metric_tiles(trial, metric, info.as_ref())
                 .into_iter()
                 .enumerate()
                 .map(|(i, (name, value))| (name, value, if i == 0 { ui::ACCENT } else { ui::GREEN }))
                 .collect();
             d.tiles(&tiles);
             d.gap();
+            let depth = info.as_ref().and_then(|info| info.metric_depth);
             if compact {
                 let settings: Vec<String> = ["kv", "spec", "max_context"]
                     .into_iter()
                     .filter_map(|k| trial["config"].get(k).map(|v| setting(k, Some(v))))
                     .collect();
                 d.text(&settings.join(" · "));
-                d.muted(&profile_note(trial, metric));
+                d.muted(&profile_note_with_depth(trial, metric, depth));
             } else {
                 if let Some(comparison) = speed_comparison(trial, trials, metric) {
                     d.styled(&comparison, ui::fg(ui::FG));
                 }
                 d.text(&config_brief(trial));
-                d.muted(&profile_note(trial, metric));
+                d.muted(&profile_note_with_depth(trial, metric, depth));
             }
         }
         if compact && saved {
             if let Some(info) = &info {
                 d.gap();
                 d.styled(info.reason, ui::fg(ui::FG));
+                if let Some(note) = info.close_note {
+                    d.muted(note);
+                }
                 if !info.anomalies.is_empty() {
                     d.warn("Review measurement warnings in Performance.");
                 }
@@ -935,6 +941,9 @@ fn summary(
             d.gap();
             d.styled(reason.trim(), ui::fg(ui::FG));
             d.text(&limits);
+            if let Some(note) = info.close_note {
+                d.muted(note);
+            }
             if !info.anomalies.is_empty() {
                 d.styled("What lowered confidence", ui::bold(ui::AMBER));
                 let advice = if info.anomalies.iter().any(|s| s.contains("Prefill")) {
@@ -1680,4 +1689,45 @@ fn instant(app: &App, res: &ResultData, folder: &str, d: &mut Doc) {
             }
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn selected_metric_tiles_use_workload_label_and_prefill_depth() {
+        let info = Recommendation {
+            reason: "Fastest prefill",
+            confidence: "High",
+            anomalies: Vec::new(),
+            cached: false,
+            resident_context: None,
+            memory_note: None,
+            startup_context: None,
+            selected_context: 65536,
+            metric_key: Some("pp_tps"),
+            metric_label: Some("Prefill @ 65,536 tokens"),
+            metric_text: Some("26,636.1 t/s"),
+            metric_depth: Some(65536),
+            close_note: Some("Close finish: both profiles measured consistently."),
+        };
+        let trial = json!({
+            "tg_tps": 771.0,
+            "pp_tps": 26983.8,
+            "pp_by_depth": {"16384": 26983.8, "65536": 26636.1}
+        });
+        assert_eq!(
+            metric_tiles(&trial, "tg_tps", Some(&info)),
+            vec![
+                ("Prefill @ 65,536 tokens".into(), "26,636.1 t/s".into()),
+                ("Decode".into(), "771.0 t/s".into()),
+            ]
+        );
+        assert!(
+            profile_note_with_depth(&trial, "tg_tps", info.metric_depth)
+                .contains("Prefill was measured at 65,536 tokens.")
+        );
+    }
 }

@@ -348,6 +348,22 @@ def _quick_candidates(anchor, configs, probe, uc):
 CONTEXT_TOLERANCE_PCT = 3.0
 
 
+def _fit_record(fit_verdict) -> dict[str, Any]:
+    record: dict[str, Any] = {}
+    placements = getattr(fit_verdict, "placements", None)
+    if isinstance(placements, (list, tuple)):
+        plans = [plan for plan in placements if isinstance(plan, dict)]
+        if plans:
+            record["fit_placements"] = plans
+    share = getattr(fit_verdict, "experts_on_gpu_share", None)
+    if isinstance(share, (int, float)) and not isinstance(share, bool):
+        record["experts_on_gpu_share"] = share
+    host = getattr(fit_verdict, "host_ram_mib", 0)
+    if isinstance(host, int) and not isinstance(host, bool) and host:
+        record["host_ram_mib"] = host
+    return record
+
+
 def _trial_spread_pct(trial):
     try:
         spread = float(trial.get("spread_pct") or 0)
@@ -1348,9 +1364,11 @@ def _execute(ap, a):
             print(retry_reason, file=sys.stderr, flush=True)
 
         fit_verdict = None
+        fit_fields: dict[str, Any] = {}
         if fit_cache is not None:
             fv = fit_cache.check(cfg)
             fit_verdict = fv.verdict
+            fit_fields = _fit_record(fv)
             diagnostics.event("fit", trial=existing["trial_id"] if reusable and fv.ok else tid,
                               config=diagnostics.settings(cfg), ok=fv.ok,
                               verdict=fv.verdict, free_vram_min_mib=fv.free_vram_min_mib,
@@ -1380,6 +1398,7 @@ def _execute(ap, a):
         if reusable:
             if fit_verdict is not None:
                 existing["fit_verdict"] = fit_verdict
+                existing.update(fit_fields)
                 if a.workload == "memory":
                     existing["headroom_mib"] = fv.free_vram_min_mib
             refresh_picks(uc)
@@ -1406,6 +1425,7 @@ def _execute(ap, a):
             rec["headroom_mib"] = fv.free_vram_min_mib
         if fit_verdict:
             rec["fit_verdict"] = fit_verdict
+            rec.update(fit_fields)
         if retry_reason:
             rec["retry_reason"] = retry_reason
         ledger.record_result(rec)
@@ -1566,7 +1586,10 @@ def _execute(ap, a):
             cfg_path = _publish_config(engine_bin, a.config_out or (out_dir / "basalt_config.json"),
                                        best["config"], resolved_model, probe, a.serve_port, publish_errors)
             if cfg_path:
-                recommendation = describe_selection(best, probe, baseline, reason)
+                recommendation = describe_selection(
+                    best, probe, baseline, reason,
+                    candidates=eligible, objective=uc_final.objective, workload=a.workload,
+                )
                 ceiling = (ceiling_info or {}).get("ceiling_ctx") or 0
                 if ceiling > best["context"] and ceiling_info.get("measured"):
                     recommendation["reason"] += (
@@ -1622,6 +1645,8 @@ def _execute(ap, a):
                 print(recommendation["reason"], "Confidence:", recommendation["confidence"])
                 if recommendation.get("memory_note"):
                     print(recommendation["memory_note"])
+                if recommendation.get("close_note"):
+                    print(recommendation["close_note"])
                 print(f"Saved config: {cfg_path}")
                 print(f"Saved report: {html_path}")
                 print(f"Start serving with:\n  {engine_bin} serve --config {cfg_path}")

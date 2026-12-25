@@ -466,6 +466,15 @@ struct Recommendation<'a> {
     memory_note: Option<&'a str>,
     startup_context: Option<u64>,
     selected_context: u64,
+    #[serde(borrow, default)]
+    metric_key: Option<&'a str>,
+    #[serde(borrow, default)]
+    metric_label: Option<&'a str>,
+    #[serde(borrow, default)]
+    metric_text: Option<&'a str>,
+    metric_depth: Option<u64>,
+    #[serde(borrow, default)]
+    close_note: Option<&'a str>,
 }
 
 fn recommendation(res: &crate::artifacts::ResultData) -> Option<Recommendation<'_>> {
@@ -593,26 +602,72 @@ fn speed_metrics(trial: &Value, metric: &str) -> [(&'static str, String); 2] {
     }
 }
 
-fn profile_note(trial: &Value, metric: &str) -> String {
+fn metric_tiles(
+    trial: &Value,
+    metric: &str,
+    info: Option<&Recommendation<'_>>,
+) -> Vec<(String, String)> {
+    let base = speed_metrics(trial, metric);
+    let Some(info) = info else {
+        return base
+            .into_iter()
+            .map(|(name, speed)| (name.to_owned(), speed))
+            .collect();
+    };
+    let Some(label) = info.metric_label.filter(|label| !label.is_empty()) else {
+        return base
+            .into_iter()
+            .map(|(name, speed)| (name.to_owned(), speed))
+            .collect();
+    };
+    let Some(text) = info.metric_text.filter(|text| !text.is_empty()) else {
+        return base
+            .into_iter()
+            .map(|(name, speed)| (name.to_owned(), speed))
+            .collect();
+    };
+    let mut tiles = vec![(label.to_owned(), text.to_owned())];
+    let secondary = if metric == "agg_tps" {
+        if info.metric_key == Some("agg_tps") {
+            base.get(1).or_else(|| base.first())
+        } else {
+            base.first()
+        }
+    } else if info.metric_key == Some("tg_tps") {
+        base.get(1).or_else(|| base.first())
+    } else {
+        base.first()
+    };
+    if let Some((name, speed)) = secondary
+        && *name != label
+    {
+        tiles.push(((*name).to_owned(), speed.clone()));
+    }
+    tiles
+}
+
+fn profile_note_with_depth(trial: &Value, metric: &str, depth: Option<u64>) -> String {
     let mut note = if metric == "agg_tps" {
         "Total includes the wait for first tokens across all streams. Per-stream decode starts after the first token, so it can be higher.".to_owned()
     } else {
         "Decode uses a short prompt. Speed can change at longer contexts.".to_owned()
     };
-    if metric != "agg_tps"
-        && rate_of(trial, "pp_tps") > 0.
-        && let Some(depth) = trial["pp_by_depth"].as_object().and_then(|depths| {
-            depths
-                .iter()
-                .filter(|(_, v)| v.as_f64() == trial["pp_tps"].as_f64())
-                .filter_map(|(k, _)| k.parse::<u64>().ok())
-                .min_by_key(|&depth| (depth != 16384, depth))
-        })
-    {
-        note.push_str(&format!(
-            " Prefill was measured at {} tokens.",
-            grouped_number(depth)
-        ));
+    if metric != "agg_tps" && rate_of(trial, "pp_tps") > 0. {
+        let depth = depth.or_else(|| {
+            trial["pp_by_depth"].as_object().and_then(|depths| {
+                depths
+                    .iter()
+                    .filter(|(_, v)| v.as_f64() == trial["pp_tps"].as_f64())
+                    .filter_map(|(k, _)| k.parse::<u64>().ok())
+                    .min_by_key(|&depth| (depth != 16384, depth))
+            })
+        });
+        if let Some(depth) = depth {
+            note.push_str(&format!(
+                " Prefill was measured at {} tokens.",
+                grouped_number(depth)
+            ));
+        }
     }
     if let Some(ttft) = ttft_ms_of(trial) {
         let wait = if ttft >= 1000.0 {
@@ -674,9 +729,9 @@ fn lossy_config_note(config: &Value) -> Option<String> {
     Some(note)
 }
 
-fn speed_tiles(trial: &Value, metric: &str) -> Div {
+fn speed_tiles(trial: &Value, metric: &str, info: Option<&Recommendation<'_>>) -> Div {
     row().w_full().gap(px(10.)).children(
-        speed_metrics(trial, metric)
+        metric_tiles(trial, metric, info)
             .into_iter()
             .zip([ACCENT, GREEN])
             .map(|((name, rate), color)| {
@@ -1071,7 +1126,8 @@ fn profile_summary(
         };
         card = card
             .child(badges.child(label(source, 12., MUTED)))
-            .child(speed_tiles(trial, metric));
+            .child(speed_tiles(trial, metric, info.as_ref()));
+        let depth = info.as_ref().and_then(|info| info.metric_depth);
         if compact {
             let settings = ["kv", "spec", "max_context"]
                 .into_iter()
@@ -1080,19 +1136,22 @@ fn profile_summary(
                 .join(" · ");
             card = card
                 .child(label(settings, 13., SOFT))
-                .child(label(profile_note(trial, metric), 12., MUTED).w_full());
+                .child(label(profile_note_with_depth(trial, metric, depth), 12., MUTED).w_full());
         } else {
             card = card
                 .when_some(speed_comparison(trial, trials, metric), |d, comparison| {
                     d.child(label(comparison, 13., FG))
                 })
                 .child(label(config_brief(trial), 13., SOFT).w_full())
-                .child(label(profile_note(trial, metric), 12., MUTED).w_full());
+                .child(label(profile_note_with_depth(trial, metric, depth), 12., MUTED).w_full());
         }
     }
     if compact && saved {
         if let Some(info) = info {
             card = card.child(label(info.reason.to_owned(), 13., FG).w_full());
+            if let Some(note) = info.close_note {
+                card = card.child(label(note.to_owned(), 12., MUTED).w_full());
+            }
             if !info.anomalies.is_empty() {
                 card = card.child(label(
                     "Review measurement warnings in Performance.",
@@ -1137,6 +1196,7 @@ fn profile_summary(
         }
         card = card.child(label(reason, 13., FG).w_full())
         .when(!limits.is_empty(), |d| d.child(label(limits, 12., SOFT).w_full()))
+        .when_some(info.close_note, |d, note| d.child(label(note.to_owned(), 12., MUTED).w_full()))
         .when_some(info.memory_note, |d, note| d.child(label(memory_label(note, &res.outcome["gpu_labels"]), 12., MUTED).w_full()))
         .when(!info.anomalies.is_empty(), |d| {
             d.child(label("What lowered confidence", 13., AMBER).font_family("BasaltMedium"))
@@ -3267,7 +3327,7 @@ mod tests {
     #[test]
     fn profile_notes_explain_total_speed_and_first_token_wait() {
         let trial = json!({"agg_tps":34.1,"tg_tps":60.3,"ttft_ms":13000.0});
-        let note = super::profile_note(&trial, "agg_tps");
+        let note = super::profile_note_with_depth(&trial, "agg_tps", None);
         assert!(note.contains("Total includes the wait for first tokens"));
         assert!(note.contains("First token wait: 13.0 s."));
     }
@@ -3765,7 +3825,12 @@ mod tests {
             "cached": true,
             "resident_context": null,
             "startup_context": 65536,
-            "selected_context": 32768
+            "selected_context": 32768,
+            "metric_key": "pp_tps",
+            "metric_label": "Prefill @ 32,768 tokens",
+            "metric_text": "26,636.1 t/s",
+            "metric_depth": 32768,
+            "close_note": "Close finish: both profiles measured consistently."
         }});
         res.outcome = json!({"recommendation": {}});
         let info = recommendation(&res).unwrap();
@@ -3776,6 +3841,9 @@ mod tests {
         assert_eq!(context_value(info.resident_context), "Not measured");
         assert_eq!(context_value(info.startup_context), "65,536 tokens");
         assert_eq!(info.selected_context, 32768);
+        assert_eq!(info.metric_key, Some("pp_tps"));
+        assert_eq!(info.metric_depth, Some(32768));
+        assert!(info.close_note.unwrap().starts_with("Close finish"));
         assert_eq!(
             super::context_details(&info, Some(32768)),
             "Startup estimate 65,536 tokens"
@@ -3791,5 +3859,55 @@ mod tests {
         res.outcome = res.summary.clone();
         res.outcome["recommendation"]["cached"] = json!(false);
         assert!(!recommendation(&res).unwrap().cached);
+    }
+
+    #[test]
+    fn selected_metric_tiles_lead_with_workload_metric_and_prefill_depth() {
+        let info = super::Recommendation {
+            reason: "Fastest prefill",
+            confidence: "High",
+            anomalies: Vec::new(),
+            cached: false,
+            resident_context: None,
+            memory_note: None,
+            startup_context: None,
+            selected_context: 65536,
+            metric_key: Some("pp_tps"),
+            metric_label: Some("Prefill @ 65,536 tokens"),
+            metric_text: Some("26,636.1 t/s"),
+            metric_depth: Some(65536),
+            close_note: None,
+        };
+        let trial = json!({
+            "tg_tps": 771.0,
+            "pp_tps": 26983.8,
+            "pp_by_depth": {"16384": 26983.8, "65536": 26636.1}
+        });
+        assert_eq!(
+            super::metric_tiles(&trial, "tg_tps", Some(&info)),
+            vec![
+                ("Prefill @ 65,536 tokens".into(), "26,636.1 t/s".into()),
+                ("Decode".into(), "771.0 t/s".into()),
+            ]
+        );
+        assert!(
+            super::profile_note_with_depth(&trial, "tg_tps", info.metric_depth)
+                .contains("Prefill was measured at 65,536 tokens.")
+        );
+        let info = super::Recommendation {
+            metric_key: Some("followup_ms"),
+            metric_label: Some("Median follow-up"),
+            metric_text: Some("558.6 ms"),
+            metric_depth: None,
+            ..info
+        };
+        let trial = json!({"tg_tps": 90.0, "agg_tps": 646.14});
+        assert_eq!(
+            super::metric_tiles(&trial, "agg_tps", Some(&info)),
+            vec![
+                ("Median follow-up".into(), "558.6 ms".into()),
+                ("Total throughput".into(), "646.1 t/s".into()),
+            ]
+        );
     }
 }

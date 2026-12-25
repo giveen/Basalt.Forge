@@ -658,6 +658,35 @@ class QuickComparisonTests(unittest.TestCase):
         self.assertEqual(result["confidence"], "Low")
         self.assertEqual(result["anomalies"], ["Prefill varied"])
 
+    def test_gpu_resident_placement_is_not_reported_as_system_ram(self):
+        best = dict(
+            trial_id="t001", config={"kv": "int8", "gpu_topology": "single"},
+            context=65536, ram_experts_mib=32868, spill_bytes=0,
+            fit_placements=[{"total_experts": 10240, "host_experts": 0,
+                             "cards": [{"expert_slots": 10240}]}],
+        )
+        result = cli.describe_selection(best, make_probe(), BaselineSummary("model", 0), "")
+        note = result["memory_note"]
+        self.assertIn("Estimated GPU capacity: 10,240 of 10,240 experts.", note)
+        self.assertIn("Expert RAM allocation: 32.1 GiB.", note)
+        self.assertNotIn("placed 32.1 GiB", note)
+        self.assertNotIn("Memory bandwidth", note)
+        best["fit_placements"][0]["host_experts"] = 1024
+        result = cli.describe_selection(best, make_probe(), BaselineSummary("model", 0), "")
+        note = result["memory_note"]
+        self.assertIn("Estimated GPU capacity: 9,216 of 10,240 experts.", note)
+        self.assertIn("1,024 experts use system RAM at startup.", note)
+        self.assertIn("Memory bandwidth", note)
+
+    def test_fit_record_keeps_placement_for_result_notes(self):
+        record = cli._fit_record(FitVerdict(
+            ok=True, verdict="fits", placements=({"total_experts": 10240, "host_experts": 0},),
+            experts_on_gpu_share=1.0, host_ram_mib=512,
+        ))
+        self.assertEqual(record["fit_placements"][0]["total_experts"], 10240)
+        self.assertEqual(record["experts_on_gpu_share"], 1.0)
+        self.assertEqual(record["host_ram_mib"], 512)
+
     def test_replay_recorded_quick_placements_and_targets(self):
         # Sanitized subset of actual probe, baseline and summary JSON at 62b8f75.
         data = json.loads((Path(__file__).parent / "fixtures/quick_auto_62b8f75.json").read_text())
@@ -1435,6 +1464,55 @@ class QuickComparisonTests(unittest.TestCase):
         slow["service"]["failed"] = 1
         self.assertIs(cli.workload_pick([fast, slow], "agg_tps", "service", fast)[0], fast)
 
+    def test_selected_metric_reports_prefill_depth_and_followup_latency(self):
+        prefill = dict(
+            trial("t004", tg=771.0, pp=26983.8, ctx=65536, config={"kv": "int8", "max_context": 65536}),
+            pp_by_depth={"16384": 26983.8, "32768": 26800.0, "65536": 26636.1},
+            use_case="max-context", fixtures="conv,struct",
+        )
+        result = cli.describe_selection(
+            prefill, make_probe(), BaselineSummary("model", 0), "",
+            candidates=[prefill], objective="tg_tps", workload="prefill",
+        )
+        self.assertEqual(result["metric_label"], "Prefill @ 65,536 tokens")
+        self.assertEqual(result["metric_text"], "26,636.1 t/s")
+        self.assertEqual(result["metric_depth"], 65536)
+        followup = dict(
+            trial("t010", tg=90.0, pp=0.0, ctx=16384, config={"kv": "int8"}),
+            agg_tps=646.14, ttft_ms=736.1,
+            service={"followup_ms": 558.6, "followup_cache_pct": 75.0, "goodput_rps": 1.0,
+                     "failed": 0, "unstarted": 0, "within_targets": 4, "attempted": 4,
+                     "median_latency_ms": 700.0},
+            use_case="agents", fixtures="conversation",
+        )
+        result = cli.describe_selection(
+            followup, make_probe(), BaselineSummary("model", 0), "",
+            candidates=[followup], objective="agg_tps", workload="followup",
+        )
+        self.assertEqual(result["metric_label"], "Median follow-up")
+        self.assertEqual(result["metric_text"], "558.6 ms")
+
+    def test_close_finish_note_uses_measured_spread_and_repeat_reversal(self):
+        best = dict(
+            trial("t004", tg=771.64, pp=0.0, ctx=1048576, config={"kv": "int8", "suffix_draft": 5}),
+            use_case="single", fixtures="conv,struct,prose", spread_pct=0.9,
+            valid_reps=3, repeat_tg_tps=771.71, first_tg_tps=771.5,
+        )
+        other = dict(
+            trial("t001", tg=771.11, pp=0.0, ctx=1048576, config={"kv": "int8", "suffix_draft": 3}),
+            use_case="single", fixtures="conv,struct,prose", spread_pct=0.8,
+            valid_reps=3, repeat_tg_tps=772.52, first_tg_tps=770.0,
+        )
+        result = cli.describe_selection(
+            best, make_probe(1048576), BaselineSummary("model", 0), "",
+            candidates=[best, other], objective="tg_tps",
+        )
+        self.assertEqual(result["confidence"], "High")
+        self.assertIn("Close finish", result["close_note"])
+        self.assertIn("Both profiles measured consistently", result["close_note"])
+        self.assertIn("variation between passes (0.9%)", result["close_note"])
+        self.assertIn("repeat medians reverse", result["close_note"])
+
     def test_gpu_repeat_must_win_in_both_orders(self):
         calls, doc = self.run_cli("--isolate", "gpu", rates=[100, 111, 104, 102])
         self.assertEqual(len(calls), 4)
@@ -2125,6 +2203,50 @@ basalt_preemptions_total 12
                                      BaselineSummary(model="Test", total_rows_for_model=0),
                                      rows, effects or [], metric_key=metric_key)
             return path.read_text(encoding="utf-8")
+
+    def test_html_report_leads_with_selected_prefill_and_followup_metrics(self):
+        prefill = dict(
+            trial("t004", tg=771.0, pp=26983.8, ctx=65536, config={"kv": "int8", "max_context": 65536}),
+            pp_by_depth={"16384": 26983.8, "32768": 26800.0, "65536": 26636.1},
+            use_case="max-context", fixtures="conv,struct",
+        )
+        rec = cli.describe_selection(
+            prefill, make_probe(), BaselineSummary("Test", 0), "",
+            candidates=[prefill], objective="tg_tps", workload="prefill",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.html"
+            write_html_report(
+                path, make_probe(), BaselineSummary("Test", 0), [prefill], [],
+                metric_key="tg_tps", recommendation=rec,
+                view=build_result_view([prefill], "tg_tps", rec, probe=make_probe()),
+            )
+            doc = path.read_text(encoding="utf-8")
+        self.assertIn("Prefill @ 65,536 tokens", doc)
+        self.assertIn("26,636.1 t/s", doc)
+        followup = dict(
+            trial("t010", tg=90.0, pp=0.0, ctx=16384, config={"kv": "int8"}),
+            agg_tps=646.14, ttft_ms=736.1,
+            service={"followup_ms": 558.6, "followup_cache_pct": 75.0, "goodput_rps": 1.0,
+                     "failed": 0, "unstarted": 0, "within_targets": 4, "attempted": 4,
+                     "median_latency_ms": 700.0},
+            use_case="agents", fixtures="conversation",
+        )
+        rec = cli.describe_selection(
+            followup, make_probe(), BaselineSummary("Test", 0), "",
+            candidates=[followup], objective="agg_tps", workload="followup",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.html"
+            write_html_report(
+                path, make_probe(), BaselineSummary("Test", 0), [followup], [],
+                metric_key="agg_tps", recommendation=rec,
+                view=build_result_view([followup], "agg_tps", rec, probe=make_probe()),
+            )
+            doc = path.read_text(encoding="utf-8")
+        self.assertIn("Median follow-up", doc)
+        self.assertIn("558.6 ms", doc)
+        self.assertIn("Total t/s", doc)
 
     def test_quick_report_omits_empty_analysis_and_unmeasured_aggregate(self):
         doc = self.render_report([trial("t1", pp=0, config={"kv": "int8"})], ram_mib=128700)

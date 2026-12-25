@@ -33,15 +33,191 @@ def _successful_trials(trials, metric_key):
 GPU_GAIN = 1.03
 
 
+def _number(value: Any) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return number if math.isfinite(number) else 0.0
+
+
+def _prefill_value(trial: dict[str, Any], depth: int) -> float:
+    depths = trial.get("pp_by_depth")
+    if not isinstance(depths, dict):
+        return 0.0
+    for key in (str(depth), depth):
+        if key in depths:
+            return _number(depths[key])
+    return 0.0
+
+
+def _prefill_depth(rows: list[dict[str, Any]]) -> int | None:
+    depth_sets = []
+    for row in rows:
+        depths = row.get("pp_by_depth")
+        if isinstance(depths, dict):
+            parsed = set()
+            for key in depths:
+                try:
+                    parsed.add(int(key))
+                except (TypeError, ValueError):
+                    pass
+            if parsed:
+                depth_sets.append(parsed)
+    if not depth_sets:
+        return None
+    common = set.intersection(*depth_sets)
+    return max(common) if common else None
+
+
+def _matching_prefill(trial: dict[str, Any]) -> tuple[int, float] | None:
+    """The prefill reading represented by pp_tps, preferring the 16K depth."""
+    depths = trial.get("pp_by_depth")
+    if not isinstance(depths, dict):
+        return None
+    rows = []
+    for key, raw_rate in depths.items():
+        try:
+            depth = int(key)
+        except (TypeError, ValueError):
+            continue
+        rate = _number(raw_rate)
+        if depth > 0 and rate > 0:
+            rows.append((depth, rate))
+    if not rows:
+        return None
+    pp = _number(trial.get("pp_tps"))
+    matches = [row for row in rows if pp > 0 and row[1] == pp]
+    if matches:
+        return min(matches, key=lambda row: (row[0] != 16384, row[0]))
+    return max(rows)
+
+
+def selected_metric(
+    trial: dict[str, Any],
+    objective: str = "tg_tps",
+    workload: str = "",
+    candidates: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """The measurement that selected this profile, formatted for result cards."""
+    def entry(key: str, label: str, text: str, value: float = 0.0,
+              depth: int | None = None) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "metric_key": key,
+            "metric_label": label,
+            "metric_text": text,
+            "metric_value": round(_number(value), 3),
+        }
+        if depth is not None:
+            result["metric_depth"] = int(depth)
+        return result
+
+    if workload == "prefill":
+        rows = candidates or [trial]
+        clean = [row for row in rows if isinstance(row, dict) and not row.get("anomalies")]
+        depth = _prefill_depth(clean or rows)
+        value = _prefill_value(trial, depth) if depth is not None else 0.0
+        if depth is None or value <= 0:
+            match = _matching_prefill(trial)
+            if match:
+                depth, value = match
+        if depth is not None and value > 0:
+            return entry("pp_tps", f"Prefill @ {int(depth):,} tokens", f"{value:,.1f} t/s", value, depth)
+    elif workload == "chat":
+        ttft = _number(trial.get("ttft_ms"))
+        if ttft > 0:
+            return entry("ttft_ms", "First token latency", f"{ttft:,.1f} ms", ttft)
+    elif workload == "followup":
+        service = trial.get("service")
+        followup = _number(service.get("followup_ms")) if isinstance(service, dict) else 0.0
+        if followup > 0:
+            return entry("followup_ms", "Median follow-up", f"{followup:,.1f} ms", followup)
+    elif workload == "service":
+        service = trial.get("service")
+        rate = _number(service.get("goodput_rps")) if isinstance(service, dict) else 0.0
+        if rate > 0:
+            return entry("service_goodput_rps", "Qualifying requests/s", f"{rate:.3f} req/s", rate)
+    elif workload == "quality":
+        answers = trial.get("answers")
+        if isinstance(answers, list) and answers:
+            passed = sum(1 for answer in answers if isinstance(answer, dict)
+                         and answer.get("status") == "passed")
+            return entry("quality_passed", "Answer checks", f"{passed} of {len(answers)} passed", passed)
+    elif workload == "memory":
+        headroom = trial.get("headroom_mib")
+        if headroom is not None and _number(headroom) >= 0:
+            return entry("headroom_mib", "GPU headroom", f"{int(_number(headroom)):,} MiB", headroom)
+    if objective == "agg_tps":
+        rate = _number(trial.get("agg_tps"))
+        if rate > 0:
+            return entry("agg_tps", "Total throughput", f"{rate:,.1f} t/s", rate)
+    rate = _number(trial.get("tg_tps"))
+    if rate > 0:
+        return entry("tg_tps", "Decode", f"{rate:,.1f} t/s", rate)
+    return {}
+
+
+def close_finish_note(best, candidates, metric_key):
+    """Explain a close finish when pass variation is larger than the winner's lead."""
+    if not candidates or best.get("anomalies"):
+        return ""
+    best_rate = _number(best.get(metric_key))
+    if best_rate <= 0:
+        return ""
+    peers = []
+    for trial in candidates:
+        if trial is best or not isinstance(trial, dict):
+            continue
+        if trial.get("status") != "OK" or trial.get("anomalies"):
+            continue
+        if _number(trial.get(metric_key)) <= 0:
+            continue
+        if int(trial.get("context") or 0) != int(best.get("context") or 0):
+            continue
+        if trial.get("use_case") != best.get("use_case") or trial.get("fixtures") != best.get("fixtures"):
+            continue
+        peers.append(trial)
+    if not peers:
+        return ""
+    other = max(peers, key=lambda trial: _number(trial.get(metric_key)))
+    other_rate = _number(other.get(metric_key))
+    gap_pct = abs(best_rate - other_rate) / max(best_rate, other_rate) * 100
+    spread_pct = max(_number(best.get("spread_pct")), _number(other.get("spread_pct")))
+    if spread_pct <= 0 or gap_pct > spread_pct + 1e-9:
+        return ""
+    note = (f"Close finish: {best.get('trial_id', 'saved')} measured {best_rate:,.2f} and "
+            f"{other.get('trial_id', 'runner-up')} measured {other_rate:,.2f} "
+            f"({gap_pct:.2f}% gap). Both profiles measured consistently; the gap is smaller than the "
+            f"variation between passes ({spread_pct:.1f}%).")
+    best_repeat = _number(best.get("repeat_tg_tps"))
+    other_repeat = _number(other.get("repeat_tg_tps"))
+    if best_repeat > 0 and other_repeat > 0 and ((best_rate > other_rate) != (best_repeat > other_repeat)):
+        note += " The repeat medians reverse that order."
+    return note
+
+
+def _fit_placement(best):
+    plans = best.get("fit_placements")
+    if not isinstance(plans, list):
+        return None
+    for plan in plans:
+        if not isinstance(plan, dict):
+            continue
+        total = plan.get("total_experts")
+        host = plan.get("host_experts")
+        if type(total) is int and total > 0 and type(host) is int and 0 <= host <= total:
+            return total, host
+    return None
+
+
 def workload_pick(eligible, metric, workload, fallback):
     """Rank eligible profiles after GPU placement and fit checks."""
     rows = [r for r in eligible if not r.get("anomalies")] or eligible
     if workload == "prefill" and rows:
-        common = set.intersection(*(set(row.get("pp_by_depth", {})) for row in rows))
-        if common:
-            depth = max(common, key=int)
-            best = max(rows, key=lambda r: (r["pp_by_depth"][depth], r[metric]))
-            return best, f"Fastest prefill at the largest shared depth of {int(depth):,} tokens."
+        depth = _prefill_depth(rows)
+        if depth is not None:
+            best = max(rows, key=lambda r: (_prefill_value(r, depth), _number(r.get(metric))))
+            return best, f"Fastest prefill at the largest shared depth of {depth:,} tokens."
     choices = []
     for row in rows:
         service = row.get("service", {})
@@ -377,11 +553,12 @@ def _reference_gap(trial):
     return note
 
 
-def describe_selection(best, probe, baseline, reason):
+def describe_selection(best, probe, baseline, reason, *, candidates=None, objective=None, workload=""):
     cfg = best["config"]
     limits = context_limits(probe, cfg)
     selected = best["context"]
     resident, startup = limits.get("fits"), limits.get("starts")
+    objective = objective or ("agg_tps" if best.get("use_case") in ("agents", "multi-user") else "tg_tps")
     plan = mode_plan(probe, cfg.get("gpu_topology", "single"))
     cards = (plan.get("memory") or {}).get("cards") or []
     readings = []
@@ -397,11 +574,23 @@ def describe_selection(best, probe, baseline, reason):
             memory_note += " Forge requests this estimate before applying Vision. Off, Dynamic and saved profiles use the same plan for the same GPU layout and KV format."
     issues = list(best.get("anomalies", []))
     placement = []
+    fit_placement = _fit_placement(best)
+    ram_gib = _number(best.get("ram_experts_mib")) / 1024
     if best.get("spill_bytes"):
         placement.append("Experts already use disk at startup. Disk speed and file caching can change the result.")
-    elif best.get("ram_experts_mib"):
-        placement.append(f"Basalt placed {best['ram_experts_mib'] / 1024:.1f} GiB of experts in system RAM at startup. "
-                      "Memory bandwidth and longer conversations can affect speed.")
+    elif fit_placement:
+        total, host = fit_placement
+        note = f"Estimated GPU capacity: {total - host:,} of {total:,} experts."
+        if ram_gib:
+            note += f" Expert RAM allocation: {ram_gib:.1f} GiB."
+        if host:
+            note += (f" {host:,} experts use system RAM at startup. "
+                     "Memory bandwidth and longer conversations can affect speed.")
+        elif resident is not None and selected > resident:
+            note += " The selected context may move experts into system RAM as it fills."
+        placement.append(note)
+    elif ram_gib:
+        placement.append(f"Basalt reported {ram_gib:.1f} GiB of expert RAM at startup.")
     elif resident == 0 and (plan.get("memory") or {}).get("verdict") == "ram":
         placement.append("Basalt expects experts to stream from system RAM even at short contexts. "
                       "Memory bandwidth and other workloads can affect speed.")
@@ -445,10 +634,18 @@ def describe_selection(best, probe, baseline, reason):
         reason += f" Context is per conversation ({selected:,} tokens). Concurrent requests share memory."
     spec = f" · spec={cfg['spec']}" if "spec" in cfg else ""
     vision = f" · Vision {cfg.get('vision', 'off')}" if probe.pack.has_vision or cfg.get("vision") else ""
-    return dict(reason=f"{best['trial_id']} · {topology} GPU · {cfg.get('kv', 'default')} KV{spec}{vision}. {reason}",
-                reference=best.get("reference"), trial_id=best["trial_id"],
-                confidence=confidence, anomalies=issues, cached=bool(best.get("cached")), memory_note=memory_note,
-                resident_context=resident, startup_context=startup, selected_context=selected)
+    metric = selected_metric(best, objective, workload, candidates)
+    close_note = (close_finish_note(best, candidates, objective)
+                  if candidates and workload not in ("prefill", "followup", "chat", "service", "quality", "memory")
+                  else "")
+    result = dict(reason=f"{best['trial_id']} · {topology} GPU · {cfg.get('kv', 'default')} KV{spec}{vision}. {reason}",
+                  reference=best.get("reference"), trial_id=best["trial_id"],
+                  confidence=confidence, anomalies=issues, cached=bool(best.get("cached")), memory_note=memory_note,
+                  resident_context=resident, startup_context=startup, selected_context=selected,
+                  **metric)
+    if close_note:
+        result["close_note"] = close_note
+    return result
 
 
 def format_terminal_report(
@@ -710,12 +907,36 @@ def write_html_report(
         r = recommendation
         selection = f"<h2>Saved profile · {html.escape(r['confidence'])} confidence</h2>"
         if selected:
-            rates = [("Total t/s", "agg_tps"), ("Per stream t/s", "tg_tps")] if show_aggregate else [("Decode t/s","tg_tps")]
-            rates += [("First token (ms)", "ttft_ms")] if selected.get("ttft_ms") else [("Prefill t/s", "pp_tps")]
-            stats = [(name, measurement(selected,key)) for name,key in rates]
+            stats = []
+            metric_key = r.get("metric_key")
+            if r.get("metric_label") and r.get("metric_text"):
+                stats.append((r["metric_label"], r["metric_text"]))
+            if show_aggregate:
+                if metric_key != "agg_tps":
+                    stats.append(("Total t/s", measurement(selected, "agg_tps")))
+                if metric_key != "tg_tps":
+                    stats.append(("Per stream t/s", measurement(selected, "tg_tps")))
+            else:
+                if metric_key != "tg_tps":
+                    stats.append(("Decode t/s", measurement(selected, "tg_tps")))
+                if selected.get("ttft_ms") and metric_key != "ttft_ms":
+                    stats.append(("First token (ms)", measurement(selected, "ttft_ms")))
+                elif metric_key != "pp_tps":
+                    prefill = _matching_prefill(selected)
+                    if prefill:
+                        depth, rate = prefill
+                        stats.append((f"Prefill @ {depth:,} tokens", f"{rate:,.1f}"))
+                    elif measurement(selected, "pp_tps") != "—":
+                        stats.append(("Prefill t/s", measurement(selected, "pp_tps")))
+            if not stats:
+                rates = [("Total t/s", "agg_tps"), ("Per stream t/s", "tg_tps")] if show_aggregate else [("Decode t/s","tg_tps")]
+                rates += [("First token (ms)", "ttft_ms")] if selected.get("ttft_ms") else [("Prefill t/s", "pp_tps")]
+                stats = [(name, measurement(selected, key)) for name, key in rates]
             stats.append(("Context (tokens)", f"{r['selected_context']:,}"))
             selection += '<div class="stats">' + "".join(f"<div>{name}<strong>{value}</strong></div>" for name,value in stats) + "</div>"
         selection += f"<p>{html.escape(r['reason'])}</p>"
+        if r.get("close_note"):
+            selection += f"<p>{html.escape(r['close_note'])}</p>"
         resident = r.get("resident_context")
         if resident == 0:
             selection += "<p>Experts stream from system memory or disk at every context length.</p>"
