@@ -1545,6 +1545,61 @@ class QuickComparisonTests(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertEqual(outcome["recommendation"]["trial_id"], "t001")
 
+    def test_retest_stock_failure_preserves_both_originals(self):
+        def measure(cfg, index, uc, **kwargs):
+            if index == 4:
+                return dict(status="OOM", tg_tps=0)
+            return dict(status="OK", tg_tps=[100, 102, 90, 103][index], context=8192,
+                        fixtures=uc.fixtures, valid_reps=3, pp_tps=100)
+        _, doc = self.run_cli(respond=measure)
+        self.assertEqual(doc["recommendation"]["trial_id"], "t004")
+        self.assertEqual(len({row["config_key"] for row in doc["trials"]}), 5)
+
+    def test_incomplete_stock_service_cannot_win(self):
+        def measure(cfg, index, uc, **kwargs):
+            return dict(status="OK", tg_tps=100, agg_tps=200, context=8192, valid_reps=3,
+                        fixtures=uc.fixtures, pp_tps=0, service=dict(failed=int(index == 0),
+                        within_targets=1, attempted=2, unstarted=0, goodput_rps=2 if index == 0 else 1,
+                        median_latency_ms=50))
+        _, doc = self.run_cli("--workload", "service", respond=measure)
+        self.assertNotEqual(doc["recommendation"]["trial_id"], "t001")
+
+    def test_resume_can_reuse_stock_in_last_slot(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cli.time, "time_ns", return_value=42):
+            self.run_cli("--out", tmp, "--community-dir", tmp, rates=[150, 100, 90])
+            calls, doc = self.run_cli("--resume", tmp, "--community-dir", tmp, "--max-runs", "1")
+            self.assertLessEqual(len(calls), 1)
+            self.assertEqual(doc["recommendation"]["trial_id"], "t001")
+
+    def test_server_resume_separates_python_environments(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cli.time, "time_ns", return_value=42):
+            options = ["--community-dir", tmp, "--use-case", "agents", "--max-runs", "3"]
+            def measure(cfg, index, uc, **kwargs):
+                return dict(status="OK", tg_tps=100, agg_tps=210 + 20 * index, prompt_target=4096,
+                            gen_tokens=128, valid_reps=3, fixtures=uc.fixtures, context=8192, pp_tps=0)
+            self.run_cli("--out", tmp, *options, respond=measure)
+            calls, _ = self.run_cli("--resume", tmp, *options, respond=measure)
+            self.assertFalse(calls)
+            with patch.object(cli.sys, "executable", "/another/venv/python"):
+                calls, doc = self.run_cli("--resume", tmp, *options, respond=measure)
+            self.assertEqual(len(calls), len(doc["trials"]))
+
+    def test_stock_preserves_multi_user_anchor_context(self):
+        def limit(probe, cfg, parallel, cap):
+            return 65536 if cfg.get("kv") else 32768
+        with patch.object(cli, "shared_context", side_effect=limit):
+            calls, _ = self.run_cli("--use-case", "multi-user", "--max-runs", "2")
+        self.assertEqual([cfg["max_context"] for cfg in calls], [65536, 65536])
+
+    def test_placement_loads_consume_retest_budget(self):
+        def pair(anchor, *_):
+            single = dict(anchor, gpu_topology="single", max_context=4096)
+            return single, [dict(single, gpu_topology="peer")], None
+        with patch.object(cli, "_quick_plan", side_effect=pair):
+            calls, doc = self.run_cli("--max-runs", "7", rates=[100, 101, 110, 100, 101, 101, 100])
+        self.assertEqual(len(calls), 7)
+        self.assertFalse(doc["trials"][2]["gpu_confirmation"]["confirmed"])
+
     def test_all_goals_share_one_run_budget(self):
         for limit in (1, 3, 4):
             with self.subTest(limit=limit):

@@ -817,7 +817,7 @@ def _untested_placement(probe, uc):
 
 def _engine_default(anchor, pins, args, probe):
     """Omit tuning flags while retaining hard constraints and workload size."""
-    if args.isolate or args.compare_config or args.max_runs == 1 or args.factor:
+    if args.isolate or args.compare_config or (args.max_runs == 1 and not args.resume) or args.factor:
         return None
     cfg = dict(pins, source="stock")
     for key in ("max_context", "max_running", *RESERVES):
@@ -854,6 +854,15 @@ def _workload_challenger(anchor, factors, levels, probe, uc, workload):
     return _kv_challenger(anchor, levels, probe, uc)
 
 
+def _completed(row, workload):
+    if row.get("status") != "OK":
+        return False
+    if workload in ("service", "followup"):
+        service = row.get("service") or {}
+        return service.get("failed") == 0 and service.get("unstarted") == 0
+    return True
+
+
 def _stock_gap(stock, candidate, uc, workload):
     """Positive means the challenger improves the actual workload objective."""
     if any(stock.get(k) != candidate.get(k) for k in ("context", "fixtures", "streams_total", "prompt_target")):
@@ -882,6 +891,10 @@ def _stock_gap(stock, candidate, uc, workload):
 
 
 def _stock_decision(stock, candidate, uc, workload, repeat):
+    if not _completed(stock, workload):
+        return candidate, "Basalt defaults did not complete the workload."
+    if not _completed(candidate, workload):
+        return stock, "The tuned profile did not complete the workload."
     gap = _stock_gap(stock, candidate, uc, workload)
     if gap is None or workload in ("memory", "quality"):
         return candidate, ""
@@ -892,7 +905,13 @@ def _stock_decision(stock, candidate, uc, workload, repeat):
         pair = repeat(candidate, stock)
         if pair:
             second, base = pair
-            check = _stock_gap(base, second, uc, workload) if all(r["status"] == "OK" for r in pair) else None
+            if not _completed(base, workload):
+                if _completed(second, workload):
+                    return second, "Basalt defaults failed the retest. Only the tuned profile completed it."
+                return None, "Neither profile completed the retest."
+            if not _completed(second, workload):
+                return base, "Only Basalt defaults completed the retest."
+            check = _stock_gap(base, second, uc, workload)
             if check and not any(r.get("anomalies") for r in pair):
                 if check[0] > check[1] and gain > 0:
                     return second, "A reverse-order retest confirmed the tuned profile."
@@ -1534,6 +1553,7 @@ def _execute(ap, a):
 
     def context_for(uc: Any) -> dict[str, Any]:
         return {
+            **({"server_python": sys.executable} if uc.driver == "server" else {}),
             "measurement_version": (4 if uc.driver == "server" and uc.name not in legacy_prompts
                                     else 3 if uc.name == "agents" and not legacy_agents else 2),
             **({"quality_version": quality_version} if a.workload == "quality" else {}),
@@ -1583,9 +1603,9 @@ def _execute(ap, a):
         )
 
     def execute_cfg(cfg: dict[str, Any], uc: Any, context: dict[str, Any], *,
-                    confirm=False, retry_key="", recheck=False) -> dict[str, Any]:
+                    confirm=False, retry_key="", recheck=False, reuse_only=False) -> dict[str, Any] | None:
         nonlocal trial_counter
-        if not (a.compare_config or a.isolate or retry_key):
+        if not (a.compare_config or a.isolate or retry_key or cfg.get("source") == "stock"):
             cfg = _size_context(cfg, probe, uc, a)
         if not retry_key or confirm:
             cfg = _apply_vision(cfg, probe, a)
@@ -1596,6 +1616,8 @@ def _execute(ap, a):
         existing = ledger.get(ckey)
         reusable = (not a.compare_config and not a.isolate and not confirm and existing is not None
                     and existing.get("status") == "OK" and not existing.get("anomalies"))
+        if reuse_only:
+            return existing if reusable else None
         tid = f"t{offset + trial_counter + 1:03d}"
         retrying = bool(confirm and (a.retry_flagged or a.retry_trial or recheck))
         res = None if reusable or confirm or a.compare_config or a.isolate else cache.get(ckey, uc)
@@ -1728,17 +1750,26 @@ def _execute(ap, a):
         if not controlled and other[uc.objective] <= base[uc.objective] * GPU_GAIN:
             return
         budget = a.max_runs - trial_counter if a.max_runs else None
-        evidence = _confirm_placement(base, other, uc, probe, measure, fit_cache, reps, budget, controlled)
+        def placement_load(cfg, goal, passes):
+            nonlocal trial_counter
+            trial_counter += 1
+            return measure(cfg, goal, passes)
+
+        evidence = _confirm_placement(base, other, uc, probe, placement_load, fit_cache, reps, budget, controlled)
         other["gpu_confirmation"] = evidence
         diagnostics.event("gpu_confirmation", **evidence)
         view = build_result_view(rows, uc.objective, use_case=uc.name, probe=probe)
         ledger.record_picks(uc.name, uc.objective, view["picks"])
 
     def finalize(uc_final, final_trials, effects_last, morris_last, ceiling_info, oob_final):
-        eligible, gpu_note = profile_candidates(final_trials, probe, uc_final.objective)
-        stock = next((t for t in eligible if t["config"].get("source") == "stock"), None)
-        if stock and len(eligible) > 1 and uc_final.name != "max-context" and a.workload not in ("memory", "quality"):
-            eligible = [t for t in eligible if t is not stock]
+        def candidates():
+            complete = [t for t in final_trials if _completed(t, a.workload)]
+            return profile_candidates(complete, probe, uc_final.objective)
+
+        eligible, gpu_note = candidates()
+        stock = next((t for t in reversed(eligible) if t["config"].get("source") == "stock"), None)
+        if stock and uc_final.name != "max-context" and a.workload not in ("memory", "quality"):
+            eligible = [t for t in eligible if t["config"].get("source") != "stock"] or [stock]
         picks = select_picks(eligible, metric_key=uc_final.objective)
         best = picks.get("balanced") or picks.get("fastest")
         reason = "Highest measured throughput among eligible profiles."
@@ -1815,18 +1846,22 @@ def _execute(ap, a):
                 if a.retry_flagged or a.retry_trial or (a.max_runs and trial_counter + 2 > a.max_runs):
                     return None
                 pair = []
+                # Preserve the original measurements if a paired reload is interrupted.
                 for prior in (tuned, default):
-                    row = execute_cfg(dict(prior["config"]), uc_final, context_for(uc_final),
-                                      confirm=True, recheck=True)
+                    context = dict(context_for(uc_final), repeat_of=prior["trial_id"])
+                    row = execute_cfg(dict(prior["config"]), uc_final, context, confirm=True, recheck=True)
                     pair.append(row)
                     all_trials.append(row)
                     final_trials.append(row)
-                    if _host_memory_failed([row]):
+                    if len(pair) == 1 and _host_memory_failed([row]):
                         return None
                 return pair
 
             best, note = _stock_decision(stock, best, uc_final, a.workload, repeat)
-            eligible, _ = profile_candidates(final_trials, probe, uc_final.objective)
+            eligible, gpu_note = candidates()
+            if best and best not in eligible:
+                best = next((t for t in reversed(eligible) if t["config"].get("source") == "stock"), None)
+                note = "Kept Basalt defaults because the repeat did not confirm GPU placement."
             if note:
                 reason = note
         if a.compare_config and best:
@@ -2051,10 +2086,10 @@ def _execute(ap, a):
             except ValueError as exc:
                 ap.error(str(exc))
         # Reserve the last available trial for the goal's anchor.
-        stock_cfg = None if a.max_runs == trial_counter + 1 else _engine_default(first, pins, a, probe)
+        stock_cfg = _engine_default(first, pins, a, probe)
         if previous and not any((t.get("config") or {}).get("source") == "stock" for t in previous):
             stock_cfg = None  # Preserve interrupted runs started with an older design.
-        stock_row = execute_cfg(stock_cfg, uc, context) if stock_cfg else None
+        stock_row = execute_cfg(stock_cfg, uc, context, reuse_only=a.max_runs == trial_counter + 1) if stock_cfg else None
         if stock_row:
             all_trials.append(stock_row)
             if _host_memory_failed([stock_row]):

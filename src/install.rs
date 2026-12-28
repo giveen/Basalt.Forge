@@ -1009,13 +1009,25 @@ pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
                     .flatten()
                     .filter(|check| check["status"] == "fail")
                     .collect();
-                let port_only = !failures.is_empty() && failures.iter().all(|c| c["id"] == "port");
+                let server_only = !failures.is_empty()
+                    && failures
+                        .iter()
+                        .all(|c| c["id"] == "port" || c["id"] == "python");
                 let messages = failures
                     .iter()
                     .filter_map(|c| c["message"].as_str().or_else(|| c["id"].as_str()))
                     .collect::<Vec<_>>()
                     .join(" · ");
-                let (status, detail) = if port_only {
+                let (status, detail) = if server_only
+                    && failures.iter().any(|c| c["id"] == "python")
+                {
+                    (
+                        CheckStatus::Warn,
+                        format!(
+                            "{summary} · {messages} · Fix Python before running server workloads."
+                        ),
+                    )
+                } else if server_only {
                     (
                         CheckStatus::Warn,
                         format!(
@@ -1350,6 +1362,23 @@ exit 2
         let mut doc = serde_json::json!({"ram":{"total_mib":129024,"available_mib":119808}});
         limit_ram(&mut doc, root, "0::/child");
         assert!(describe_doctor(&doc).contains("110 GiB RAM (90 GiB available)"));
+    }
+
+    #[test]
+    fn missing_server_dependencies_allow_benchmarks() {
+        let temp = Temp::new("server-python");
+        let root = fake_install(&temp, "install");
+        write_exec(
+            &root.join("bin/basalt"),
+            r#"#!/bin/sh
+if [ "$1" = --version ]; then echo v1; exit 0; fi
+echo '{"ok":false,"checks":[{"id":"python","status":"fail","message":"missing pypdf"}]}'
+exit 1
+"#,
+        );
+        let report = validate_install(&root, "");
+        assert!(report.valid);
+        assert!(report.warnings.join(" ").contains("missing pypdf"));
     }
 
     #[test]
