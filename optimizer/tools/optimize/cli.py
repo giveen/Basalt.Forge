@@ -1668,6 +1668,13 @@ def _execute(ap, a):
                     prior = None
                 print(json.dumps({**(prior if isinstance(prior, dict) else {}), "retry_unchanged": True}))
             return 0
+        # Check the whole selection before writing any replacement trial.
+        for row in targets:
+            saved = row["config"]
+            if normalize_trial(_apply_vision(dict(saved), probe, a), probe) != saved:
+                print(f"Cannot retry {row['trial_id']} with its original settings. Start a new run.",
+                      file=sys.stderr)
+                return 2
         # Targeted retries also republish clean results from the original run.
         for row in previous:
             if (row.get("use_case") in target_names and row.get("status") == "OK"

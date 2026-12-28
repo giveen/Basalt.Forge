@@ -345,6 +345,36 @@ class QuickComparisonTests(unittest.TestCase):
             cli.build_factor_space(*args, pins={"kv": "int8"})
         with self.assertRaises(ValueError):
             cli.build_factor_space(*args, factor_overrides={"kv": ["fp16"]})
+        with self.assertRaisesRegex(ValueError, "max_running"):
+            cli.build_factor_space(*args, pins={"max_running": 16})
+        with self.assertRaisesRegex(ValueError, "max_running"):
+            cli.build_factor_space(*args, factor_overrides={"max_running": [4, 16]})
+
+    def test_resident_experimental_pin_survives_recommendation(self):
+        machine = make_probe()
+        machine.gpu_plan["kv"]["experimental"] = ["int8"]
+        pins = {"kv": "int8", "kv_resident": 8192}
+        args = machine, BaselineSummary("", 0), USE_CASES["single"]
+        cli.build_factor_space(*args, pins=pins, include_experimental=True)
+        cfg = cli.recommend_instant_config(*args, pins=pins)
+        self.assertEqual((cfg["kv"], cfg["kv_resident"]), ("int8", 8192))
+
+    def test_incompatible_retry_preserves_original_ledger(self):
+        machine = make_probe()
+        machine.pack.arch = "qwen35"
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(cli, "probe_system", return_value=machine),
+              patch.object(cli, "run_bench_trial") as measure, contextlib.redirect_stderr(io.StringIO()) as err):
+            ledger = TrialLedger(tmp)
+            ledger.record_result(dict(trial_id="t001", config_key="old", status="OK", use_case="single",
+                                      anomalies=["unstable"], config={"kv": "nvfp4", "kv_resident": 8192}))
+            before = ledger.ledger_path.read_bytes()
+            code = cli.main(["test.basalt", "--json", "--run", "--quick", "--use-case", "single",
+                             "--no-fit-prune", "--community-dir", tmp, "--resume", tmp,
+                             "--retry-flagged", "--retry-trial", "t001"])
+            self.assertEqual(code, 2)
+            self.assertIn("Cannot retry t001", err.getvalue())
+            measure.assert_not_called()
+            self.assertEqual(ledger.ledger_path.read_bytes(), before)
 
     def test_qwen_dense_nvfp4_cannot_stream_kv(self):
         machine = make_probe()

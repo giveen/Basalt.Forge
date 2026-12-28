@@ -217,6 +217,8 @@ def _resident_supported(kv, probe: ProbeResult) -> bool:
 
 def normalize_trial(cfg: dict[str, Any], probe: ProbeResult) -> dict[str, Any]:
     """Keep trial identities consistent with the flags actually sent."""
+    if cfg.get("max_running") and not _flag_supported_for_arch("max-running", probe):
+        cfg = {key: value for key, value in cfg.items() if key != "max_running"}
     if cfg.get("kv_resident") and not _resident_supported(cfg.get("kv"), probe):
         cfg = dict(cfg, kv_resident=0)
     g_share = cfg.get("gpu_share")
@@ -508,6 +510,8 @@ def build_factor_space(
     footprint_names = {"kv", "max_context", "gpu_topology", "kv_resident", "max_running", "kv_pool", "ram_reserve_mib"}
 
     def _ensure_factor(name: str) -> Factor:
+        if name == "max_running" and not _flag_supported_for_arch("max-running", probe):
+            raise ValueError("max_running is unavailable for this model and Basalt build")
         if name in by_name:
             return by_name[name]
         if name not in KNOWN_FACTORS:
@@ -895,8 +899,12 @@ def recommend_instant_config(
     largest = get_largest_context(mode_plan(probe, topo))
     kv_levels = _filter_kv_levels(probe, min_kv, False, use_case_name=use_case.name, model_max=model_max)
     if pins.get("kv_resident"):
+        # Factor validation already checked explicit pins, including opt-in
+        # experimental formats. Only automatic choices use the default list.
+        if "kv" in pins:
+            kv_levels = [pins["kv"]]
         kv_levels = [k for k in kv_levels if _resident_supported(k, probe)]
-        if not kv_levels or ("kv" in pins and pins["kv"] not in kv_levels):
+        if not kv_levels:
             raise ValueError("kv_resident is unavailable for the selected model and KV format")
     kv = baseline.recommended_kv if baseline.recommended_kv in kv_levels else (kv_levels[0] if kv_levels else "fp16")
     if "kv" in pins:
@@ -925,9 +933,10 @@ def recommend_instant_config(
         "max_context": target_ctx,
     }
     if use_case.driver == "server":
-        cfg["max_running"] = parallel_override or use_case.parallel
-        if use_case.name == "multi-user":
-            cfg["max_context"] = shared_context(probe, cfg, cfg["max_running"], max_ctx_cap)
+        if _flag_supported_for_arch("max-running", probe):
+            cfg["max_running"] = parallel_override or use_case.parallel
+            if use_case.name == "multi-user":
+                cfg["max_context"] = shared_context(probe, cfg, cfg["max_running"], max_ctx_cap)
         if _flag_supported_for_arch("kv-pool", probe):
             cfg["kv_pool"] = "on"
         cfg["fit_max_tokens"] = True
