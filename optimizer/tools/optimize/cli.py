@@ -44,7 +44,7 @@ from .factors import (
     config_to_engine_flags,
     config_to_server_flags,
     memory_context,
-    normalize_gpu_share,
+    normalize_trial,
     prefer_direct,
     prefer_resident_kv,
     recommend_instant_config,
@@ -1123,15 +1123,15 @@ def _execute(ap, a):
             if reference:
                 oa_name = "Auto · native context first, second profile if below community target"
             preview_candidates = [anchor, *choices[:max(0, planned - 1)]]
-            preview_candidates = [normalize_gpu_share(_apply_vision(c, probe, a), probe)
+            preview_candidates = [normalize_trial(_apply_vision(c, probe, a), probe)
                                   for c in preview_candidates]
             anchor = preview_candidates[0]
         else:
-            anchor = normalize_gpu_share(_apply_vision(anchor, probe, a), probe)
+            anchor = normalize_trial(_apply_vision(anchor, probe, a), probe)
         # Show which levels the initial design actually uses. Extra columns
         # beyond the array's capacity stay fixed until a later refinement.
         design = preview_candidates or [
-            normalize_gpu_share(_size_context(c, probe, uc, a), probe) for c in cfgs]
+            normalize_trial(_size_context(c, probe, uc, a), probe) for c in cfgs]
         factor_plan = []
         for factor in factors:
             sampled = []
@@ -1329,7 +1329,7 @@ def _execute(ap, a):
             cfg = _size_context(cfg, probe, uc, a)
         if not retry_key or confirm:
             cfg = _apply_vision(cfg, probe, a)
-        cfg = normalize_gpu_share(cfg, probe)
+        cfg = normalize_trial(cfg, probe)
         ckey = retry_key or config_key({"config": cfg, "context": context})
         existing = ledger.get(ckey)
         reusable = (not a.compare_config and not a.isolate and not confirm and existing is not None

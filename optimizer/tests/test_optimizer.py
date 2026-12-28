@@ -277,6 +277,92 @@ class QuickComparisonTests(unittest.TestCase):
         self.assertEqual(cli.FitCache.footprint_flags_for(cfg, machine)[-2:], ["--ram-reserve-mib", "12000"])
         self.assertEqual(config_to_basalt_config(cfg, "/tmp/test.basalt", machine)["engine"]["ram-reserve-mib"], 12000)
 
+    def test_probe_counts_all_pack_parts(self):
+        from tools.model_file import ModelWriter, split_in_place
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "tiny.basalt")
+            writer = ModelWriter(path)
+            writer.add_bytes("meta", b'{"gguf_kv":{"general.architecture":"glm5-next"}}')
+            writer.add_bytes("dense", b"test")
+            writer.close()
+            parts = split_in_place(path, 3 << 20)
+            self.assertEqual(len(parts), 2)
+            pack = probe._probe_pack(Path(parts[0]))
+            self.assertEqual(pack.total_bytes, sum(Path(p).stat().st_size for p in parts))
+            self.assertEqual(pack.arch, "glm5next")
+            self.assertEqual(probe.scan_metadata(parts[0])["arch"], pack.arch)
+
+    def _probe_modes(self, arch, peer, split):
+        machine = make_probe()
+        machine.pack.expert_types = [192]
+        for gpu in machine.hardware.gpus:
+            gpu.arch = "12.0"
+
+        def plan(engine, model, args):
+            if "peer" in args:
+                return dict(peer)
+            if "split" in args:
+                return dict(split)
+            return {"arch": arch}
+
+        with (patch.object(probe, "_probe_hardware", return_value=machine.hardware),
+              patch.object(probe, "_run_cmd", return_value=(0, "", "")),
+              patch.object(probe, "_probe_pack", return_value=machine.pack),
+              patch.object(probe, "_run_gpu_plan", side_effect=plan)):
+            return probe.probe_system("a.basalt", "engine", "bench", "device", ".")
+
+    def test_stq_peer_needs_both_engine_support_and_a_working_plan(self):
+        peer = {"mode": "peer", "error": ""}
+        split = {"mode": "split", "memory": None, "memory_reason":
+                 "layer 0's experts are STQ/STQ: EXL3/STQ experts do not run in a layer split (use --gpu-mode peer instead)"}
+        current = self._probe_modes("qwen4exp", peer, split)
+        self.assertIn("peer", current.valid_modes)
+        self.assertNotIn("split", current.valid_modes)
+        old = self._probe_modes("qwen4exp", peer, {"mode": "split"})
+        self.assertNotIn("peer", old.valid_modes)
+        failed = self._probe_modes("qwen4exp", {"error": "unsupported card"}, split)
+        self.assertNotIn("peer", failed.valid_modes)
+        self.assertEqual(failed.mode_plans["peer"]["error"], "unsupported card")
+
+    def test_glm_fixed_storage_is_reported_but_never_sent(self):
+        machine = self._probe_modes("glm5next", {"mode": "peer"}, {"error": "unsupported"})
+        args = machine, BaselineSummary("", 0), USE_CASES["single"]
+        cfg = cli.recommend_instant_config(*args)
+        self.assertEqual(cfg["kv"], "f32")
+        self.assertNotIn("--kv", config_to_engine_flags(cfg, machine))
+        self.assertNotIn("kv", config_to_basalt_config(cfg, "a.basalt", machine)["models"][0])
+        for mode in ("--quick", "--full"):
+            with (self.subTest(mode=mode), patch.object(cli, "probe_system", return_value=machine),
+                  contextlib.redirect_stdout(io.StringIO()) as output):
+                cli.main(["test.basalt", "--json", "--plan-only", mode, "--use-case", "single",
+                          "--max-ctx", "4096", "--no-fit-prune"])
+                plan = json.loads(output.getvalue())
+                self.assertEqual(plan["anchor"]["kv"], "f32")
+                self.assertTrue(all(c["kv"] == "f32" for c in plan["candidates"]))
+                self.assertFalse(any(f["name"] == "kv_resident" for f in plan["factors"]))
+        with self.assertRaises(ValueError):
+            cli.build_factor_space(*args, pins={"kv": "int8"})
+        with self.assertRaises(ValueError):
+            cli.build_factor_space(*args, factor_overrides={"kv": ["fp16"]})
+
+    def test_qwen_dense_nvfp4_cannot_stream_kv(self):
+        machine = make_probe()
+        machine.pack.arch = "qwen35"
+        machine.gpu_plan["kv"]["supported"] = ["int8", "nvfp4"]
+        cfg = {"kv": "nvfp4", "kv_resident": 20480}
+        self.assertNotIn("--kv-resident", config_to_engine_flags(cfg, machine))
+        self.assertNotIn("kv-resident", config_to_basalt_config(cfg, "a.basalt", machine).get("engine", {}))
+        self.assertEqual(cli.normalize_trial(cfg, machine)["kv_resident"], 0)
+        with self.assertRaisesRegex(ValueError, "kv_resident"):
+            cli.build_factor_space(machine, BaselineSummary("", 0), USE_CASES["single"], pins=cfg)
+        instant = cli.recommend_instant_config(machine, BaselineSummary("", 0, recommended_kv="nvfp4"),
+                                               USE_CASES["single"], pins={"kv_resident": 8192})
+        self.assertEqual(instant["kv"], "int8")
+        self.assertIn("--kv-resident", config_to_engine_flags(dict(cfg, kv="int8"), machine))
+        machine.pack.arch = "qwen4exp"
+        self.assertIn("--kv-resident", config_to_engine_flags(cfg, machine))
+
     def test_mixed_quant_prefers_ud_filename_and_marks_unknown_mix(self):
         entries = [(16, 19, 17, 100), (22, 19, 17, 100)]
         self.assertEqual(probe._detect_quant(None, {}, Path("DeepSeek-UD-IQ1_M.basalt"), entries), "IQ1_M")
@@ -398,10 +484,10 @@ class QuickComparisonTests(unittest.TestCase):
             cli.build_factor_space(
                 machine, baseline, uc, factor_overrides={"gpu_topology": ["peer", "split"]},
                 pins={"gpu_topology": "peer", "gpu_share": "1,1,1"})
-        peer = cli.normalize_gpu_share(
+        peer = cli.normalize_trial(
             {"gpu_topology": "peer", "gpu_share": "1,1,1"}, machine)
         self.assertNotIn("gpu_share", peer)
-        split = cli.normalize_gpu_share(
+        split = cli.normalize_trial(
             {"gpu_topology": "split", "gpu_share": "1,1,1"}, machine)
         self.assertEqual(split["gpu_share"], "1,1,1")
 

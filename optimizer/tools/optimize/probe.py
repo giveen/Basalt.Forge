@@ -653,6 +653,10 @@ def _pack_labels(meta, kv):
                 tune=text(kv.get("general.finetune")))
 
 
+def _engine_arch(arch: str) -> str:
+    return "glm5next" if arch == "glm5-next" else arch
+
+
 def scan_metadata(path: str) -> dict | None:
     """Inspect the section index and bounded metadata only, without probing a GPU."""
     try:
@@ -663,7 +667,7 @@ def scan_metadata(path: str) -> dict | None:
         kv = meta.get("gguf_kv")
         if not isinstance(kv, dict):
             return None
-        return dict(has_vision=_has_vision(mf.names(), kv), arch=str(kv.get("general.architecture") or ""),
+        return dict(has_vision=_has_vision(mf.names(), kv), arch=_engine_arch(str(kv.get("general.architecture") or "")),
                     **_pack_labels(meta, kv))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, struct.error, OverflowError):
         return None
@@ -679,7 +683,7 @@ def _probe_pack(model_path: Path) -> PackInfo:
     kv = meta.get("gguf_kv") or {}
     info = PackInfo(path=str(model_path), **_pack_labels(meta, kv))
     arch = str(kv.get("general.architecture", ""))
-    info.arch = arch
+    info.arch = _engine_arch(arch)
     info.block_count = _kv_by_suffix(kv, arch, "block_count")
     info.expert_count = _kv_by_suffix(kv, arch, "expert_count")
     info.context_length = _kv_by_suffix(kv, arch, "context_length")
@@ -696,7 +700,7 @@ def _probe_pack(model_path: Path) -> PackInfo:
     layout_entries = list(_iter_expert_layout(mf))
     info.quant = _detect_quant(mf, meta, model_path, layout_entries=layout_entries)
     info.expert_types = sorted({tid for gu, down, up, _ in layout_entries for tid in (gu, down, up)})
-    info.total_bytes = model_path.stat().st_size
+    info.total_bytes = mf.total_bytes
     return info
 
 
@@ -723,15 +727,19 @@ def _is_exl3_or_stq_type(tid: int) -> bool:
     return False
 
 
-def _qwen4exp_mode_errors(pack: PackInfo) -> dict[str, str]:
+def _qwen4exp_mode_errors(pack: PackInfo, plans: dict[str, dict[str, Any]]) -> dict[str, str]:
     if pack.arch != "qwen4exp":
         return {}
     errors: dict[str, str] = {}
     if any(tid == 46 for tid in pack.expert_types):
         errors["split"] = "MXFP8 experts do not support layer split"
     if any(_is_exl3_or_stq_type(tid) for tid in pack.expert_types):
-        errors["peer"] = "EXL3/STQ experts run on one GPU only"
-        errors["split"] = "EXL3/STQ experts run on one GPU only"
+        # v0.11.0 can plan Peer but refuses it at load. Newer planners
+        # explicitly recommend Peer in the dry run for Split.
+        reason = str(plans.get("split", {}).get("memory_reason") or "")
+        if "EXL3/STQ" not in reason or "--gpu-mode peer" not in reason:
+            errors["peer"] = "This Basalt build did not confirm EXL3/STQ peer support"
+        errors["split"] = "EXL3/STQ experts do not support layer split"
     return errors
 
 
@@ -819,8 +827,11 @@ def probe_system(
     primary_plan = _run_gpu_plan(engine_bin, model_p, ["--gpu", str(profile.main_gpu)])
     if primary_plan.get("model"):
         pack.model = str(primary_plan["model"])
-    if primary_plan.get("arch") and not pack.arch:
-        pack.arch = str(primary_plan["arch"])
+    if primary_plan.get("arch") and not primary_plan.get("error"):
+        pack.arch = _engine_arch(str(primary_plan["arch"]))
+    if pack.arch == "glm5next":
+        # GLM's cache is always f32. Report the storage without sending --kv.
+        primary_plan["kv"] = {"default": "f32", "supported": ["f32"]}
 
     if pack.context_length <= 0:
         mj_ctx = _lookup_models_json_max_context(root_p, pack.model)
@@ -862,10 +873,10 @@ def probe_system(
         if pool_eligible:
             valid_modes.append("pool")
 
-    for mode, why in _qwen4exp_mode_errors(pack).items():
+    for mode, why in _qwen4exp_mode_errors(pack, mode_plans).items():
         if mode in valid_modes:
             valid_modes.remove(mode)
-        if mode in mode_plans:
+        if mode in mode_plans and not mode_plans[mode].get("error"):
             mode_plans[mode]["error"] = why
 
     # The default host total can exclude the entire n-gram table. Ask Basalt

@@ -118,6 +118,8 @@ class FitVerdict:
 
 
 def _flag_supported_for_arch(flag_name: str, probe: ProbeResult) -> bool:
+    if probe.pack.arch == "glm5next" and flag_name in ("kv", "kv-resident", "max-running"):
+        return False
     cli_flag = f"--{flag_name}"
     if probe.supported_flags and cli_flag not in probe.supported_flags:
         return False
@@ -207,8 +209,16 @@ def _vram_share_ratio(probe: ProbeResult, gpu_list: str) -> str:
     return ",".join(str(v // g) for v in vrams)
 
 
-def normalize_gpu_share(cfg: dict[str, Any], probe: ProbeResult) -> dict[str, Any]:
-    """Drop a share value that the active topology cannot send to the engine."""
+def _resident_supported(kv, probe: ProbeResult) -> bool:
+    return (kv not in ("k8v4", "k8v5")
+            and not (probe.pack.arch == "qwen35" and kv == "nvfp4")
+            and _flag_supported_for_arch("kv-resident", probe))
+
+
+def normalize_trial(cfg: dict[str, Any], probe: ProbeResult) -> dict[str, Any]:
+    """Keep trial identities consistent with the flags actually sent."""
+    if cfg.get("kv_resident") and not _resident_supported(cfg.get("kv"), probe):
+        cfg = dict(cfg, kv_resident=0)
     g_share = cfg.get("gpu_share")
     if g_share is None or str(g_share) == "auto":
         return cfg
@@ -322,7 +332,8 @@ def build_factor_space(
     # Two-level designs sample the default and its nearest neighbor.
     if len(kv_levels) > 2 and all(k in kv_levels for k in PREFERRED_KV):
         kv_levels = [*PREFERRED_KV, *(k for k in kv_levels if k not in PREFERRED_KV)]
-    if len(kv_levels) > 1 or kv_levels[0] in PREFERRED_KV or min_kv == "near-lossless":
+    if (probe.pack.arch == "glm5next" or len(kv_levels) > 1
+            or kv_levels[0] in PREFERRED_KV or min_kv == "near-lossless"):
         factors.append(Factor("kv", kv_levels, footprint_relevant=True, description="KV cache precision"))
 
     # 3. Context capacity
@@ -352,7 +363,8 @@ def build_factor_space(
         factors.append(Factor("max_context", grid, footprint_relevant=True, description="KV context capacity"))
 
     # 4. KV streaming (--kv-resident)
-    if _flag_supported_for_arch("kv-resident", probe) and (verdict == "ram" or prof.vram_tier in ("tight", "mid") or use_case.name == "max-context"):
+    if (any(_resident_supported(k, probe) for k in kv_levels)
+            and (verdict == "ram" or prof.vram_tier in ("tight", "mid") or use_case.name == "max-context")):
         if probe.pack.arch in ("qwen35", "qwen35moe"):
             factors.append(Factor("kv_resident", [0, 8192, 32768, 65536], footprint_relevant=True, description="KV cells kept in VRAM"))
         else:
@@ -508,6 +520,8 @@ def build_factor_space(
     for name, vals in overrides.items():
         if not vals:
             raise ValueError(f"factor {name!r} has no levels")
+        if name == "kv" and probe.pack.arch == "glm5next" and vals != ["f32"]:
+            raise ValueError("GLM-5.3-Flash uses fixed f32 KV storage")
         _ensure_factor(name).levels = list(vals)
     for name, val in pin_map.items():
         if name == "kv_pool" and val is True:
@@ -520,6 +534,15 @@ def build_factor_space(
         else:
             factor.levels = [val]
 
+    if "kv_resident" in by_name:
+        levels = by_name["kv"].levels if "kv" in by_name else kv_levels
+        compatible = [k for k in levels if _resident_supported(k, probe)]
+        if not compatible:
+            if pin_map.get("kv_resident") or any(overrides.get("kv_resident", [])):
+                raise ValueError("kv_resident is unavailable for the selected model and KV format")
+            factors.remove(by_name["kv_resident"])
+        elif pin_map.get("kv_resident") and "kv" in by_name:
+            by_name["kv"].levels = compatible
     if max_ctx_cap > 0 and any(int(v) > max_ctx_cap for v in by_name["max_context"].levels):
         raise ValueError("max_context exceeds --max-ctx")
     return factors
@@ -545,16 +568,15 @@ def config_to_engine_flags(cfg: dict[str, Any], probe: ProbeResult) -> list[str]
         flags.extend(["--gpu-share", g_share])
 
     kv = cfg.get("kv")
-    if kv:
+    if kv and _flag_supported_for_arch("kv", probe):
         flags.extend(["--kv", str(kv)])
 
     ctx = cfg.get("max_context")
     if ctx:
         flags.extend(["--max-context", str(int(ctx))])
 
-    # Constrained pair: k8v4 and k8v5 do not support --kv-resident
     kv_res = int(cfg.get("kv_resident", 0) or 0)
-    if kv_res > 0 and kv not in ("k8v4", "k8v5") and _flag_supported_for_arch("kv-resident", probe):
+    if kv_res > 0 and _resident_supported(kv, probe):
         flags.extend(["--kv-resident", str(kv_res)])
 
     if "spec" in cfg and _flag_supported_for_arch("spec", probe):
@@ -692,11 +714,11 @@ def config_to_basalt_config(cfg: dict[str, Any], model_path: str, probe: ProbeRe
     if topo in ("peer", "split") and g_share != "auto" and len(g_share.split(",")) == len(entry["gpu"].split(",")):
         entry["gpu-share"] = g_share
 
-    if cfg.get("kv"):
+    if cfg.get("kv") and _flag_supported_for_arch("kv", probe):
         entry["kv"] = str(cfg["kv"])
     if cfg.get("max_context"):
         entry["max-context"] = int(cfg["max_context"])
-    if cfg.get("max_running") and int(cfg["max_running"]) > 0:
+    if cfg.get("max_running") and int(cfg["max_running"]) > 0 and _flag_supported_for_arch("max-running", probe):
         entry["max-running"] = int(cfg["max_running"])
     kv_pool = cfg.get("kv_pool")
     if kv_pool is not None and kv_pool is not False and str(kv_pool).strip().lower() not in ("", "false", "off"):
@@ -756,7 +778,7 @@ def config_to_basalt_config(cfg: dict[str, Any], model_path: str, probe: ProbeRe
     engine_sec: dict[str, Any] = {}
     if cfg.get("vram_reserve_mib") and int(cfg["vram_reserve_mib"]) > 0:
         engine_sec["vram-reserve-mib"] = int(cfg["vram_reserve_mib"])
-    if cfg.get("kv_resident") and int(cfg["kv_resident"]) > 0 and cfg.get("kv") not in ("k8v4", "k8v5"):
+    if int(cfg.get("kv_resident") or 0) > 0 and _resident_supported(cfg.get("kv"), probe):
         engine_sec["kv-resident"] = int(cfg["kv_resident"])
     if cfg.get("ple_io"):
         engine_sec["ple-io"] = str(cfg["ple_io"])
@@ -872,6 +894,10 @@ def recommend_instant_config(
     topo = pins.get("gpu_topology", topo)
     largest = get_largest_context(mode_plan(probe, topo))
     kv_levels = _filter_kv_levels(probe, min_kv, False, use_case_name=use_case.name, model_max=model_max)
+    if pins.get("kv_resident"):
+        kv_levels = [k for k in kv_levels if _resident_supported(k, probe)]
+        if not kv_levels or ("kv" in pins and pins["kv"] not in kv_levels):
+            raise ValueError("kv_resident is unavailable for the selected model and KV format")
     kv = baseline.recommended_kv if baseline.recommended_kv in kv_levels else (kv_levels[0] if kv_levels else "fp16")
     if "kv" in pins:
         kv = pins["kv"]

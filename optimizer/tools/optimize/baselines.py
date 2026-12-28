@@ -197,6 +197,10 @@ def _score_row(row: dict[str, Any], probe: ProbeResult) -> tuple[float, Baseline
     r_ngpu = len(gpus)
 
     parsed = _parse_engine_args(str(row.get("engine_args", "")))
+    kv = str(row.get("kv") or "")
+    # DeepSeek reports both storage types for the single --kv fp8 setting.
+    if probe.pack.arch == "deepseek41" and kv == "fp8+fp4" and parsed.get("--kv") == "fp8":
+        kv = "fp8"
     r_mode = parsed.get("--gpu-mode", "single" if r_ngpu <= 1 else "peer")
 
     score = 0.0
@@ -250,7 +254,7 @@ def _score_row(row: dict[str, Any], probe: ProbeResult) -> tuple[float, Baseline
         submitter=str(row.get("submitter") or "").strip(),
         model=str(row.get("model", "")),
         quant=r_quant,
-        kv=str(row.get("kv") or ""),
+        kv=kv,
         gpu_summary=gpu_summary,
         gpu_mode=r_mode,
         decode_tps=_number(row.get("decode_tps")),
