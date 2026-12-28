@@ -21,6 +21,36 @@ class PlanningTests(unittest.TestCase):
         return {f.name: f.levels for f in factors.build_factor_space(
             self.probe, self.baseline, self.goal, **kwargs)}
 
+    def test_workload_uses_supported_single_change(self):
+        anchor = dict(kv="int8", max_context=8192, prompt_cache=6, suffix_draft=3)
+        factors_list = [factors.Factor("prompt_cache", [0, 6, 12]), factors.Factor("suffix_draft", [0, 3, 5])]
+        def candidate(goal, levels=("int8", "fp16")):
+            return cli._workload_challenger(anchor, factors_list, levels, self.probe, self.goal, goal)
+        self.assertEqual(candidate("conv"), dict(anchor, kv="fp16"))
+        self.assertIsNone(candidate("conv", ["int8"]))
+        self.assertEqual(candidate("chat"), dict(anchor, prompt_cache=12))
+        self.assertEqual(candidate("coding"), dict(anchor, suffix_draft=5))
+
+    def test_stock_decision_uses_workload_and_measured_variation(self):
+        base = dict(status="OK", context=8192, tg_tps=100, ttft_ms=100, pp_by_depth={"6144": 1000})
+        tuned = dict(base, tg_tps=200, ttft_ms=130, pp_by_depth={"6144": 800})
+        again = Mock(return_value=None)
+        for workload in ("chat", "prefill"):
+            self.assertIs(cli._stock_decision(base, tuned, self.goal, workload, again)[0], base)
+        self.assertIs(cli._stock_decision(base, tuned, self.goal, "conv", again)[0], tuned)
+        again.assert_not_called()
+        noisy = dict(tuned, anomalies=["unstable"])
+        self.assertIs(cli._stock_decision(base, noisy, self.goal, "conv", again)[0], base)
+        again.assert_called_once_with(noisy, base)
+        self.assertIsNone(cli._stock_gap(base, dict(tuned, context=2048), self.goal, "conv"))
+        self.assertIsNone(cli._stock_gap({}, {}, self.goal, "conv"))
+        self.assertIsNone(cli._stock_gap(base, tuned, self.goal, "service"))
+        close = dict(base, tg_tps=102)
+        again.return_value = (dict(close, tg_tps=108), base)
+        self.assertIs(cli._stock_decision(base, close, self.goal, "conv", again)[0], again.return_value[0])
+        again.return_value = (dict(close, status="FAIL"), base)
+        self.assertIs(cli._stock_decision(base, close, self.goal, "conv", again)[0], base)
+
     def test_spark_probe_with_missing_nvml_memory(self):
         from tools.optimize import probe
         doc = dict(gpus=[dict(name="NVIDIA GB10", arch="12.1", vram_mib=None)],
@@ -132,6 +162,11 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual(probe._detect_quant(None, {}, Path("pack"), [(14, 13, 14, 100)]), "Q6_K / Q5_K")
         self.assertEqual(probe._drafter_label({"dfly2": {"logit_correction_rank": 128}}, []), "DFly2.1")
         self.assertEqual(probe._drafter_label({}, ["dspark/gguf"]), "DSpark")
+        self.assertEqual(probe._drafter_label({"assistant": {"source": "gemma4"}}, ["gguf"]), "Gemma Assistant")
+        self.assertEqual(probe._drafter_label({"drafter": {"dir": "assistant"}}, ["gguf"]), "Drafter")
+        self.assertEqual(probe._drafter_label({"dspark": {"source": "mtp"}}, ["gguf"]), "DSpark")
+        self.assertEqual(probe._drafter_label({"dspark": {"source": "mtp"}}, ["dspark"]), "DSpark")
+        self.assertEqual(probe._drafter_label({"dspark": {}, "assistant": None}, ["gguf"]), "")
 
     def test_adaptive_window_and_control(self):
         anchor = dict(status="OK", config=dict(spec=6), drafted=100, acceptance_pct=85)
