@@ -37,6 +37,8 @@ from .factors import (
     USE_CASES,
     Factor,
     FitCache,
+    RESERVES,
+    validate_reserves,
     FitVerdict,
     build_factor_space,
     capabilities,
@@ -706,6 +708,22 @@ def _size_context(cfg, probe, uc, args, *, anchor=False):
     return dict(cfg, max_context=limit if anchor else min(limit, cfg.get("max_context", limit)))
 
 
+def _reserve_settings_match(row):
+    """Older optimizers omitted explicit zero reserves from the engine command."""
+    cfg = row.get("config") or {}
+    flags = row.get("engine_flags") or []
+    try:
+        validate_reserves(cfg)
+    except ValueError:
+        return False
+    for name in RESERVES:
+        if cfg.get(name) == 0:
+            flag = "--" + name.replace("_", "-")
+            if flag not in flags or flags[flags.index(flag) + 1:flags.index(flag) + 2] != ["0"]:
+                return False
+    return True
+
+
 def _trial_fit(fit, cfg):
     verdict = fit.check(cfg) if fit is not None else None
     if cfg.get("gpu_order") == "reverse" and (verdict is None or
@@ -1009,6 +1027,10 @@ def _execute(ap, a):
         if a.config_out and Path(a.config_out).resolve() == Path(a.compare_config).resolve():
             ap.error("Choose a different output path to preserve the comparison profile.")
     factor_overrides = _parse_kv_pairs(a.factor)
+    try:
+        validate_reserves(pins, factor_overrides)
+    except ValueError as exc:
+        ap.error(str(exc))
     device = pins.pop("gpu_device", None)
     peer_selection = pins.pop("peer_devices", None)
     peer_devices = None
@@ -1342,6 +1364,8 @@ def _execute(ap, a):
             ap.error("The comparison profile failed Basalt's config check.")
     ledger = TrialLedger(out_dir)
     previous = ledger.all_results()
+    if any(not _reserve_settings_match(row) for row in previous):
+        ap.error("Cannot verify the original memory reserves. Start a new run to apply the current settings.")
     grading = {t.get("quality_version", 1) for t in previous if t.get("answers")}
     if a.workload == "quality" and grading and grading not in ({1}, {2}):
         ap.error("This run contains incompatible answer scores. Start a new Quality run.")
@@ -1460,6 +1484,8 @@ def _execute(ap, a):
         if not retry_key or confirm:
             cfg = _apply_vision(cfg, probe, a)
         cfg = normalize_trial(cfg, probe)
+        if any(cfg.get(name) == 0 for name in RESERVES):
+            context = dict(context, explicit_zero_reserves=True)
         ckey = retry_key or config_key({"config": cfg, "context": context})
         existing = ledger.get(ckey)
         reusable = (not a.compare_config and not a.isolate and not confirm and existing is not None

@@ -306,6 +306,17 @@ def normalize_trial(cfg: dict[str, Any], probe: ProbeResult) -> dict[str, Any]:
     return normalized
 
 
+RESERVES = ("ram_reserve_mib", "vram_reserve_mib")
+
+
+def validate_reserves(cfg, overrides=None):
+    for name in RESERVES:
+        values = [cfg[name]] if name in cfg else []
+        values.extend((overrides or {}).get(name, []))
+        if any(type(v) is not int or v < 0 for v in values):
+            raise ValueError(f"{name} must be a nonnegative whole number of MiB")
+
+
 def _pack_reserve(probe: ProbeResult) -> int:
     hw = probe.hardware
     if hw.unified_memory and hw.os_name == "Linux" and _flag_supported_for_arch("ram-reserve-mib", probe):
@@ -580,6 +591,7 @@ def build_factor_space(
     # Apply --factor and --pin overrides
     overrides = factor_overrides or {}
     pin_map = pins or {}
+    validate_reserves(pin_map, overrides)
     by_name = {f.name: f for f in factors}
     footprint_names = {"kv", "max_context", "gpu_topology", "kv_resident", "max_running", "kv_pool", "ram_reserve_mib",
                        "resident_budget_gib", "ple_io", "ple_row_cache"}
@@ -647,6 +659,7 @@ def ordered_cards(cfg, cards):
 
 def config_to_engine_flags(cfg: dict[str, Any], probe: ProbeResult) -> list[str]:
     """Single source of truth: convert a config dict to exact engine CLI flags."""
+    validate_reserves(cfg)
     flags: list[str] = []
     topo = str(cfg.get("gpu_topology", "single"))
     prof = probe.profile
@@ -1105,6 +1118,7 @@ def recommend_instant_config(
 
 def shared_budget(hw, mem, cfg):
     """Linux GB10 host.available is sampled before device allocations."""
+    validate_reserves(cfg)
     cards = mem.get("cards") or []
     if not hw.unified_memory or hw.os_name != "Linux" or len(cards) != 1:
         return None
@@ -1320,5 +1334,8 @@ class FitCache:
             if v.ok and budget["remaining"] < 0:
                 v.ok, v.verdict = False, "no"
                 v.why = f"Unified memory is {-v.free_vram_min_mib} MiB short after CPU and GPU reserves."
+        elif v.ok and self.probe.hardware.unified_memory and self.probe.hardware.os_name == "Linux":
+            v.ok, v.verdict = False, "unknown"
+            v.why = "Basalt did not provide enough data to verify combined CPU and GPU memory."
         self._cache[key] = v
         return v

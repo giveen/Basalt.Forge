@@ -82,6 +82,30 @@ class PlanningTests(unittest.TestCase):
         p.hardware.os_name = "Windows"
         self.assertIsNone(factors.shared_budget(p.hardware, mem, cfg))
 
+    def test_reserve_validation_and_legacy_retries(self):
+        for name in factors.RESERVES:
+            with self.assertRaises(ValueError):
+                self.levels(pins={name: -4096})
+            with self.assertRaises(ValueError):
+                self.levels(factor_overrides={name: [0, -1]})
+            row = dict(config={name: 0}, engine_flags=[])
+            self.assertFalse(cli._reserve_settings_match(row))
+            row["engine_flags"] = ["--" + name.replace("_", "-"), "0"]
+            self.assertTrue(cli._reserve_settings_match(row))
+        self.assertTrue(cli._reserve_settings_match({"config": {"kv": "int8"}}))
+
+    def test_incomplete_shared_fit_is_unconfirmed(self):
+        p = self.probe
+        p.hardware.unified_memory = True
+        fit = factors.FitCache("fake", "pack", p)
+        fit._run_plan = Mock(return_value=factors.FitVerdict(True, "fits", memory={"cards": [{}]}))
+        verdict = fit.check({})
+        self.assertFalse(verdict.ok)
+        self.assertEqual(verdict.verdict, "unknown")
+        self.assertIn("combined", verdict.why)
+        with self.assertRaises(ValueError):
+            factors.shared_budget(p.hardware, {}, {"ram_reserve_mib": -4096})
+
     def test_spark_context_search_respects_shared_headroom(self):
         p = self.probe
         p.hardware.unified_memory = True
