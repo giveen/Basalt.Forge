@@ -970,7 +970,7 @@ pub fn ledger_results(path: &Path, previous_bytes: u64) -> Vec<Value> {
         let earlier = offset < previous_bytes;
         offset += line.len() as u64 + 1;
         if let Ok(mut row) = serde_json::from_slice::<Value>(&line)
-            && row["event"] == "RESULT"
+            && matches!(row["event"].as_str(), Some("RESULT" | "ORDERED_RESULT"))
             && let Some(id) = row["trial_id"].as_str()
             && row["status"].is_string()
             && seen.insert(id.to_owned())

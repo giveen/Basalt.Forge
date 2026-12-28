@@ -60,6 +60,32 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual(choices[2]["gpu_share"], "2,1")
         self.assertFalse(list(cli._controlled_trials(anchor, levels, self.probe, {}, True)))
 
+    def test_reversed_profiles_round_trip_and_require_confirmed_fit(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "saved.json"
+            for mode in ("peer", "split"):
+                setattr(self.probe.profile, mode + "_gpus", "0,1")
+                cfg = dict(gpu_topology=mode, gpu_order="reverse", max_context=4096)
+                doc = factors.config_to_basalt_config(cfg, "test.basalt", self.probe)
+                path.write_text(json.dumps(doc))
+                _, saved = cli._comparison_candidate(path, "test.basalt", cfg, self.probe, {})
+                self.assertEqual(saved["gpu_order"], "reverse")
+                self.assertEqual(factors.config_to_basalt_config(saved, "test.basalt", self.probe), doc)
+                fit = Mock()
+                fit.check.return_value = factors.FitVerdict(True, "unknown")
+                self.assertFalse(cli._trial_fit(fit, saved).ok)
+                self.assertFalse(cli._trial_fit(None, saved).ok)
+                fit.check.return_value = factors.FitVerdict(True, "ram")
+                self.assertTrue(cli._trial_fit(fit, saved).ok)
+            ledger = cli.TrialLedger(Path(tmp))
+            ledger.record_pending("t1", "key", cfg)
+            ledger.record_result(dict(trial_id="t1", config_key="key", config=cfg, status="OK"))
+            events = [json.loads(line)["event"] for line in ledger.ledger_path.read_text().splitlines()]
+            self.assertEqual(events, ["ORDERED_PENDING", "ORDERED_RESULT"])
+            self.assertEqual(cli.TrialLedger(Path(tmp)).get("key")["config"], cfg)
+
     def test_registry_and_binary_must_agree(self):
         self.probe.flag_specs["spec"] = {"models": ["deepseek41"]}
         self.probe.supported_flags = ["--kv", "--spec"]

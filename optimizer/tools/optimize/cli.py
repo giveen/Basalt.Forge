@@ -37,6 +37,7 @@ from .factors import (
     USE_CASES,
     Factor,
     FitCache,
+    FitVerdict,
     build_factor_space,
     capabilities,
     capacity_kv,
@@ -607,6 +608,10 @@ def _comparison_candidate(path, model, anchor, probe, pins):
     cfg = {k.replace("-", "_"): v for k, v in {**entry, **engine}.items()
            if k not in ("gpu", "model", "gpu-mode")}
     cfg["gpu_topology"] = entry.get("gpu-mode", "single")
+    if cfg["gpu_topology"] in ("peer", "split"):
+        group = probe.profile.peer_gpus if cfg["gpu_topology"] == "peer" else probe.profile.split_gpus
+        if "," in group and entry.get("gpu") == ",".join(reversed(group.split(","))):
+            cfg["gpu_order"] = "reverse"
     try:
         emitted = config_to_basalt_config(cfg, entry["model"], probe)
         if emitted["models"][0] != entry or emitted.get("engine", {}) != engine:
@@ -699,6 +704,14 @@ def _size_context(cfg, probe, uc, args, *, anchor=False):
         return cfg
     limit = shared_context(probe, cfg, args.parallel or uc.parallel, args.max_ctx)
     return dict(cfg, max_context=limit if anchor else min(limit, cfg.get("max_context", limit)))
+
+
+def _trial_fit(fit, cfg):
+    verdict = fit.check(cfg) if fit is not None else None
+    if cfg.get("gpu_order") == "reverse" and (verdict is None or
+            (verdict.ok and verdict.verdict not in ("fits", "ram"))):
+        return FitVerdict(False, "unknown", "Reversed GPU order requires a confirmed placement plan.")
+    return verdict
 
 
 def _controlled_trials(anchor, factors, probe, pins, fixed_devices):
@@ -838,6 +851,7 @@ def _confirm_placement(base, other, uc, probe, measure, fit, reps, budget, reuse
     multi = dict(other["config"])
     mode = multi["gpu_topology"]
     single = dict(multi, gpu_topology="single")
+    single.pop("gpu_order", None)
     single.pop("gpu_share", None)
     if mode == "split" and single.get("drafter") == "dmtp":
         single["drafter"] = "mtp"  # Same effective drafter as config_to_engine_flags.
@@ -866,9 +880,11 @@ def _confirm_placement(base, other, uc, probe, measure, fit, reps, budget, reuse
                   and not base.get("cached") and not other.get("cached"))
     if budget is not None and budget < (2 if reuse_pair else 4):
         return inconclusive("the run limit leaves too few loads for a repeat")
+    if not fit and multi.get("gpu_order"):
+        return inconclusive("reversed GPU order requires a placement plan")
     if fit:
         for cfg in (single, multi):
-            verdict = fit.check(cfg)
+            verdict = _trial_fit(fit, cfg)
             if not verdict.ok or (cfg is single and verdict.verdict != "fits"):
                 return inconclusive("the matched settings did not pass the fit check")
 
@@ -1479,8 +1495,8 @@ def _execute(ap, a):
 
         fit_verdict = None
         fit_fields: dict[str, Any] = {}
-        if fit_cache is not None:
-            fv = fit_cache.check(cfg)
+        fv = _trial_fit(fit_cache, cfg)
+        if fv is not None:
             fit_verdict = fv.verdict
             fit_fields = _fit_record(fv)
             diagnostics.event("fit", trial=existing["trial_id"] if reusable and fv.ok else tid,
@@ -1928,10 +1944,8 @@ def _execute(ap, a):
             for candidate in _controlled_trials(anchor_res, factors, probe, pins, peer_devices or device is not None):
                 if a.max_runs > 0 and trial_counter >= a.max_runs:
                     break
-                if candidate.get("gpu_order"):
-                    verdict = fit_cache.check(candidate) if fit_cache else None
-                    if not verdict or not verdict.ok or verdict.verdict not in ("fits", "ram"):
-                        continue
+                if candidate.get("gpu_order") and not _trial_fit(fit_cache, candidate).ok:
+                    continue
                 trial = execute_cfg(candidate, uc, context)
                 uc_trials.append(trial)
                 all_trials.append(trial)

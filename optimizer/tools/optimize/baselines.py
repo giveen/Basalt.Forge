@@ -164,7 +164,7 @@ def _assess(match: BaselineMatch, row: dict[str, Any], probe: ProbeResult, today
     if not match.kv or not (match.decode_tps and match.decode_conv_tps and match.prefill_16k_tps):
         reasons.append("missing or invalid workload measurements")
     parsed = _parse_engine_args(match.engine_args)
-    if match.quant.upper() in {"STQ", "MIXED"}:
+    if _quant_key(match.quant) in {"stq", "mixed"}:
         reasons.append("pack bitrate or mixed formats unknown")
     if probe.pack.drafter_label and "--drafter" in parsed:
         if parsed["--drafter"].casefold() not in probe.pack.drafter_label.casefold().split(" + "):

@@ -78,6 +78,11 @@ class CommunityTests(unittest.TestCase):
         for label in ("STQ 3.5 bpw", "STQ"):
             self.assertFalse(self.match({"quant": label}).top_matches[0].early_stop_eligible)
 
+    def test_padded_unknown_formats_are_not_targets(self):
+        for label in ("STQ", "MIXED"):
+            self.probe.pack.quant = label
+            self.assertFalse(self.match({"quant": " " + label + " "}).top_matches[0].early_stop_eligible)
+
     def test_one_close_source_is_eligible(self):
         match = self.match({}).top_matches[0]
         self.assertTrue(match.early_stop_eligible)
