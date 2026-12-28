@@ -1545,6 +1545,15 @@ class QuickComparisonTests(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertEqual(outcome["recommendation"]["trial_id"], "t001")
 
+    def test_all_goals_share_one_run_budget(self):
+        for limit in (1, 3, 4):
+            with self.subTest(limit=limit):
+                calls, outcome = self.run_cli("--use-case", "all", "--max-runs", str(limit),
+                                              "--no-probe-ceiling")
+                self.assertEqual(len(calls), limit)
+                self.assertIn(outcome["recommendation"]["trial_id"],
+                              [row["trial_id"] for row in outcome["trials"]])
+
     def test_server_python_error_prevents_launch(self):
         machine = make_probe()
         machine.hardware.python_error = "missing pypdf"

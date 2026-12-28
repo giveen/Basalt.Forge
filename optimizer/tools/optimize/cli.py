@@ -2011,6 +2011,8 @@ def _execute(ap, a):
                         saved_oob)
 
     for uc_name in uc_names:
+        if a.max_runs > 0 and trial_counter >= a.max_runs:
+            break
         uc = workload(uc_name)
         metric_key = uc.objective
         try:
@@ -2048,7 +2050,8 @@ def _execute(ap, a):
                 first, quick_choices, reference = _quick_plan(anchor, design, probe, uc, baseline, a, fit_cache, levels, factors)
             except ValueError as exc:
                 ap.error(str(exc))
-        stock_cfg = _engine_default(first, pins, a, probe)
+        # Reserve the last available trial for the goal's anchor.
+        stock_cfg = None if a.max_runs == trial_counter + 1 else _engine_default(first, pins, a, probe)
         if previous and not any((t.get("config") or {}).get("source") == "stock" for t in previous):
             stock_cfg = None  # Preserve interrupted runs started with an older design.
         stock_row = execute_cfg(stock_cfg, uc, context) if stock_cfg else None
@@ -2244,8 +2247,8 @@ def _execute(ap, a):
         morris_by_uc[uc.name] = uc_morris
         factors_by_uc[uc.name] = cur_factors
 
-    uc_final = workload(uc_names[-1])
-    final_trials = trials_by_uc.get(uc_final.name, [])
+    uc_final = workload(next(reversed(trials_by_uc)))
+    final_trials = trials_by_uc[uc_final.name]
     final_factors = factors_by_uc.get(uc_final.name, [])
     effects_last = effects_by_uc.get(uc_final.name, [])
     morris_last = morris_by_uc.get(uc_final.name, [])
