@@ -231,18 +231,24 @@ pub fn markdown(result: &ResultData, history: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     let mut lines = vec!["# Basalt Forge benchmark".to_owned(),String::new(),
-        format!("Forge {} · GPUs {devices}",env!("CARGO_PKG_VERSION")),
+        format!("Exported by Forge {} · GPUs {devices}",env!("CARGO_PKG_VERSION")),
         format!("{} · {} · Basalt {}",cell(&pack["model"]),cell(&pack["quant"]),cell(&result.probe["hardware"]["engine_version"])),
         format!("\nWorkload {} · selected trial {}",cell(&doc["workload"]),cell(&doc["recommendation"]["trial_id"])),
         String::new(),
         "| Trial | Goal | Placement | KV | Spec | Context | Decode t/s | Total t/s | Prefill t/s | TTFT ms | Mean GPU W | Peak GPU W | Tokens/J |".into(),
         "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|".into()];
+    let mut seen = std::collections::HashSet::new();
     for t in doc["trials"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|t| clean(t))
     {
+        if let Some(id) = t["trial_id"].as_str()
+            && !seen.insert(id)
+        {
+            continue;
+        }
         let cfg = &t["config"];
         let mut placement = cfg["gpu_topology"].as_str().unwrap_or("single").to_owned();
         for detail in ["gpu_order", "gpu_share"] {
@@ -317,6 +323,16 @@ mod tests {
         }
         older.probe["hardware"]["gpus"][0]["name"] = json!("B");
         assert!(selected.compare(&older.probe, &older.outcome).is_none());
+    }
+
+    #[test]
+    fn report_identifies_exporter_and_deduplicates_reused_trials() {
+        let mut data = run();
+        let rows = data.outcome["trials"].as_array_mut().unwrap();
+        rows.push(rows[0].clone());
+        let report = markdown(&data, &[]);
+        assert!(report.contains("Exported by Forge"));
+        assert_eq!(report.matches("| t1 |").count(), 1);
     }
 
     #[test]
