@@ -1207,13 +1207,13 @@ impl Forge {
                 .child(checkbox_row(
                     cx,
                     7,
-                    "Advanced logging",
+                    "GPU power and advanced logging",
                     form.advanced_logging,
                     |ui, cx| ui.toggle_bool("advanced-logging", cx),
                 ))
                 .child(
                     label(
-                        "Writes forge.log to the run folder. Review it before sharing.",
+                        "Samples GPU watts and estimates tokens per joule. Review forge.log before sharing.",
                         12.,
                         MUTED,
                     )
@@ -1228,7 +1228,8 @@ impl Forge {
             .gap(px(14.))
             .when(defaults.show_customize, |d| d.child(customize))
             .when(defaults.show_expert, |d| d.child(advanced))
-            .when((!defaults.show_customize && changed > 0) || (!defaults.show_expert && expert_count > 0), |d| {
+            .when((!defaults.show_customize && changed > usize::from(s.form.preset_selected() && s.form.workload != initial.workload))
+                || (!defaults.show_expert && expert_count > usize::from(bench && s.form.advanced_logging != initial.advanced_logging)), |d| {
                 d.child(label("Hidden options have changes. Show them in Settings → Optimize to review them, or reset to defaults.", 12., AMBER).w_full())
             })
             .when(
@@ -1357,6 +1358,15 @@ impl Forge {
                     .child(section_title("2   What will you use it for?", "").flex_1())
                     .child(self.guide_link(cx, "goals", "Goals")),
             )
+            .when(form.mode != Mode::Instant, |d| d.child(
+                row().flex_wrap().gap(px(6.)).children(crate::optimizer::PRESETS.into_iter().enumerate().map(|(i,(title, goal, workload))| {
+                    choice_chip(cx, ("preset", i), title.into(), form.goal == goal && form.workload == workload, move |ui, cx| {
+                        ui.s.form.apply_preset(i);
+                        ui.set_input("compare-config", "", cx);
+                        cx.notify();
+                    })
+                }))
+            ))
             .child(goal_grid)
             .when(form.goal == Goal::MaxContext && form.mode != Mode::Instant, |d| {
                 d.child(label("Preview capacity estimates the largest context that fits in VRAM and system RAM without SSD spill. It does not load the model or limit later runs.", 12., SOFT).w_full())
@@ -1415,6 +1425,18 @@ impl Forge {
                     SOFT,
                 )
                 .w_full(),
+            )
+            .when(
+                form.mode != Mode::Instant && !self.s.saved_settings.defaults.show_expert,
+                |d| {
+                    d.child(checkbox_row(
+                        cx,
+                        17,
+                        "Measure GPU power and write forge.log",
+                        form.advanced_logging,
+                        |ui, cx| ui.toggle_bool("advanced-logging", cx),
+                    ))
+                },
             );
 
         let mut summary = panel()

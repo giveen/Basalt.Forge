@@ -110,6 +110,12 @@ fn left(app: &App, d: &mut Doc) {
             .into_iter()
             .map(|goal| (goal.label().to_owned(), goal.hint().to_owned(), app.form.goal == goal, ui::act(move |a: &mut App| a.form.goal = goal)))
             .collect();
+        if app.form.mode != Mode::Instant {
+            d.row(crate::optimizer::PRESETS.into_iter().enumerate().map(|(i,(name,goal,key))| {
+                ui::chip(format!("preset:{i}"),name,app.form.goal == goal && app.form.workload == key,
+                         ui::act(move |a|a.form.apply_preset(i)))
+            }).collect());
+        }
         d.cards("goal", columns, cards);
         if app.form.goal == Goal::MaxContext {
             d.muted("Preview capacity estimates the largest context that fits in VRAM and system RAM without SSD spill. It does not load the model or limit later runs.");
@@ -163,6 +169,15 @@ fn left(app: &App, d: &mut Doc) {
                     .collect(),
             );
             d.muted(depths[current].1);
+            if current != 0 && !app.saved_settings.defaults.show_expert {
+                toggle(
+                    d,
+                    "power-log",
+                    "Measure GPU power and write forge.log",
+                    app.form.advanced_logging,
+                    |f| f.advanced_logging = !f.advanced_logging,
+                );
+            }
         },
     );
     customization(app, d);
@@ -320,8 +335,16 @@ fn customization(app: &App, d: &mut Doc) {
     if defaults.show_expert && section(d, "expert", "Expert settings", count(expert_changed)) {
         expert_groups(app, d);
     }
-    if (!defaults.show_customize && (changed > 0 || reserves_changed))
-        || (!defaults.show_expert && expert_changed > 0)
+    if (!defaults.show_customize
+        && (changed
+            > usize::from(app.form.preset_selected() && app.form.workload != base.workload)
+            || reserves_changed))
+        || (!defaults.show_expert
+            && expert_changed
+                > usize::from(
+                    app.form.mode != Mode::Instant
+                        && app.form.advanced_logging != base.advanced_logging,
+                ))
     {
         d.warn("Hidden options have changes. Show them in Settings → Optimize to review them, or reset to defaults.");
     }
@@ -714,7 +737,7 @@ fn expert_groups(app: &App, d: &mut Doc) {
         toggle(
             d,
             "advanced-logging",
-            "Advanced logging",
+            "GPU power and advanced logging",
             form.advanced_logging,
             |f| f.advanced_logging = !f.advanced_logging,
         );

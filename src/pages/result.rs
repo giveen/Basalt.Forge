@@ -459,6 +459,16 @@ fn trial_leaders(trials: &[Value]) -> Vec<String> {
     notes
 }
 
+fn efficiency(trial: &Value) -> Option<String> {
+    let mean = trial["mean_gpu_w"].as_f64()?;
+    let peak = trial["peak_gpu_w"].as_f64()?;
+    let rate = trial["tokens_per_joule"].as_f64()?;
+    let samples = trial["power_samples"].as_u64()?;
+    Some(format!(
+        "{mean:.1} W average · {peak:.1} W peak · {rate:.3} tokens/J · {samples} samples"
+    ))
+}
+
 fn trial_detail(trial: &Value) -> String {
     let mut parts = vec![config_brief(trial)];
     if !has_anomalies(trial)
@@ -2187,6 +2197,9 @@ impl Forge {
             if status == "OK" && !server {
                 table = table.child(label(trial_detail(trial), 12., SOFT).px(px(6.)).w_full());
             }
+            if let Some(power) = efficiency(trial) {
+                table = table.child(label(power, 12., SOFT).px(px(6.)).w_full());
+            }
             if let Some(new_id) = replaced.get(&id) {
                 table = table
                     .child(label(format!("{id} · Replaced by {new_id}."), 12., SOFT).px(px(6.)));
@@ -3348,6 +3361,63 @@ impl Forge {
         let mut body = col().w_full().gap(px(14.));
         if tab == ResultTab::Summary || res.status != "done" || verifying {
             body = body.child(banner);
+        }
+        if mode == Mode::Run
+            && res.status == "done"
+            && matches!(tab, ResultTab::Summary | ResultTab::Performance)
+        {
+            let previous = res.probe["hardware"]["engine_version"]
+                .as_str()
+                .unwrap_or("Unknown build");
+            let current = self
+                .s
+                .report
+                .as_ref()
+                .filter(|r| r.live_ready)
+                .map(|r| r.engine_version.as_str());
+            let mut actions = row().flex_wrap().gap(px(8.)).child(action(
+                cx,
+                "export-markdown",
+                secondary_button("Export Markdown"),
+                |ui, _, cx| ui.export_markdown(cx),
+            ));
+            if !verifying
+                && self.s.active_run.is_none()
+                && res.request.is_some()
+                && current.is_some()
+            {
+                actions = actions.child(action(
+                    cx,
+                    "benchmark-again",
+                    secondary_button("Rebenchmark now"),
+                    |ui, w, cx| ui.rebenchmark(w, cx),
+                ));
+            }
+            let mut history = panel().gap(px(8.)).child(section_title("Benchmark history",
+                format!("Measured on {previous}. Rebenchmark starts a new live run with saved settings on {} and skips cached measurements.", current.unwrap_or("a validated build"))))
+                .child(actions);
+            if !self.s.benchmark_history.is_empty() {
+                history = history.child(label(
+                    "Earlier runs with matching hardware, pack size, settings and workload",
+                    12.,
+                    MUTED,
+                ));
+                for change in &self.s.benchmark_history {
+                    history = history.child(label(change.clone(), 13., SOFT).w_full());
+                }
+            }
+            if let Some(power) = res.outcome["trials"]
+                .as_array()
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|t| t["trial_id"] == res.outcome["recommendation"]["trial_id"])
+                })
+                .and_then(efficiency)
+            {
+                history = history.child(label(format!("Estimated GPU power · {power}"),13.,FG).w_full())
+                    .child(label("Throughput divided by sampled GPU board power across the trial, including startup.",12.,MUTED).w_full());
+            }
+            body = body.child(history);
         }
         if let Some(notice) = &self.s.history_notice {
             let mut warning = panel().child(label(notice.clone(), 13., AMBER).w_full());

@@ -3,6 +3,8 @@ mod app;
 #[allow(dead_code)]
 #[path = "../../src/artifacts.rs"]
 mod artifacts;
+#[path = "../../src/benchmarks.rs"]
+mod benchmarks;
 #[allow(dead_code)]
 #[path = "../../src/builtin_optimizer.rs"]
 mod builtin_optimizer;

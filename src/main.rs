@@ -2,6 +2,7 @@
 
 mod app;
 mod artifacts;
+mod benchmarks;
 mod builtin_optimizer;
 mod checks;
 #[allow(dead_code)]

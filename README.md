@@ -30,6 +30,18 @@ Forge includes the optimizer. You’ll need an existing Basalt installation, Pyt
 
 With **Quick** or **Full**, select **Preview plan** to see the proposed trials without running them. Choose **Run this plan** if the model and settings still match, or **Run optimizer** directly from Optimize. Forge asks for confirmation before a live benchmark. For consistent results, leave the GPU idle during the run.
 
+### Workload presets and efficiency
+
+In Optimize, choose **Interactive chat** for first-token latency, **Coding agent** for concurrent coding requests, **Document analysis** for long-context prefill or **Serving** for requests meeting latency targets. The presets select a goal and workload, clear isolated comparisons and preserve manual resource limits.
+
+Enable **GPU power and advanced logging** to record board power in the run folder. Trials show average and peak sampled watts and approximate tokens per joule (tokens per second per watt). Forge sums participating cards for each complete sample and requires two samples. It divides aggregate server throughput or single-stream decode by mean trial power, including startup. This estimate excludes CPU and system power and can include other activity on those GPUs.
+
+### Compare engine updates
+
+Validate the updated installation in Settings. Open a completed result and choose **Rebenchmark now** to start a live run immediately with the saved model and options. Forge creates a separate run folder and disables measurement reuse. It repeats the optimization, so the winning configuration can change.
+
+Results shows up to five earlier engine comparisons for the selected configuration with matching model path, pack size, quantization, hardware and workload. Cached and flagged trials are excluded. File size and metadata cannot establish identical weights. **Export Markdown** writes `benchmark.md` in the run folder with the measured trial table and available comparisons. Review it before sharing.
+
 ### Compare memory estimates
 
 In **Preview plan**, use **Estimated memory** to switch between Quick candidates. Full shows the starting profile and up to three alternatives each for context length, KV format and GPU placement. Select a tab to update the allocation chart for each card. The terminal edition lists estimates together. To change the benchmark, edit the settings in Optimize and preview again.

@@ -145,6 +145,7 @@ pub enum Resume {
 }
 
 pub enum Msg {
+    BenchmarkHistory(String, Vec<String>),
     Validated {
         serial: u64,
         result: Result<InstallReport, String>,
@@ -207,6 +208,7 @@ pub struct App {
     pub active_run: Option<ActiveRun>,
     pub unseen_run: bool,
     pub result: Option<ResultData>,
+    pub benchmark_history: Vec<String>,
     pub verify: Option<Verifying>,
     verify_serial: u64,
     pub placement: Option<(String, Value)>,
@@ -297,6 +299,7 @@ impl App {
             active_run: None,
             unseen_run: false,
             result: None,
+            benchmark_history: Vec::new(),
             verify: None,
             verify_serial: 0,
             placement: None,
@@ -724,6 +727,33 @@ impl App {
         }
     }
 
+    fn load_benchmark_history(&mut self, result: &artifacts::ResultData) {
+        self.benchmark_history.clear();
+        let sender = self.tx.clone();
+        crate::benchmarks::load_history(result, &self.recent, move |id, rows| {
+            let _ = sender.send(Msg::BenchmarkHistory(id, rows));
+        });
+    }
+
+    pub fn export_markdown(&mut self) {
+        let Some(result) = &self.result else { return };
+        match crate::benchmarks::export(result, &self.benchmark_history) {
+            Ok(path) => self.notice(format!("Saved {}", path.display()), false),
+            Err(error) => self.notice(error, true),
+        }
+    }
+
+    pub fn rebenchmark(&mut self) {
+        if self.active_run.is_some() || self.verify.is_some() {
+            return;
+        }
+        let Some(result) = &self.result else { return };
+        match crate::benchmarks::replay(result, self.report.as_ref(), &self.settings) {
+            Ok((root, model, name, opts)) => self.launch_fresh(root, model, name, opts),
+            Err(error) => self.notice(error, true),
+        }
+    }
+
     pub fn start_run(&mut self) {
         if self.active_run.is_some() {
             self.navigate(Page::Run);
@@ -764,9 +794,19 @@ impl App {
                 return;
             }
         };
+        self.launch_fresh(report.root, PathBuf::from(model.path), model.name, options);
+    }
+
+    fn launch_fresh(
+        &mut self,
+        root: PathBuf,
+        model: PathBuf,
+        model_name: String,
+        options: FormOptions,
+    ) {
         let request = match optimizer::prepare_request(
-            &report.root,
-            Path::new(&model.path),
+            &root,
+            &model,
             &options,
             &self.settings.python,
             Path::new(&self.settings.runs_dir),
@@ -783,7 +823,7 @@ impl App {
             created: request.created.clone(),
             updated: chrono::Local::now().to_rfc3339(),
             model: request.model.clone(),
-            model_name: model.name.clone(),
+            model_name,
             mode: request.mode.as_str().to_string(),
             goal: request.goal.clone(),
             status: "running".into(),
@@ -1098,6 +1138,7 @@ impl App {
             }
             self.reset_verify();
         }
+        self.load_benchmark_history(&result);
         self.result = Some(result);
         self.go(Page::Result);
     }
@@ -1312,6 +1353,16 @@ impl App {
                     self.picker.path_text = listing.path.clone();
                 }
                 self.picker.listing = Some(listing);
+            }
+            Msg::BenchmarkHistory(id, rows) => {
+                if self
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.record.as_ref())
+                    .is_some_and(|record| record.id == id)
+                {
+                    self.benchmark_history = rows;
+                }
             }
             Msg::HistoryMetadata(packs) => {
                 for (path, pack) in packs {
@@ -1611,6 +1662,7 @@ impl App {
             self.result_tab = ResultTab::Summary;
             let mut result = artifacts::load_result(&dir, Some(updated));
             result.refresh_checks(self.report.as_ref());
+            self.load_benchmark_history(&result);
             self.result = Some(result);
         }
     }

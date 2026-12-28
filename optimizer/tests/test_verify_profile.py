@@ -17,7 +17,9 @@ class VerifyTests(unittest.TestCase):
     def test_timeout_does_not_end_gpu_sampling(self):
         from subprocess import TimeoutExpired
         from unittest.mock import Mock
-        log = Mock()
+        log = checks.diagnostics._Log(io.StringIO())
+        log.write = Mock()
+        log.stop = Mock()
         log.stop.is_set.side_effect = [False, False, True]
         with patch.object(checks.diagnostics.subprocess, "check_output",
                           side_effect=[TimeoutExpired("nvidia-smi", 2), "0, 1, 2, 3, 4, 5, 6, 7"]):
