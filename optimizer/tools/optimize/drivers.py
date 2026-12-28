@@ -855,6 +855,7 @@ def run_server_trial(
         wave_ttft_maxs: list[float] = []
         wave_hits: list[float] = []
         wave_samples: list[dict[str, float]] = []
+        scored_batches = []
         last_ok_count = 0
         waves = []
         fresh_count = max(1, reps)
@@ -864,6 +865,7 @@ def run_server_trial(
         # One diagnostic replay after all scored batches. Never rank a replay.
         while len(wave_aggs) <= fresh_count:
             replay = len(wave_aggs) == fresh_count
+            diagnostics.scoring_batches(not replay)
             wave = fresh_count - 1 if replay else len(wave_aggs)
             results[:] = [{} for _ in range(n_streams)]
             # Each worker needs its own copy of the active forge.log session.
@@ -879,7 +881,8 @@ def run_server_trial(
                 if replay:
                     break
                 raise TimeoutError(f"Trial deadline exceeded during batch {wave + 1}")
-            w_wall = max(0.01, time.monotonic() - w_start)
+            w_end = time.monotonic()
+            w_wall = max(0.01, w_end - w_start)
             phase = "replay" if replay else "cold" if wave == 0 else "warm"
             engine_stats = metrics.sample(phase, wave + 1)
             ok_streams = [r for r in results if r.get("ok")]
@@ -945,6 +948,7 @@ def run_server_trial(
             if replay:
                 break
             last_ok_count = len(ok_streams)
+            scored_batches.append((w_start, w_end, total_toks))
             for stream in ok_streams:
                 values = stream.get("engine_timings", {})
                 if 0 <= values.get("draft_n_accepted", -1) <= values.get("draft_n", -1):
@@ -991,7 +995,7 @@ def run_server_trial(
         if min_tgs > 0 and min_s < min_tgs:
             return {"status": "SLOW", "tg_tps": med_s, "agg_tps": agg_tps, "min_stream_tps": min_s, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": f"min_stream_tps {min_s} < {min_tgs}"}
 
-        extra = {}
+        extra = diagnostics.batch_power(probe, cfg, scored_batches)
         if offered:
             extra["acceptance_pct"] = round(100 * accepted / offered, 2)
         if priority in ("service", "followup", "quality"):
@@ -1042,6 +1046,7 @@ def run_server_trial(
         return dict(status="TIMEOUT", tg_tps=0.0, agg_tps=0.0, pp_tps=0.0,
                     elapsed_s=round(time.monotonic() - t0, 2), error=str(exc))
     finally:
+        diagnostics.scoring_batches(False)
         _kill_pg(proc)
         stderr_f.close()
 

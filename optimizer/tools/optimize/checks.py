@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 
 from . import diagnostics
-from .drivers import _response, stream_chat
+from .drivers import _response, _spread_pct, stream_chat
 
 
 _REQUEST_ERRORS = (OSError, http.client.HTTPException, RuntimeError, ValueError)
@@ -45,13 +45,16 @@ def service_summary(level, samples, elapsed, ttft, latency, planned):
     ok = [s for s in samples if s["ok"]]
     meets = sum(s["ttft_s"] <= ttft and s["wall_s"] <= latency for s in ok)
     followups = [s for s in ok if s["turn"]]
+    durations = [s["wall_s"] for s in followups]
+    median = statistics.median(durations) if durations else 0
     cached = [s for s in followups if s.get("prompt") and s.get("cached") is not None]
     return dict(concurrency=level, attempted=len(samples), successful=len(ok), failed=len(samples)-len(ok),
                 unstarted=planned-len(samples), followups=sum(s["turn"] for s in ok), elapsed_s=round(elapsed, 3),
                 failure_pct=round(100 * (1-len(ok)/len(samples)), 2) if samples else None,
                 ttft_target_s=ttft, latency_target_s=latency, within_targets=meets,
                 goodput_rps=round(meets / elapsed, 3),
-                followup_ms=round(1000 * statistics.median(s["wall_s"] for s in followups), 1) if followups else None,
+                followup_ms=round(1000 * median, 1) if followups else None,
+                followup_spread_pct=_spread_pct(durations, median),
                 followup_cache_pct=round(100 * sum(s["cached"] for s in cached) /
                                          sum(s["prompt"] for s in cached), 1) if cached else None,
                 aggregate_tps=round(sum(s["tokens"] for s in ok) / elapsed, 2),

@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from test_optimizer import make_probe
-from tools.optimize import cli, diagnostics, drivers, factors, report
+from tools.optimize import checks, cli, diagnostics, drivers, factors, report
 from tools.optimize.baselines import BaselineSummary
 
 
@@ -30,6 +30,32 @@ class PlanningTests(unittest.TestCase):
         self.assertIsNone(candidate("conv", ["int8"]))
         self.assertEqual(candidate("chat"), dict(anchor, prompt_cache=12))
         self.assertEqual(candidate("coding"), dict(anchor, suffix_draft=5))
+
+    def test_close_finish_matches_distinct_settings_and_retest_pair(self):
+        saved = dict(status="OK", trial_id="t005", config={"source": "stock"},
+                     config_key="reload", agg_tps=633.87, spread_pct=2)
+        first = dict(saved, trial_id="t001", config_key="original", agg_tps=637.41)
+        tuned = dict(saved, trial_id="t004", config={"spec": 4}, agg_tps=626.62)
+        self.assertFalse(report.close_finish_note(saved, [first], "agg_tps"))
+        note = report.close_finish_note(saved, [first, tuned, saved], "agg_tps")
+        self.assertIn("t004", note)
+        self.assertIn("1.14% gap", note)
+        earlier = dict(tuned, trial_id="t003", agg_tps=632)
+        saved["retest_pair"] = tuned["retest_pair"] = "t004"
+        self.assertEqual(report.close_finish_note(saved, [earlier, first, tuned], "agg_tps"), note)
+
+    def test_followup_margin_uses_only_successful_second_replies(self):
+        sample = dict(ok=True, turn=1, ttft_s=.01, wall_s=.39, tokens=10, tps=25)
+        rows = [sample, dict(sample, wall_s=.41), dict(sample, turn=0, wall_s=2),
+                dict(sample, ok=False, wall_s=3)]
+        service = checks.service_summary(1, rows, 6, 2, 10, 4)
+        self.assertEqual(service["followup_ms"], 400)
+        self.assertEqual(service["followup_spread_pct"], 5)
+        base = dict(service=service, spread_pct=22.5)
+        tuned = dict(service=dict(followup_ms=380, followup_spread_pct=1), spread_pct=20.7)
+        self.assertEqual(cli._stock_gap(base, tuned, self.goal, "followup")[1], 5)
+        del service["followup_spread_pct"]
+        self.assertEqual(cli._stock_gap(base, tuned, self.goal, "followup")[1], 3)
 
     def test_stock_decision_uses_workload_and_measured_variation(self):
         base = dict(status="OK", context=8192, tg_tps=100, ttft_ms=100, pp_by_depth={"6144": 1000})
@@ -280,6 +306,26 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual(fit.check.call_count, 3)
         self.assertFalse(cli._memory_previews(self.probe, None, anchor, [], []))
 
+    def test_server_energy_integrates_only_scored_windows(self):
+        log = diagnostics._Log(io.StringIO())
+        self.probe.hardware.gpus[0].smi_index = 1
+        self.probe.hardware.gpus[1].smi_index = 0
+        peer = {"gpu_topology": "peer"}
+        log.power = [(0, {0: 10, 1: 10}), (1.1, {0: 50, 1: 50}), (1.2, {0: 999}),
+                     (1.5, {0: 200, 1: 100}), (2, {0: 999, 1: 999}),
+                     (3.25, {0: 100, 1: 100}), (3.5, {0: 999, 1: 999})]
+        with patch.object(diagnostics, "_current") as current:
+            current.get.return_value = log
+            windows = [(1, 1.75, 90), (3, 3.5, 50)]
+            result = diagnostics.batch_power(self.probe, peer, windows)
+            # 10 + 80 + 75 J during the first batch, then 100 J.
+            self.assertEqual(result, dict(gpu_joules=265, power_tokens=140, power_samples=3,
+                                          mean_gpu_w=212, peak_gpu_w=300, tokens_per_joule=0.5283))
+            log.power[5] = (3.25, {0: 100})
+            sparse = diagnostics.batch_power(self.probe, peer, windows)
+            self.assertIn("Too few", sparse["power_note"])
+            self.assertNotIn("tokens_per_joule", sparse)
+
     def test_efficiency_counts_only_complete_samples_for_active_cards(self):
         log = diagnostics._Log(io.StringIO())
         self.probe.hardware.gpus[0].smi_index = 1
@@ -303,8 +349,10 @@ class PlanningTests(unittest.TestCase):
                 return "0,10,20,95,4,1320,240,94,Active,Not Active"
             log.stop.set()
             return "0,10,20,95,4,1320,240,85"
-        with patch.object(log.stop, "wait", return_value=False), patch.object(subprocess, "check_output", side_effect=read):
+        log.scoring.set()
+        with patch.object(log.stop, "wait", return_value=False) as wait, patch.object(subprocess, "check_output", side_effect=read):
             log.sample([0])
+        wait.assert_called_with(0.2)
         self.assertEqual(log.thermal_events, {0: 1})
         self.probe.hardware.gpus[0].smi_index = 1
         self.probe.hardware.gpus[1].smi_index = 0

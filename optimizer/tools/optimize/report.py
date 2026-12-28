@@ -164,9 +164,15 @@ def close_finish_note(best, candidates, metric_key):
     best_rate = _number(best.get(metric_key))
     if best_rate <= 0:
         return ""
+    signature = _config_signature(best)
+    pair = best.get("retest_pair")
     peers = []
     for trial in candidates:
         if trial is best or not isinstance(trial, dict):
+            continue
+        if pair and trial.get("retest_pair") != pair:
+            continue
+        if signature is not None and _config_signature(trial) == signature:
             continue
         if trial.get("status") != "OK" or trial.get("anomalies"):
             continue
