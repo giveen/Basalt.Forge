@@ -1,0 +1,61 @@
+name: Basalt compatibility
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "optimizer/**"
+      - "packaging/check_basalt.py"
+      - ".github/workflows/basalt-compatibility.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [main, stable, previous]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Resolve upstream revision
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ matrix.channel }}
+        run: |
+          repo=jesdga95/basalt
+          ref=main
+          if [[ "$CHANNEL" != main ]]; then
+            index=0
+            if [[ "$CHANNEL" == previous ]]; then index=1; fi
+            ref=$(gh api "repos/$repo/releases" | jq -er --argjson i "$index" '[.[] | select(.draft == false and .prerelease == false)][$i].tag_name')
+          fi
+          sha=$(gh api "repos/$repo/commits/$ref" --jq .sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "$CHANNEL $ref $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          repository: jesdga95/basalt
+          ref: ${{ steps.upstream.outputs.sha }}
+          path: upstream
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /data/flags.toml
+            /docs/configuration/basalt_config.schema.json
+            /docs/community/runs/
+      - run: python -m pip install numpy jsonschema
+      - run: python packaging/check_basalt.py upstream
+      - run: python -m unittest discover -s optimizer/tests

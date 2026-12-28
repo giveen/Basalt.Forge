@@ -17,3 +17,7 @@ Local changes for the bundled copy:
 `tools/optimize/community.jsonl` contains the benchmark fields Forge uses from 766 [Basalt community runs](https://github.com/jesdga95/basalt/tree/4e57c772e424f94009e649a212983e82265665af/docs/community/runs). Each row retains the original submitter and date. Basalt's MIT license is included here.
 
 To refresh the snapshot from a reviewed Basalt checkout, run `python3 packaging/community_snapshot.py /path/to/basalt` from the Forge root and update the source revision above.
+
+## Upstream compatibility
+
+Run `python3 packaging/check_basalt.py /path/to/basalt` with NumPy and jsonschema installed. The checker reads the flag registry, JSON schema and community runs as data. It generates profiles from a recorded Gemma plan and synthetic plans for architectures listed under the spec flag. It does not execute the upstream engine. The Basalt compatibility workflow checks main and the two most recent stable releases weekly, on relevant pull requests and on manual dispatch.

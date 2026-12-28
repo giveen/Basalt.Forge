@@ -99,12 +99,13 @@ pub enum KvFloor {
     Int8,
     Fp8,
     K8v4,
+    K8v5,
     Nvfp4,
     Any,
 }
 
 impl KvFloor {
-    pub const ALL: [KvFloor; 9] = [
+    pub const ALL: [KvFloor; 10] = [
         KvFloor::Auto,
         KvFloor::NearLossless,
         KvFloor::F32,
@@ -112,6 +113,7 @@ impl KvFloor {
         KvFloor::Int8,
         KvFloor::Fp8,
         KvFloor::K8v4,
+        KvFloor::K8v5,
         KvFloor::Nvfp4,
         KvFloor::Any,
     ];
@@ -124,6 +126,7 @@ impl KvFloor {
             KvFloor::Int8 => "int8",
             KvFloor::Fp8 => "fp8",
             KvFloor::K8v4 => "k8v4",
+            KvFloor::K8v5 => "k8v5",
             KvFloor::Nvfp4 => "nvfp4",
             KvFloor::Any => "any",
         }
@@ -137,10 +140,27 @@ impl KvFloor {
             KvFloor::Int8 => "int8",
             KvFloor::Fp8 => "fp8",
             KvFloor::K8v4 => "k8v4",
+            KvFloor::K8v5 => "k8v5",
             KvFloor::Nvfp4 => "nvfp4",
             KvFloor::Any => "Any",
         }
     }
+    pub fn available(self, caps: Option<&Value>, experimental: bool) -> bool {
+        let Some(value) = self.exact_value() else {
+            return true;
+        };
+        let Some(caps) = caps else {
+            return self != Self::K8v5 || experimental;
+        };
+        let supported = caps["kv"]
+            .as_array()
+            .is_none_or(|items| items.is_empty() || items.iter().any(|v| v == value));
+        let gated = caps["experimental"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|v| v == value));
+        supported && (experimental || !gated)
+    }
+
     fn exact_value(self) -> Option<&'static str> {
         match self {
             KvFloor::F32
@@ -148,6 +168,7 @@ impl KvFloor {
             | KvFloor::Int8
             | KvFloor::Fp8
             | KvFloor::K8v4
+            | KvFloor::K8v5
             | KvFloor::Nvfp4 => Some(self.value()),
             KvFloor::Auto | KvFloor::NearLossless | KvFloor::Any => None,
         }
@@ -1676,6 +1697,16 @@ mod tests {
         .unwrap();
         assert!(!instant.contains(&"--quick".to_string()));
         assert!(!instant.contains(&"--full".to_string()));
+    }
+
+    #[test]
+    fn kv_choices_follow_the_probed_engine() {
+        let caps = serde_json::json!({"kv":["int8","k8v5"],"experimental":["k8v5"]});
+        assert!(KvFloor::Auto.available(Some(&caps), false));
+        assert!(KvFloor::Int8.available(Some(&caps), false));
+        assert!(!KvFloor::Fp16.available(Some(&caps), true));
+        assert!(!KvFloor::K8v5.available(Some(&caps), false));
+        assert!(KvFloor::K8v5.available(Some(&caps), true));
     }
 
     #[test]

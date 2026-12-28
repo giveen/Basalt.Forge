@@ -38,6 +38,7 @@ from .factors import (
     Factor,
     FitCache,
     build_factor_space,
+    capabilities,
     capacity_kv,
     config_key,
     config_to_basalt_config,
@@ -459,7 +460,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--reps", type=int, default=0)
     ap.add_argument("--max-runs", type=int, default=0)
     ap.add_argument("--timeout", type=int, default=600)
-    ap.add_argument("--min-kv", default="auto", choices=["auto", "near-lossless", "f32", "fp16", "int8", "fp8", "k8v4", "nvfp4", "any"])
+    ap.add_argument("--min-kv", default="auto", choices=["auto", "near-lossless", "f32", "fp16", "int8", "fp8", "k8v4", "k8v5", "nvfp4", "any"])
     ap.add_argument("--include-experimental", action="store_true")
     ap.add_argument("--allow-lossy", action="store_true")
     ap.add_argument("--factor", action="append", default=[])
@@ -656,11 +657,40 @@ def _refine_one_at_a_time(trials, effects, metric, measure, remaining):
         trial = measure(candidate)
         trial["refinement"] = {"from": best["trial_id"], "factor": effect.factor}
         checks.append(trial)
-        if trial["status"] == "OK" and trial[metric] > best[metric]:
+        if trial["status"] == "OK" and not trial.get("anomalies") and trial[metric] > best[metric]:
             best = trial
         if len(checks) >= min(remaining, 2) or _host_memory_failed(checks):
             break
     return checks
+
+
+def _screen_levels(factors, trials, metric):
+    """Only prune tuning knobs with two independent, matched losses. Keep the original measurements."""
+    screened = []
+    for factor in factors:
+        if factor.name not in ("spec", "draft_experts", "pool_workers", "prefill_cpu_share") or len(factor.levels) < 2:
+            screened.append(factor)
+            continue
+        groups = {}
+        for trial in trials:
+            cfg = trial.get("config", {})
+            if (trial.get("status") != "OK" or trial.get("anomalies") or trial.get("cached")
+                    or trial.get("valid_reps", 0) < 2 or trial.get("spread_pct", 100) > 5
+                    or not trial.get(metric) or factor.name not in cfg):
+                continue
+            key = config_key({k: v for k, v in cfg.items() if k != factor.name})
+            groups.setdefault(key, {})[cfg[factor.name]] = trial[metric]
+        kept = []
+        for level in factor.levels:
+            ratios = [g[level] / max(g.values()) for g in groups.values() if level in g and len(g) > 1]
+            if len(ratios) < 2 or max(ratios) >= .85:
+                kept.append(level)
+        if kept and kept != factor.levels:
+            diagnostics.event("screen", factor=factor.name, kept=kept)
+            screened.append(Factor(factor.name, kept, factor.footprint_relevant, factor.description, factor.lossy))
+        else:
+            screened.append(factor)
+    return screened
 
 
 def _size_context(cfg, probe, uc, args, *, anchor=False):
@@ -669,6 +699,41 @@ def _size_context(cfg, probe, uc, args, *, anchor=False):
         return cfg
     limit = shared_context(probe, cfg, args.parallel or uc.parallel, args.max_ctx)
     return dict(cfg, max_context=limit if anchor else min(limit, cfg.get("max_context", limit)))
+
+
+def _memory_previews(probe, fit, anchor, candidates, factors):
+    """Price Quick candidates or up to three one-setting variations of the Full anchor."""
+    if fit is None:
+        return []
+    options = [(f"Candidate {i}", c) for i, c in enumerate(candidates, 1)]
+    if not options:
+        options.append(("Starting profile", anchor))
+        for name, title in (("max_context", "Context"), ("kv", "KV"), ("gpu_topology", "Placement")):
+            levels = next((f.levels for f in factors if f.name == name), [])
+            other = [v for v in levels if v != anchor.get(name, "single") and v != "pool"]
+            if other:
+                value = max(other, key=lambda v: abs(v - anchor.get(name, v))) if name == "max_context" else other[0]
+                options.append((title, normalize_trial({**anchor, name: value}, probe)))
+    rows = []
+    for title, cfg in options:
+        mode = cfg.get("gpu_topology", "single")
+        row = dict(title=title, mode=mode, context=cfg.get("max_context"), kv=cfg.get("kv"))
+        rows.append(row)
+        if mode == "pool" or cfg.get("source") == "saved":
+            row["why"] = "No combined estimate for this profile."
+            continue
+        verdict = fit.check(cfg)
+        mem = verdict.memory or {}
+        row.update(verdict=verdict.verdict, why=verdict.why)
+        if not mem:
+            continue
+        if any(row[k] and mem.get(k) and row[k] != mem[k] for k in ("context", "kv")):
+            row.update(verdict="unknown", why="Basalt returned different settings.")
+            continue
+        row.update(context=mem.get("context") or row["context"], kv=mem.get("kv") or row["kv"],
+                   cards=mem.get("cards") or [], host=mem.get("host") or {},
+                   unified=probe.hardware.unified_memory)
+    return rows
 
 
 def _untested_placement(probe, uc):
@@ -1088,7 +1153,8 @@ def _execute(ap, a):
                 else:
                     reason += " Choose No comparison." if a.isolate == "gpu" else " Set GPU mode to Auto."
             print(json.dumps(dict(mode="placement-blocked", valid=False, planned_configs=0,
-                                  placement_support=support, blocked=reason, pack_identity=pack_identity)))
+                                  placement_support=support, blocked=reason, pack_identity=pack_identity,
+                                  capabilities=capabilities(probe))))
             return 0
         try:
             factors = build_factor_space(
@@ -1143,6 +1209,8 @@ def _execute(ap, a):
         plan_doc = {
             "pack_identity": pack_identity,
             "mode": "plan-only",
+            "capabilities": capabilities(probe, factors),
+            "memory_previews": _memory_previews(probe, fit_cache, anchor, preview_candidates, factors),
             "model": probe.pack.model or probe.pack.arch,
             "quant": probe.pack.quant,
             "valid_modes": probe.valid_modes,
@@ -1178,6 +1246,12 @@ def _execute(ap, a):
             print(json.dumps(plan_doc, indent=2))
         else:
             print(f"basalt-optimize (plan only, pass --run to execute)")
+            for row in plan_doc["memory_previews"]:
+                print(f"{row['title']} · {row['mode']} · {row['context']} tokens · {row['kv']} KV "
+                      f"· {row.get('verdict', 'unknown')} {row.get('why', '')}")
+                for card in row.get("cards", []):
+                    if type(card.get("used")) is int:
+                        print(f"  GPU {card.get('visible', '?')} estimated {card['used'] / 2**30:.2f} GiB")
             if estimate := plan_doc.get("memory_context"):
                 if "tokens" in estimate:
                     print(f"Estimated without SSD spill: {estimate['tokens']:,} tokens, "
@@ -1320,6 +1394,8 @@ def _execute(ap, a):
         return run_bench_trial(
             bench_bin, resolved_model, cfg, probe, uc, contender_tps=contender,
             reps=passes, timeout_s=a.timeout, min_tgs=a.min_tgs, trial_id=tid if a.json else "",
+            repeat_close=bool(a.full and tid and uc.name == "single" and not a.exhaustive
+                              and a.workload in ("auto", "conv", "struct", "prose", "coding", "throughput")),
         )
 
     def execute_cfg(cfg: dict[str, Any], uc: Any, context: dict[str, Any], *,
@@ -1414,8 +1490,14 @@ def _execute(ap, a):
         else:
             print(f"[{tid}] RUNNING tg=0 pp=0 ctx={cfg.get('max_context') or 0} (0s){retry_field}", file=sys.stderr, flush=True)
             contender = max((float(t.get("tg_tps") or 0.0) for t in ledger.all_results()
-                             if t.get("use_case") == uc.name and t.get("status") == "OK"), default=0.0)
+                             if t.get("use_case") == uc.name and t.get("status") == "OK"
+                             and not t.get("anomalies") and t.get("context") == cfg.get("max_context")
+                             and t.get("fixtures") == uc.fixtures), default=0.0)
+            thermal_before = diagnostics.thermal_count(probe, cfg)
             res = measure(cfg, uc, reps, tid, contender)
+            if diagnostics.thermal_count(probe, cfg) > thermal_before:
+                res.setdefault("anomalies", []).append("NVIDIA reported thermal throttling during this trial. "
+                                                       "Let the system cool and rerun it.")
         if uc.driver == "bench" and res.get("status") == "OK":
             res["reference"] = comparable_reference(baseline, probe, cfg, res.get("fixtures"))
         if not res.get("cached") and not res.get("anomalies") and not a.isolate:
@@ -1588,7 +1670,7 @@ def _execute(ap, a):
             if cfg_path:
                 recommendation = describe_selection(
                     best, probe, baseline, reason,
-                    candidates=eligible, objective=uc_final.objective, workload=a.workload,
+                    candidates=eligible, objective=uc_final.objective, workload=a.workload, measured=final_trials,
                 )
                 ceiling = (ceiling_info or {}).get("ceiling_ctx") or 0
                 if ceiling > best["context"] and ceiling_info.get("measured"):
@@ -1802,6 +1884,8 @@ def _execute(ap, a):
 
         # Taguchi OA + iterative refinement
         cur_factors = factors
+        adaptive = (a.full and not a.exhaustive and not has_targets and not factor_overrides
+                    and not a.confirm and uc.name == "single" and a.workload in ("auto", "throughput"))
         for _ in range(max(1, a.iterate)):
             if quick_choices is None:
                 _, cfgs = select_orthogonal_array(cur_factors, max_levels=max_levels, defaults=anchor)
@@ -1813,6 +1897,10 @@ def _execute(ap, a):
                           "Skipping the shorter comparison.", file=sys.stderr if a.json else sys.stdout)
                     break
             for c in cfgs:
+                if adaptive and len(uc_trials) >= 4:
+                    cur_factors = _screen_levels(cur_factors, uc_trials, metric_key)
+                    if any(c.get(f.name) not in f.levels for f in cur_factors if f.name in c):
+                        continue
                 if quick_pair and sum(t["status"] == "OK" for t in uc_trials) >= 2:
                     break
                 if quick_pair and (len(uc_trials) >= 4 or _host_memory_failed(uc_trials)):
@@ -1880,7 +1968,9 @@ def _execute(ap, a):
                                     uc_trials.append(mid_trial)
                                     all_trials.append(mid_trial)
                 break
-            uc_effects, predicted = taguchi_main_effects(cur_factors, uc_trials, metric_key=metric_key)
+            stable = [t for t in uc_trials if t["status"] == "OK" and not t.get("anomalies")]
+            evidence = stable if adaptive and len(stable) >= 3 else uc_trials
+            uc_effects, predicted = taguchi_main_effects(cur_factors, evidence, metric_key=metric_key)
             oob = detect_out_of_bounds(cur_factors, uc_trials)
             remaining = a.max_runs - trial_counter if a.max_runs > 0 else 2
             if a.full and not a.confirm:
@@ -1894,6 +1984,8 @@ def _execute(ap, a):
                 uc_trials.append(confirm_res)
                 all_trials.append(confirm_res)
             cur_factors = narrow_factors(cur_factors, uc_effects, oob)
+            if adaptive:
+                cur_factors = _screen_levels(cur_factors, uc_trials, metric_key)
 
         if uc_name == uc_names[-1]:
             confirm_finalists(uc, uc_trials)

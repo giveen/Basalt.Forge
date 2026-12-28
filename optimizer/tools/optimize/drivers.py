@@ -180,6 +180,7 @@ def run_bench_trial(
     min_tgs: float = 0.0,
     trial_id: str = "",
     contender_tps: float = 0.0,
+    repeat_close: bool = False,
 ) -> dict[str, Any]:
     engine_flags = config_to_engine_flags(cfg, probe)
     eff_ctx = int(cfg.get("max_context") or probe.gpu_plan.get("max_context") or 16384)
@@ -250,8 +251,11 @@ def run_bench_trial(
                 totals[row.get("repetition")] = (tokens + float(row.get("tokens") or 0),
                                                  ms + float(row.get("decode_ms") or 0))
         rates = [1000 * tokens / ms for tokens, ms in totals.values() if ms > 0 and tokens > 0]
-        if len(rates) == reps and _noisy(rates) and statistics.median(rates) >= contender_tps * .97:
-            retry_warning = "Variable decode speed. Two additional passes could not be completed."
+        median = statistics.median(rates) if rates else 0
+        close = repeat_close and contender_tps > 0 and .97 <= median / contender_tps <= 1.03
+        if len(rates) == reps and (_noisy(rates) or close) and median >= contender_tps * .97:
+            trigger = "Close decode rates" if close else "Variable decode speed"
+            retry_warning = trigger + ". Two additional passes could not be completed."
             if timeout_s - elapsed > elapsed * 2 / reps:
                 retry = cmd.copy()
                 retry[retry.index("-r") + 1] = "2"
@@ -262,6 +266,7 @@ def run_bench_trial(
                         if {r.get("repetition") for r in extra if str(r.get("test", "")).startswith("tg ")} == {1, 2}:
                             results.extend(dict(r, repetition=reps + r["repetition"]) for r in extra)
                             additional = 2
+                            metrics["repeat_reason"] = trigger
                             reps += additional
                             retry_warning = ""
                 except (subprocess.TimeoutExpired, OSError, ValueError, KeyError):

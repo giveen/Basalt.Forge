@@ -28,15 +28,15 @@ class EndToEnd(unittest.TestCase):
         self.run_dir = self.basalt.parent / "Forge runs" / "run 1"
         self.profile = self.run_dir / "basalt_config.json"
 
-    def start(self, *extra):
+    def start(self, *extra, mode="--quick", action="--run"):
         # The arguments Forge passes for a Single stream Quick run. The binaries
         # are named because the fake engine is a .cmd on Windows. The empty community
         # folder keeps new community results from changing the plan.
         return subprocess.Popen(
             [sys.executable, str(OPTIMIZER / "run_optimizer.py"),
-             "--basalt-root", str(self.basalt), "--model", str(self.model), "--json", "--run",
+             "--basalt-root", str(self.basalt), "--model", str(self.model), "--json", action,
              "--out", str(self.run_dir), "--config-out", str(self.profile),
-             "--html", str(self.run_dir / "report.html"), "--use-case", "single", "--quick", "--no-vision",
+             "--html", str(self.run_dir / "report.html"), "--use-case", "single", mode, "--no-vision",
              "--engine-bin", str(self.engine), "--bench-bin", str(self.bench),
              "--community-dir", str(self.basalt), *extra],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
@@ -67,6 +67,28 @@ class EndToEnd(unittest.TestCase):
         """The latest result of each trial, by id."""
         rows = map(json.loads, (self.run_dir / "trials.jsonl").read_text(encoding="utf-8").splitlines())
         return {row["trial_id"]: row for row in rows if row["event"] == "RESULT"}
+
+    def test_full_preview_prices_profiles_without_benchmarking(self):
+        self.install()
+        code, outcome, stderr = self.finish(self.start(mode="--full", action="--plan-only"))
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(outcome["capabilities"]["arch"], "gemma4")
+        rows = outcome["memory_previews"]
+        self.assertIn("cards", rows[0])
+        self.assertEqual(rows[0]["context"], outcome["anchor"]["max_context"])
+        self.assertGreater(len(rows), 1)
+        self.assertLessEqual(len(rows), 4)
+        self.assertEqual(fake_engine.benchmarks(self.basalt), [])
+        self.assertFalse(self.profile.exists())
+
+    def test_close_full_trials_repeat_within_the_run_limit(self):
+        self.install(*[FIRST] * 8)
+        code, outcome, stderr = self.finish(self.start("--max-runs", "3", "--pin", "max_context=32768",
+                                                      "--no-probe-ceiling", mode="--full"))
+        self.assertEqual(code, 0, stderr)
+        ok = [t for t in outcome["trials"] if t["status"] == "OK"]
+        self.assertLessEqual(len({t["trial_id"] for t in ok}), 3)
+        self.assertTrue(any(t.get("repeat_reason") == "Close decode rates" and t["valid_reps"] == 5 for t in ok))
 
     def test_quick_run_saves_the_profile_it_measured(self):
         self.install(FIRST, SECOND)

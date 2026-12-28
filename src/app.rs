@@ -1216,10 +1216,10 @@ impl Forge {
             && active.request.root == self.s.settings.root
             && parsed["placement_support"].is_object()
         {
-            self.s.placement = Some((
-                active.request.model.clone(),
-                parsed["placement_support"].clone(),
-            ));
+            let mut support = parsed["placement_support"].clone();
+            support["capabilities"] = parsed["capabilities"].clone();
+            support["root"] = Value::String(active.request.root.clone());
+            self.s.placement = Some((active.request.model.clone(), support));
         }
         if !cancelled
             && code == Some(0)
@@ -1384,12 +1384,18 @@ impl Forge {
             .is_none_or(|g| g.len() != 1)
     }
 
-    pub fn placement_supported(&self, mode: &str) -> Option<bool> {
+    pub fn placement_info(&self) -> Option<&Value> {
         let (model, modes) = self.s.placement.as_ref()?;
-        if model != &self.s.settings.model_path {
+        if model != &self.s.settings.model_path
+            || modes["root"].as_str() != Some(self.s.settings.root.as_str())
+        {
             return None;
         }
-        modes[mode].as_bool()
+        Some(modes)
+    }
+
+    pub fn placement_supported(&self, mode: &str) -> Option<bool> {
+        self.placement_info()?[mode].as_bool()
     }
 
     pub fn needs_placement_preview(&self, form: &FormOptions) -> bool {
@@ -1928,6 +1934,7 @@ impl Forge {
         self.s.result_tab = crate::state::ResultTab::Summary;
         self.s.show_log = !matches!(result.status.as_str(), "done" | "blocked");
         self.s.show_settings_detail = false;
+        self.s.memory_preview = 0;
         self.s.selected_trial = None;
         if self
             .s

@@ -617,12 +617,18 @@ impl App {
             .is_none_or(|g| g.len() != 1)
     }
 
-    pub fn placement_supported(&self, mode: &str) -> Option<bool> {
+    pub fn placement_info(&self) -> Option<&Value> {
         let (model, modes) = self.placement.as_ref()?;
-        if model != &self.settings.model_path {
+        if model != &self.settings.model_path
+            || modes["root"].as_str() != Some(self.settings.root.as_str())
+        {
             return None;
         }
-        modes[mode].as_bool()
+        Some(modes)
+    }
+
+    pub fn placement_supported(&self, mode: &str) -> Option<bool> {
+        self.placement_info()?[mode].as_bool()
     }
 
     pub fn needs_placement_preview(&self, form: &FormOptions) -> bool {
@@ -1452,10 +1458,10 @@ impl App {
             && active.request.root == self.settings.root
             && parsed["placement_support"].is_object()
         {
-            self.placement = Some((
-                active.request.model.clone(),
-                parsed["placement_support"].clone(),
-            ));
+            let mut support = parsed["placement_support"].clone();
+            support["capabilities"] = parsed["capabilities"].clone();
+            support["root"] = Value::String(active.request.root.clone());
+            self.placement = Some((active.request.model.clone(), support));
         }
         if !cancelled
             && code == Some(0)

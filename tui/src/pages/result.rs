@@ -1431,6 +1431,19 @@ fn plan(app: &App, res: &ResultData, folder: &str, d: &mut Doc) {
             d.muted("No plan document was returned.");
         } else {
             d.muted(&preview_scope(doc));
+            for line in capability_lines(doc) {
+                d.muted(&line);
+            }
+            for entry in doc["memory_previews"].as_array().into_iter().flatten() {
+                d.gap();
+                d.styled(
+                    &format!("Estimated memory · {}", compact_value(&entry["title"])),
+                    ui::bold(ui::FG),
+                );
+                for (line, _) in memory_lines(entry) {
+                    d.muted(&line);
+                }
+            }
             plan_body(app, doc, d);
         }
         d.gap();
@@ -1535,7 +1548,7 @@ fn plan_body(app: &App, doc: &Value, d: &mut Doc) {
     if let Some(reps) = doc["reps"].as_u64() {
         let text = if reps >= 2 {
             format!(
-                "{reps} initially, up to {} if speeds vary",
+                "{reps} initially, up to {} for variable or close results",
                 reps.saturating_add(2)
             )
         } else {

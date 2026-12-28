@@ -447,10 +447,14 @@ fn custom_groups(app: &App, d: &mut Doc) {
     });
     group(app, d, "model-features", "Model features", "Vision", |d| {
         d.styled("KV format", ui::fg(ui::SECOND));
+        let caps = app.placement_info().map(|p| &p["capabilities"]);
         d.row(
             KvFloor::ALL
                 .into_iter()
                 .enumerate()
+                .filter(|(_, kv)| {
+                    form.min_kv == *kv || kv.available(caps, form.include_experimental)
+                })
                 .map(|(i, kv)| {
                     ui::chip(
                         format!("kv:{i}"),
@@ -461,7 +465,11 @@ fn custom_groups(app: &App, d: &mut Doc) {
                 })
                 .collect(),
         );
-        d.muted("Auto prefers int8 and nvfp4. Choose Near lossless to avoid nvfp4, or pick a format to keep it fixed.");
+        d.muted(if caps.is_some_and(|c| c["fixed_kv"] == true) {
+            "This model uses fixed f32 storage. Auto leaves KV selection to Basalt."
+        } else {
+            "Auto prefers int8 and nvfp4. Choose Near lossless to avoid nvfp4, or pick a format to keep it fixed."
+        });
         if !text_only(app) {
             d.styled("Vision", ui::fg(ui::SECOND));
             d.row(

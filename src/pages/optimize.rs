@@ -361,10 +361,16 @@ impl Forge {
                 ]
                 .into_iter()
                 .enumerate()
-                .filter(|(_, (_, key))| {
-                    *key != "gpu"
-                        || (self.has_multiple_gpus()
-                            && self.placement_supported("peer") != Some(false))
+                .filter(|(_, (_, key))| match *key {
+                    "gpu" => {
+                        self.has_multiple_gpus() && self.placement_supported("peer") != Some(false)
+                    }
+                    "spec" => !self.placement_info().is_some_and(|p| {
+                        p["capabilities"]["unavailable"]
+                            .as_array()
+                            .is_some_and(|items| items.iter().any(|v| v == "spec"))
+                    }),
+                    _ => true,
                 })
                 .map(|(i, (name, key))| {
                     choice_chip(
@@ -484,12 +490,7 @@ impl Forge {
                 .and_then(|r| r.hardware["gpus"].as_array())
         {
             let manual = crate::optimizer::peer_devices(&form.pins);
-            let preview = self
-                .s
-                .placement
-                .as_ref()
-                .filter(|(model, _)| model == &self.s.settings.model_path && manual.is_none())
-                .map(|(_, info)| info);
+            let preview = self.placement_info().filter(|_| manual.is_none());
             let devices = manual.or_else(|| preview?["peer_devices"].as_str());
             options = options.child(label("Select the primary GPU first, then its peers. Select Peer again for automatic selection.",12.,MUTED).w_full());
             if manual.is_none() && self.placement_supported("peer") == Some(false) {
@@ -976,6 +977,7 @@ impl Forge {
                 customize =
                     customize.child(self.group(cx, "streams", "Concurrency", "Streams", streams));
             }
+            let caps = self.placement_info().map(|p| &p["capabilities"]);
             let hardware = col()
                 .gap(px(8.))
                 .when(self.has_multiple_gpus(), |d| {
@@ -998,12 +1000,18 @@ impl Forge {
                         .gap(px(6.))
                         .child(label("KV format", 12.5, SOFT))
                         .child(label(
-                            "Auto prefers int8 and nvfp4. Choose Near lossless to avoid nvfp4, or pick a format to keep it fixed.",
+                            if caps.is_some_and(|c| c["fixed_kv"] == true) {
+                                "This model uses fixed f32 storage. Auto leaves KV selection to Basalt."
+                            } else {
+                                "Auto prefers int8 and nvfp4. Choose Near lossless to avoid nvfp4, or pick a format to keep it fixed."
+                            },
                             11.5,
                             MUTED,
                         ))
                         .child(row().flex_wrap().gap(px(6.)).children(
-                            KvFloor::ALL.iter().enumerate().map(|(i, kv)| {
+                            KvFloor::ALL.iter().enumerate().filter(|(_, kv)| {
+                                form.min_kv == **kv || kv.available(caps, form.include_experimental)
+                            }).map(|(i, kv)| {
                                 choice_chip(
                                     cx,
                                     ("kv", i),
