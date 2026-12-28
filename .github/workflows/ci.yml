@@ -65,9 +65,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-latest]
+        os: [ubuntu-22.04, ubuntu-24.04-arm, windows-latest]
     runs-on: &runner >-
-      ${{ startsWith(matrix.os, 'ubuntu') &&
+      ${{ (matrix.os == 'ubuntu-22.04' || matrix.os == 'ubuntu-latest') &&
           (github.ref == 'refs/heads/main' ||
            (github.event.pull_request.head.repo.full_name == github.repository &&
             github.event.pull_request.user.login == github.repository_owner)) &&
@@ -114,7 +114,7 @@ jobs:
         run: |
           xvfb-run -a -s '-screen 0 1440x960x24' bash -ec '
             export XDG_DATA_HOME="$RUNNER_TEMP/forge-data"
-            target/Basalt-Forge-x86_64.AppImage --appimage-extract-and-run &
+            target/Basalt-Forge-$(uname -m).AppImage --appimage-extract-and-run &
             window=$(timeout 30 xdotool search --sync --onlyvisible --name "Basalt Forge" | head -1)
             test -n "$window"
             xdotool getwindowgeometry "$window"
@@ -152,23 +152,23 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: runner.os == 'Linux' && env.RELEASE_BUILD == 'true'
         with:
-          name: Basalt-Forge-Linux-x64-portable
+          name: Basalt-Forge-Linux-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}-portable
           path: target/release/basalt-forge
           retention-days: 3
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         if: env.RELEASE_BUILD == 'true'
         with:
-          name: Basalt-Forge-${{ runner.os }}-x64
+          name: Basalt-Forge-${{ runner.os }}-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
           retention-days: 3
           if-no-files-found: error
-          path: ${{ runner.os == 'Linux' && 'target/Basalt-Forge-x86_64.AppImage' || 'target/release/basalt-forge.exe' }}
+          path: ${{ runner.os == 'Linux' && 'target/Basalt-Forge-*.AppImage' || 'target/release/basalt-forge.exe' }}
 
   optimizer:
     name: Optimizer tests
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest]
     runs-on: *runner
     steps:
       - uses: actions/checkout@v7

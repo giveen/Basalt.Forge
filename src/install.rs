@@ -444,7 +444,24 @@ fn limit_ram(doc: &mut Value, root: &Path, membership: &str) {
     }
 }
 
+pub fn unified_gpu(gpu: &Value) -> bool {
+    let name = gpu["name"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    gpu["arch"] == "12.1"
+        || ["gb10", "dgx spark", "rtx spark", "n1x"]
+            .iter()
+            .any(|s| name.contains(s))
+}
+
 pub fn gpu_label(gpu: &Value) -> String {
+    if unified_gpu(gpu) {
+        return format!(
+            "{} · Unified memory",
+            gpu["name"].as_str().unwrap_or("Spark GPU")
+        );
+    }
     let name = gpu["name"].as_str().unwrap_or("GPU");
     match gpu["board"].as_str() {
         Some(board) => format!("{name} · {board}"),
@@ -686,6 +703,10 @@ fn describe_doctor(doc: &Value) -> String {
     let mut parts = Vec::new();
     if let Some(gpus) = doc["gpus"].as_array() {
         for gpu in gpus.iter().take(4) {
+            if unified_gpu(gpu) {
+                parts.push(gpu_label(gpu));
+                continue;
+            }
             let name = gpu["name"].as_str().unwrap_or("GPU");
             let mib = gpu["vram_mib"].as_u64().unwrap_or(0);
             if mib > 0 {

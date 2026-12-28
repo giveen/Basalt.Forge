@@ -4,6 +4,9 @@ use serde_json::Value;
 
 pub(super) fn multi_gpu_summary(gpus: &[serde_json::Value]) -> String {
     let mut summary = format!("{} GPUs detected", gpus.len());
+    if gpus.iter().any(crate::install::unified_gpu) {
+        return format!("{summary} · Includes shared system memory");
+    }
     let total = gpus.iter().try_fold(0_u64, |sum, gpu| {
         sum.checked_add(gpu["vram_mib"].as_u64().filter(|&mib| mib > 0)?)
     });
@@ -46,7 +49,9 @@ fn gpu_card(i: usize, gpu: &Value, compact: bool) -> Div {
                         .flex_1(),
                 ),
         );
-    if let Some(total) = gpu["vram_mib"].as_u64().filter(|n| *n != 0) {
+    if crate::install::unified_gpu(gpu) {
+        card = card.child(label("CPU and GPU share system RAM", 13., SOFT));
+    } else if let Some(total) = gpu["vram_mib"].as_u64().filter(|n| *n != 0) {
         let free = free_mib(gpu);
         let total_gib = total as f64 / 1024.;
         if let Some(free) = free {

@@ -389,6 +389,17 @@ def _cgroup_memory_limits(cgroup_file: Path = Path("/proc/self/cgroup"),
     return None
 
 
+def _shared_memory(hw: HardwareInfo) -> None:
+    # CPU architecture alone cannot distinguish GB10 from an ARM host with a PCIe GPU.
+    hw.unified_memory = len(hw.gpus) == 1 and (
+        hw.gpus[0].arch == "12.1" or any(token in hw.gpus[0].name.lower()
+                                        for token in ("gb10", "dgx spark", "rtx spark", "n1x")))
+    if hw.unified_memory and hw.os_name == "Linux" and hw.ram_total_mib:
+        card = hw.gpus[0]
+        card.vram_mib = hw.ram_total_mib
+        card.free_vram_mib = min(hw.ram_available_mib, hw.ram_total_mib)
+
+
 def _probe_hardware(engine_bin: str, bench_bin: str, device_bin: str) -> HardwareInfo:
     hw = HardwareInfo()
     rc, version, _ = _run_cmd([engine_bin, "--version"], timeout=5)
@@ -402,17 +413,17 @@ def _probe_hardware(engine_bin: str, bench_bin: str, device_bin: str) -> Hardwar
             hw.driver = str(drv.get("name", ""))
             hw.cuda = str(drv.get("cuda", ""))
             ram = doc.get("ram") or {}
-            hw.ram_total_mib = int(ram.get("total_mib", 0))
-            hw.ram_available_mib = int(ram.get("available_mib", 0))
+            hw.ram_total_mib = int(ram.get("total_mib") or 0)
+            hw.ram_available_mib = int(ram.get("available_mib") or 0)
             for vis_idx, g in enumerate(doc.get("gpus") or []):
                 smi = g.get("index")
                 smi_idx = int(smi) if isinstance(smi, int) and not isinstance(smi, bool) else vis_idx
                 hw.gpus.append(
                     GpuInfo(
                         index=vis_idx,
-                        name=str(g.get("name", "")),
-                        arch=str(g.get("arch", "")),
-                        vram_mib=int(g.get("vram_mib", 0)),
+                        name=str(g.get("name") or ""),
+                        arch=str(g.get("arch") or ""),
+                        vram_mib=int(g.get("vram_mib") or 0),
                         smi_index=smi_idx,
                     )
                 )
@@ -478,7 +489,7 @@ def _probe_hardware(engine_bin: str, bench_bin: str, device_bin: str) -> Hardwar
     if not hw.cpu_name:
         hw.cpu_name = platform.processor() or platform.machine() or "CPU"
     hw.os_name = _detect_os_name()
-    hw.unified_memory = any(g.arch == "12.1" or "gb10" in g.name.lower() for g in hw.gpus)
+    _shared_memory(hw)
     return hw
 
 
@@ -491,6 +502,8 @@ def probe_system_summary(probe: ProbeResult) -> str:
     ]
     for g in hw.gpus:
         tag = " [main]" if g.index == prof.main_gpu else ""
+        if hw.unified_memory:
+            tag += " [unified memory]"
         pwr = f", {g.power_limit_w:.0f}W" if g.power_limit_w > 0 else ""
         pcie = f", PCIe {g.pcie}" if g.pcie else ""
         h2d = f", H2D {g.h2d_gbps:.1f} GB/s" if g.h2d_gbps > 0 else ""
@@ -851,6 +864,8 @@ def probe_system(
                 or len(set(peer_devices)) != len(peer_devices)):
             raise ValueError("Select a primary GPU and at least one different visible peer GPU.")
         hw.gpus = [visible[i] for i in peer_devices]
+    if gpu_device is not None or peer_devices is not None:
+        _shared_memory(hw)
     profile = classify_hardware(hw, ordered_peers=peer_devices is not None)
 
     primary_plan = _run_gpu_plan(engine_bin, model_p, ["--gpu", str(profile.main_gpu)])
@@ -910,7 +925,7 @@ def probe_system(
 
     # The default host total can exclude the entire n-gram table. Ask Basalt
     # for the alternate layout too, since peer and primary expert counts change.
-    if pack.has_ple and (not supported_flags or "--ple-io" in supported_flags):
+    if not hw.unified_memory and pack.has_ple and (not supported_flags or "--ple-io" in supported_flags):
         for mode, plan in mode_plans.items():
             host = (plan.get("memory") or {}).get("host") or {}
             current = host.get("ple_mode")
