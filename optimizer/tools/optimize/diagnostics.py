@@ -22,6 +22,16 @@ def enabled():
     return _current.get() is not None
 
 
+def thermal_count(probe, cfg):
+    log = _current.get()
+    if not log:
+        return 0
+    topology = cfg.get("gpu_topology", "single")
+    cards = {"peer": probe.profile.peer_gpus, "split": probe.profile.split_gpus,
+             "pool": probe.profile.split_gpus}.get(topology, str(probe.profile.main_gpu)).split(",")
+    return sum(log.thermal_events.get(g.smi_index, 0) for g in probe.hardware.gpus if str(g.index) in cards)
+
+
 def event(kind, **data):
     log = _current.get()
     if log:
@@ -40,6 +50,7 @@ class _Log:
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.thread = None
+        self.thermal_events = {}
 
     def write(self, kind, **data):
         with self.lock:
@@ -60,16 +71,25 @@ class _Log:
     def sample(self, ids):
         command = ["nvidia-smi", "--id=" + ",".join(map(str, ids)), "--query-gpu=" + _fields,
                    "--format=csv,noheader,nounits"]
+        basic = command.copy()
+        command[2] += ",clocks_event_reasons.hw_thermal_slowdown,clocks_event_reasons.sw_thermal_slowdown"
         while not self.stop.is_set():
             try:
                 rows = subprocess.check_output(command, text=True, stderr=subprocess.DEVNULL, timeout=2)
                 for row in rows.splitlines():
+                    fields = [v.strip() for v in row.split(",")]
                     values = [float(v) if re.fullmatch(r"[\d]+(?:\.\d+)?", v) else None
-                              for v in map(str.strip, row.split(","))]
+                              for v in fields[:8]]
                     if values and values[0] in ids and len(values) == 8:
+                        if any(v.lower() in ("active", "yes", "1") for v in fields[8:10]):
+                            self.thermal_events[values[0]] = self.thermal_events.get(values[0], 0) + 1
+                            self.write("thermal_throttle", smi_index=values[0])
                         self.write("gpu", **dict(zip(("smi_index", "used_mib", "free_mib", "gpu_pct",
                             "memory_pct", "sm_mhz", "watts", "temp_c"), values)))
             except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+                if isinstance(exc, subprocess.CalledProcessError) and command != basic:
+                    command = basic
+                    continue
                 self.write("gpu_unavailable", error_type=type(exc).__name__)
                 if not isinstance(exc, subprocess.TimeoutExpired):
                     break

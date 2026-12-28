@@ -13,6 +13,8 @@ const ITEMS: &[(&str, &[&str])] = &[
             "setting",
             "plan_values",
             "preview_scope",
+            "memory_lines",
+            "capability_lines",
             "differences",
             "readable_error",
             "config_brief",

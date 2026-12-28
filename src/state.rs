@@ -231,6 +231,7 @@ pub struct ForgeState {
     pub verify_serial: u64,
     pub show_log: bool,
     pub show_settings_detail: bool,
+    pub memory_preview: usize,
     pub notice: Option<Notice>,
     pub modal: Option<Modal>,
     pub picker: PickerState,
@@ -272,6 +273,7 @@ impl ForgeState {
             return false;
         }
         self.show_settings_detail = false;
+        self.memory_preview = 0;
         self.selected_trial = None;
         true
     }
@@ -327,6 +329,7 @@ impl Default for ForgeState {
             verify_serial: 0,
             show_log: false,
             show_settings_detail: false,
+            memory_preview: 0,
             notice: None,
             modal: None,
             picker: PickerState::default(),

@@ -553,7 +553,43 @@ def _reference_gap(trial):
     return note
 
 
-def describe_selection(best, probe, baseline, reason, *, candidates=None, objective=None, workload=""):
+def _placement_comparison(best, trials):
+    """Compare measured profiles without attributing unrelated setting changes to a GPU."""
+    def settings(t):
+        return {k: v for k, v in t["config"].items()
+                if k not in ("gpu_topology", "gpu_share", "peer_exclusive", "no_prompt_split", "peer_reserve_mib")}
+
+    def usable(t):
+        return (t.get("status") == "OK" and not t.get("anomalies") and not t.get("cached")
+                and t.get("fixtures") and _number(t.get("tg_tps")) > 0 and t.get("context"))
+
+    if not usable(best) or best.get("use_case") in ("multi-user", "agents"):
+        return ""
+    mode = best["config"].get("gpu_topology", "single")
+    others = [t for t in trials if usable(t) and t.get("use_case") == best.get("use_case")
+              and t.get("fixtures") == best["fixtures"] and t.get("context") == best["context"]
+              and t["config"].get("gpu_topology", "single") != mode and settings(t) == settings(best)]
+    if not others:
+        return ""
+    other = max(others, key=lambda t: _number(t["tg_tps"]))
+    reference = other["config"].get("gpu_topology", "single")
+    delta = 100 * (_number(best["tg_tps"]) / _number(other["tg_tps"]) - 1)
+    note = f"At {best['context']:,} tokens, {mode} versus {reference} ({other['trial_id']}) measured {delta:+.1f}% decode"
+    depth = _prefill_depth([best, other])
+    if depth and min(_prefill_value(t, depth) for t in (best, other)) > 0:
+        change = 100 * (_prefill_value(best, depth) / _prefill_value(other, depth) - 1)
+        note += f" and {change:+.1f}% prefill at {depth:,} tokens"
+    note += "."
+    before, after = _fit_placement(other), _fit_placement(best)
+    if before and after and before[0] == after[0]:
+        note += (f" Estimated GPU expert residency went from {1 - before[1] / before[0]:.0%}"
+                 f" to {1 - after[1] / after[0]:.0%}.")
+    if abs(delta) <= max(3, _number(best.get("spread_pct")), _number(other.get("spread_pct"))):
+        note += " The decode difference is too small to call a clear winner."
+    return note
+
+
+def describe_selection(best, probe, baseline, reason, *, candidates=None, objective=None, workload="", measured=None):
     cfg = best["config"]
     limits = context_limits(probe, cfg)
     selected = best["context"]
@@ -613,6 +649,10 @@ def describe_selection(best, probe, baseline, reason, *, candidates=None, object
         confidence = "High"
     if best.get("cached"):
         reason += " Reused a recent matching measurement."
+    if best.get("repeat_reason") and best.get("extra_reps"):
+        reason += f" {best['repeat_reason']} prompted {best['extra_reps']} additional passes."
+    if comparison := _placement_comparison(best, measured or candidates or []):
+        reason += " " + comparison
     if gap := _reference_gap(best):
         reason += " " + gap
     if best.get("repeat_tg_tps"):

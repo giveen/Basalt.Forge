@@ -30,6 +30,14 @@ Forge includes the optimizer. You’ll need an existing Basalt installation, Pyt
 
 With **Quick** or **Full**, select **Preview plan** to see the proposed trials without running them. Choose **Run this plan** if the model and settings still match, or **Run optimizer** directly from Optimize. Forge asks for confirmation before a live benchmark. For consistent results, leave the GPU idle during the run.
 
+### Compare memory estimates
+
+In **Preview plan**, use **Estimated memory** to switch between Quick candidates. Full shows the starting profile and up to three alternatives for context length, KV format and GPU placement. The terminal edition lists the estimates together. The tabs only change the view. To change the benchmark, edit the settings in Optimize and preview again.
+
+Forge asks the installed Basalt planner for each estimate. The bar compares startup memory with free GPU memory at preview time. The reserve is part of the free space left after startup. Weights include the drafter. On unified-memory machines the CPU and GPU share memory, so adding their totals would double count it. Pool and imported comparison profiles have no combined estimate. Disabling fit checks also disables this comparison.
+
+After a preview, Forge uses the selected installation and model to narrow the KV choices and explain placement restrictions. Experimental formats require the experimental setting. Mistral 5 Nano can try host-backed KV when supported. Muse Glimmer can also try automatic spill. GLM-5.3 uses fixed f32 storage. The actual choices depend on the installed engine.
+
 Choose **Max context → Preview capacity** to estimate the largest conversation that fits in GPU and system memory without SSD spill. Forge checks the selected model, allowed GPU layouts and KV formats, context cap and RAM reserve using Basalt's memory planner. It tests the upper limit first and searches in 1,024-token steps if needed. Models without a memory estimate show **Unavailable**. The preview does not constrain later benchmarks or prevent OS paging. Other workloads, vision inputs and concurrent conversations can reduce usable capacity.
 
 ![Choose a model, goal and optimization depth in Forge](docs/screenshots/02-optimize.png)
@@ -37,6 +45,8 @@ Choose **Max context → Preview capacity** to estimate the largest conversation
 [More screenshots](docs/screenshots) · [Comparing performance](docs/benchmarking.md) · [Build from source](#build-from-source)
 
 ## Read and manage results
+
+When two clean, uncached trials have matching settings apart from GPU placement, the recommendation compares decode rates and prefill at the largest common prompt depth. Expert residency is a planner estimate. Forge flags small decode differences when they fall within 3% or the measured spread.
 
 When you request Peer, Split or **One GPU vs peer**, Forge checks placement in a preview first if it has no placement data for this pack. Choose **Run this plan** to benchmark a supported configuration. The reverse order requires stable results and a resident one-GPU configuration.
 
@@ -117,6 +127,10 @@ Max context measures prefill at 16K, 32K and 64K. Forge shortens prompts when ne
 Quick can try replacement candidates after failures. It can miss a faster configuration. When a longer context loses, Quick rechecks unstable trials and tries an intermediate context before falling back to the shorter one. Select **Exhaustive sweep** with Quick to run the wider one-repetition search. Explicit targets, screening, confirmation, custom levels, factor overrides or multiple iterations also enable the wider search. Full uses three repetitions and confirmation.
 
 Auto can test native context first when a community run scores at least 90% similarity. The reference must match the model, quantization, GPU layout, operating system, GPU mode and KV format. Forge checks reported power limits, requires a compatible engine release and a run from the past 90 days, and checks agreement between independent contributors. Older or incomplete rows can still guide the search. Quick stops early only if both conversation and 16K prefill reach 85% of the reference without measurement warnings.
+
+In Full single-stream tests, a decode result within 3% of a clean contender at the same context and workload can receive two extra passes within the trial timeout. These passes count toward the same profile. Forge retains the initial samples. With default throughput tuning, Forge can stop exploring a draft window, draft expert count, CPU worker count or prefill CPU share after it loses by more than 15% in at least two matched comparisons with at most 5% spread. Explicit factor sweeps, targets, confirmation mode and exhaustive searches disable that pruning.
+
+With advanced logging enabled, Forge checks for NVIDIA thermal slowdown events on the selected cards during measurements. Older drivers may only provide clocks and temperatures. Flagged measurements should be repeated after the system cools.
 
 Forge scores one-card references against the GPU running the model. Other installed cards do not affect that score.
 

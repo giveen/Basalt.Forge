@@ -145,6 +145,111 @@ fn plan_field(doc: &Value, key: &str, singular: &'static str, plural: &'static s
     )
 }
 
+fn capability_lines(doc: &Value) -> Vec<String> {
+    let caps = &doc["capabilities"];
+    let Some(arch) = caps["arch"].as_str() else {
+        return vec![];
+    };
+    let mut lines = vec![format!(
+        "{} · Basalt {} · flags from {}",
+        arch,
+        caps["engine"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown build"),
+        caps["flag_source"].as_str().unwrap_or("unknown source")
+    )];
+    for name in ["peer", "split"] {
+        if let Some(reason) = caps["placement"][name].as_str() {
+            lines.push(format!("{name} · {reason}"));
+        }
+    }
+    if let Some(notes) = caps["strategy"].as_array() {
+        lines.extend(notes.iter().filter_map(Value::as_str).map(str::to_owned));
+    }
+    lines
+}
+
+fn memory_lines(entry: &Value) -> Vec<(String, Option<f32>)> {
+    let gib = |v: &Value| {
+        v.as_u64()
+            .map(|n| format!("{:.2} GiB", n as f64 / 1073741824.))
+            .unwrap_or_else(|| "unknown".into())
+    };
+    let mut lines = vec![(
+        format!(
+            "{} · {} tokens · {} KV · {}",
+            compact_value(&entry["mode"]),
+            entry["context"]
+                .as_u64()
+                .map(grouped_number)
+                .unwrap_or_else(|| "unknown".into()),
+            compact_value(&entry["kv"]),
+            compact_value(&entry["verdict"])
+        ),
+        None,
+    )];
+    if let Some(why) = entry["why"].as_str().filter(|s| !s.is_empty()) {
+        lines.push((why.to_owned(), None));
+    }
+    for card in entry["cards"].as_array().into_iter().flatten() {
+        let ratio = card["used"]
+            .as_u64()
+            .zip(card["free"].as_u64())
+            .filter(|(_, free)| *free > 0)
+            .map(|(used, free)| used as f32 / free as f32);
+        let mut title = format!(
+            "GPU {} · {} needed · {} free",
+            compact_value(&card["visible"]),
+            gib(&card["used"]),
+            gib(&card["free"])
+        );
+        if let (Some(used), Some(free)) = (card["used"].as_u64(), card["free"].as_u64()) {
+            title.push_str(&format!(
+                " · {:.2} GiB {}",
+                used.abs_diff(free) as f64 / 1073741824.,
+                if used > free { "short" } else { "remaining" }
+            ));
+        }
+        lines.push((title, ratio));
+        let parts = [
+            ("Weights incl. drafter", &card["weights"]),
+            ("Experts", &card["experts"]["bytes"]),
+            ("KV", &card["kv"]["bytes"]),
+            ("Workspace", &card["workspace"]),
+            ("Runtime", &card["runtime"]),
+            ("Vision", &card["vision"]),
+            ("Kept free", &card["reserve"]),
+        ]
+        .into_iter()
+        .filter(|(_, v)| v.as_u64().is_some_and(|n| n > 0))
+        .map(|(name, v)| format!("{name} {}", gib(v)))
+        .collect::<Vec<_>>();
+        if !parts.is_empty() {
+            lines.push((parts.join(" · "), None));
+        }
+    }
+    let host = &entry["host"];
+    if host["total"].is_u64() {
+        lines.push((
+            format!(
+                "Host RAM · {} needed · {} available · {} for experts",
+                gib(&host["total"]),
+                gib(&host["available"]),
+                gib(&host["expert_bytes"])
+            ),
+            None,
+        ));
+    }
+    if entry["unified"] == true {
+        lines.push((
+            "Unified memory is shared by CPU and GPU. Do not add the estimates.".into(),
+            None,
+        ));
+    }
+    lines
+}
+
 fn preview_scope(doc: &Value) -> String {
     let count = doc["factors"]
         .as_array()
@@ -2476,7 +2581,7 @@ impl Forge {
                         "Passes per profile",
                         if reps >= 2 {
                             format!(
-                                "{reps} initially, up to {} if speeds vary",
+                                "{reps} initially, up to {} for variable or close results",
                                 reps.saturating_add(2)
                             )
                         } else {
@@ -2509,8 +2614,51 @@ impl Forge {
                     .w_full(),
                 );
             }
+            plan = plan.child(rows);
+            if let Some(items) = doc["memory_previews"]
+                .as_array()
+                .filter(|items| !items.is_empty())
+            {
+                let selected = self.s.memory_preview.min(items.len() - 1);
+                let mut memory = col().w_full().gap(px(7.)).p(px(12.)).rounded(px(8.)).bg(rgb(WELL))
+                    .child(label("Estimated memory", 15., FG).font_family("BasaltSemibold"))
+                    .child(label("Compare estimates from this preview. Selecting a tab leaves the benchmark unchanged.", 12., SOFT).w_full())
+                    .child(row().flex_wrap().gap(px(6.)).children(items.iter().enumerate().map(|(index,item)| {
+                        super::optimize::choice_chip(cx, ("memory-preview",index), compact_value(&item["title"]),
+                            selected == index, move |ui, _| ui.s.memory_preview = index)
+                    })));
+                for (text, ratio) in memory_lines(&items[selected]) {
+                    memory = memory
+                        .child(label(text, 12.5, if ratio.is_some() { FG } else { SOFT }).w_full());
+                    if let Some(usage) = ratio {
+                        memory = memory.child(
+                            div()
+                                .w_full()
+                                .h(px(6.))
+                                .rounded(px(3.))
+                                .bg(rgba(BORDER))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .rounded(px(3.))
+                                        .w(relative(usage.min(1.)))
+                                        .bg(rgb(if usage > 1. {
+                                            RED
+                                        } else if usage > 0.9 {
+                                            AMBER
+                                        } else {
+                                            GREEN
+                                        })),
+                                ),
+                        );
+                    }
+                }
+                plan = plan.child(memory);
+            }
+            for line in capability_lines(doc) {
+                plan = plan.child(label(line, 12.5, SOFT).w_full());
+            }
             plan = plan
-                .child(rows)
                 .child(label(caveat, 12., MUTED).w_full())
                 .child(self.settings_disclosure(cx));
             if let Some(candidates) = doc["candidates"].as_array().filter(|c| !c.is_empty()) {
@@ -3392,6 +3540,20 @@ mod tests {
             super::hardware_lines(&json!({"hardware":{"ram_total_mib":8192}})),
             ["8 GiB RAM"]
         );
+    }
+
+    #[test]
+    fn memory_preview_preserves_unknowns_and_reports_shortfalls() {
+        let lines = super::memory_lines(&json!({"cards":[
+            {"visible":2,"used":2147483648u64,"free":1073741824,"kv":{"bytes":536870912}},
+            {"visible":1,"used":10}
+        ],"unified":true}));
+        assert!(lines[1].0.contains("1.00 GiB short"));
+        assert_eq!(lines[1].1, Some(2.));
+        assert!(lines[2].0.contains("KV 0.50 GiB"));
+        assert!(lines[3].0.contains("unknown"));
+        assert_eq!(lines[3].1, None);
+        assert!(lines.last().unwrap().0.contains("shared"));
     }
 
     #[test]

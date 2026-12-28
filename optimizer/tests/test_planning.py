@@ -1,0 +1,132 @@
+"""CPU-only checks for capability-aware previews and adaptive Full runs."""
+import io
+import json
+import subprocess
+import unittest
+from unittest.mock import Mock, patch
+
+from test_optimizer import make_probe
+from tools.optimize import cli, diagnostics, drivers, factors, report
+from tools.optimize.baselines import BaselineSummary
+
+
+class PlanningTests(unittest.TestCase):
+    def setUp(self):
+        self.probe = make_probe()
+        self.probe.profile.vram_tier = "mid"
+        self.baseline = BaselineSummary("", 0)
+        self.goal = factors.USE_CASES["single"]
+
+    def levels(self, **kwargs):
+        return {f.name: f.levels for f in factors.build_factor_space(
+            self.probe, self.baseline, self.goal, **kwargs)}
+
+    def test_registry_and_binary_must_agree(self):
+        self.probe.flag_specs["spec"] = {"models": ["deepseek41"]}
+        self.probe.supported_flags = ["--kv", "--spec"]
+        self.assertNotIn("spec", self.levels())
+        self.assertIn("spec", factors.capabilities(self.probe)["unavailable"])
+        with self.assertRaisesRegex(ValueError, "spec is unavailable"):
+            self.levels(pins={"spec": 4})
+        self.probe.pack.arch = "deepseek41"
+        self.assertIn("spec", self.levels())
+        self.probe.supported_flags.remove("--spec")
+        self.assertNotIn("spec", self.levels())
+
+    def test_residency_depends_on_pack_and_installed_build(self):
+        self.probe.flag_specs["kv-resident"] = {"value": "N|host|auto"}
+        for arch, choices in [("mistral5", [0, "host"]), ("museglimmer", [0, "host", "auto"])]:
+            self.probe.pack.arch = arch
+            self.assertEqual(self.levels()["kv_resident"], choices)
+            for value in choices[1:]:
+                cfg = {"kv_resident": value}
+                flags = factors.config_to_engine_flags(cfg, self.probe)
+                self.assertEqual(flags[flags.index("--kv-resident") + 1], value)
+                self.assertEqual(factors.config_to_basalt_config(cfg, "a", self.probe)["engine"]["kv-resident"], value)
+            with self.assertRaises(ValueError):
+                self.levels(pins={"kv_resident": 20480})
+        self.probe.flag_specs["kv-resident"] = {"value": "N", "models": ["qwen35"]}
+        self.assertNotIn("kv_resident", self.levels())
+
+    def test_fixed_and_experimental_formats(self):
+        self.probe.gpu_plan["kv"].update(supported=["int8", "k8v5"], experimental=["k8v5"])
+        with self.assertRaises(ValueError):
+            self.levels(factor_overrides={"kv": ["k8v5"]})
+        self.assertEqual(self.levels(pins={"kv": "k8v5"}, include_experimental=True)["kv"], ["k8v5"])
+
+    def test_model_specific_windows_and_priority(self):
+        for arch, default, levels in [("mistral5", 4, [2, 3, 4]), ("hy4flash", 6, [2, 4, 6]),
+                                      ("qwen35", 16, [8, 12, 16])]:
+            self.probe.pack.arch = arch
+            self.probe.gpu_plan["spec"] = default
+            self.assertEqual(self.levels()["spec"], levels)
+        self.probe.pack.arch = "deepseek41"
+        names = list(self.levels())
+        self.assertLess(names.index("draft_experts"), names.index("gpu_share"))
+
+    def test_preview_uses_exact_values_and_rejects_mismatched_estimates(self):
+        fit = Mock()
+        mem = {"context": 8192, "kv": "int8", "cards": [{"visible": 1, "used": 42}]}
+        fit.check.return_value = factors.FitVerdict(True, "fits", memory=mem)
+        anchor = {"max_context": 8192, "kv": "int8"}
+        rows = cli._memory_previews(self.probe, fit, anchor, [], [
+            factors.Factor("max_context", [8192, 16384]), factors.Factor("kv", ["int8", "fp16"])])
+        self.assertEqual(rows[0]["cards"], mem["cards"])
+        self.assertEqual([r["verdict"] for r in rows], ["fits", "unknown", "unknown"])
+        self.assertNotIn("cards", rows[1])
+        self.assertEqual(fit.check.call_count, 3)
+        self.assertFalse(cli._memory_previews(self.probe, None, anchor, [], []))
+
+    def test_thermal_reason_and_legacy_driver_fallback(self):
+        log = diagnostics._Log(io.StringIO())
+        def read(cmd, **kwargs):
+            if "thermal" in cmd[2] and not log.thermal_events:
+                return "0,10,20,95,4,1320,240,94,Active,Not Active"
+            log.stop.set()
+            return "0,10,20,95,4,1320,240,85"
+        with patch.object(log.stop, "wait", return_value=False), patch.object(subprocess, "check_output", side_effect=read):
+            log.sample([0])
+        self.assertEqual(log.thermal_events, {0: 1})
+        self.probe.hardware.gpus[0].smi_index = 1
+        self.probe.hardware.gpus[1].smi_index = 0
+        with patch.object(diagnostics, "_current") as current:
+            current.get.return_value = log
+            self.assertEqual(diagnostics.thermal_count(self.probe, {}), 0)
+            self.assertEqual(diagnostics.thermal_count(self.probe, {"gpu_topology": "peer"}), 1)
+        log.stop.clear()
+        with patch.object(subprocess, "check_output", side_effect=[subprocess.CalledProcessError(1, "smi"),
+                                                                  FileNotFoundError()]) as check:
+            log.sample([0])
+        self.assertNotIn("thermal", check.call_args.args[0][2])
+
+    def test_close_repeats_keep_all_samples_within_budget(self):
+        def batch(n):
+            rows = [dict(test="tg conv", tokens=100, decode_ms=1000, repetition=i + 1) for i in range(n)]
+            return subprocess.CompletedProcess([], 0, json.dumps({"results": rows}), "")
+        for incumbent, expected in [(99, 5), (120, 3), (0, 3)]:
+            with patch.object(subprocess, "run", side_effect=[batch(3), batch(2)]):
+                r = drivers.run_bench_trial("bench", "a", {}, self.probe, self.goal, reps=3,
+                                            repeat_close=True, contender_tps=incumbent)
+                self.assertEqual(r["valid_reps"], expected)
+
+    def test_only_repeated_controlled_losses_prune(self):
+        knobs = [factors.Factor("spec", [4, 8])]
+        rows = [dict(status="OK", valid_reps=3, spread_pct=2, tg_tps=rate, config=dict(spec=spec, kv=kv))
+                for kv in ["int8", "fp16"] for spec, rate in [(4, 100), (8, 80)]]
+        self.assertEqual(cli._screen_levels(knobs, rows, "tg_tps")[0].levels, [4])
+        rows[-1]["anomalies"] = ["thermal"]
+        self.assertEqual(cli._screen_levels(knobs, rows, "tg_tps")[0].levels, [4, 8])
+
+    def test_comparison_requires_matching_workloads(self):
+        single = dict(status="OK", trial_id="t1", fixtures="conv", context=4096, tg_tps=100,
+                      pp_by_depth={"2048": 100}, config={"kv": "fp8"},
+                      fit_placements=[dict(total_experts=10, host_experts=6)])
+        peer = dict(single, trial_id="t2", tg_tps=120, pp_by_depth={"2048": 90},
+                    config={"kv": "fp8", "gpu_topology": "peer"},
+                    fit_placements=[dict(total_experts=10, host_experts=2)])
+        note = report._placement_comparison(peer, [single, peer])
+        for part in ("+20.0% decode", "-10.0% prefill", "40% to 80%"):
+            self.assertIn(part, note)
+        for change in (dict(context=2048), dict(fixtures="prose"), dict(config={"kv": "int8"}),
+                       dict(cached=True), dict(anomalies=["clock"])):
+            self.assertFalse(report._placement_comparison(peer, [single | change]))

@@ -215,11 +215,67 @@ def _resident_supported(kv, probe: ProbeResult) -> bool:
             and _flag_supported_for_arch("kv-resident", probe))
 
 
+def _resident_levels(probe):
+    arch = probe.pack.arch
+    if arch in ("mistral5", "museglimmer"):
+        syntax = probe.flag_specs.get("kv-resident", {}).get("value", "").split("|")
+        return [0, *(v for v in ("host", "auto") if v in syntax and (v == "host" or arch == "museglimmer"))]
+    return [0, 8192 if arch in ("qwen35", "qwen35moe") else 20480, 32768, 65536]
+
+
+def _valid_resident(value, probe):
+    if probe.pack.arch in ("mistral5", "museglimmer"):
+        return value in _resident_levels(probe)
+    return type(value) is int and value >= 0
+
+
+def _priorities(probe):
+    # Only the first columns vary in small experimental designs.
+    focus = {"qwen4exp": ["gpu_share", "drafter"], "hy4flash": ["ple_io", "ple_row_cache"],
+             "deepseek41": ["ple_io", "draft_experts"], "ernie55": ["draft_experts"],
+             "mistral5": ["kv_resident", "resident_budget_gib", "pool_workers"],
+             "museglimmer": ["kv_resident", "resident_budget_gib"]}.get(probe.pack.arch, [])
+    return focus + (["spec", "suffix_draft"] if probe.gpu_plan.get("spec") else [])
+
+
+def capabilities(probe, factors=()):
+    """Report what this build and pack can use. Missing metadata stays unknown."""
+    pack = probe.pack
+    kv = probe.gpu_plan.get("kv") or {}
+    placement = {}
+    for mode in ("peer", "split"):
+        plan = probe.mode_plans.get(mode) or {}
+        if mode in probe.valid_modes:
+            placement[mode] = "Available"
+        elif plan.get("inconclusive"):
+            placement[mode] = "Could not verify placement. Retry the preview."
+        else:
+            placement[mode] = plan.get("error") or plan.get("memory_reason") or "No eligible card group."
+    strategy = []
+    active = {f.name: f for f in factors if len(f.levels) > 1}
+    focus = [active[k].description for k in _priorities(probe) if k in active]
+    if focus:
+        strategy.append("Tuning priorities · " + " · ".join(focus))
+    if pack.arch == "glm5next":
+        strategy.append("GLM uses fixed f32 cache storage. Forge omits --kv.")
+    if probe.gpu_plan.get("spec") and "spec" in active:
+        strategy.append(f"Engine draft window {probe.gpu_plan['spec']} · candidates "
+                        + ", ".join(map(str, active["spec"].levels)))
+    return dict(arch=pack.arch, engine=probe.hardware.engine_version, placement=placement, strategy=strategy,
+                kv=kv.get("supported") or [], experimental=kv.get("experimental") or [],
+                fixed_kv=pack.arch == "glm5next",
+                flag_source="engine and registry" if probe.supported_flags and probe.flag_specs else
+                            "engine" if probe.supported_flags else "registry" if probe.flag_specs else "unknown",
+                unavailable=sorted(name for name in KNOWN_FACTORS - {"gpu_topology", "gpu_share"}
+                                   if not _flag_supported_for_arch(name.replace("_", "-"), probe)))
+
+
 def normalize_trial(cfg: dict[str, Any], probe: ProbeResult) -> dict[str, Any]:
     """Keep trial identities consistent with the flags actually sent."""
     if cfg.get("max_running") and not _flag_supported_for_arch("max-running", probe):
         cfg = {key: value for key, value in cfg.items() if key != "max_running"}
-    if cfg.get("kv_resident") and not _resident_supported(cfg.get("kv"), probe):
+    if cfg.get("kv_resident") and (not _resident_supported(cfg.get("kv"), probe)
+                                   or not _valid_resident(cfg["kv_resident"], probe)):
         cfg = dict(cfg, kv_resident=0)
     g_share = cfg.get("gpu_share")
     if g_share is None or str(g_share) == "auto":
@@ -367,15 +423,20 @@ def build_factor_space(
     # 4. KV streaming (--kv-resident)
     if (any(_resident_supported(k, probe) for k in kv_levels)
             and (verdict == "ram" or prof.vram_tier in ("tight", "mid") or use_case.name == "max-context")):
-        if probe.pack.arch in ("qwen35", "qwen35moe"):
-            factors.append(Factor("kv_resident", [0, 8192, 32768, 65536], footprint_relevant=True, description="KV cells kept in VRAM"))
-        else:
-            factors.append(Factor("kv_resident", [0, 20480, 32768, 65536], footprint_relevant=True, description="KV cells kept in VRAM"))
+        levels = _resident_levels(probe)
+        if len(levels) > 1:
+            factors.append(Factor("kv_resident", levels, footprint_relevant=True, description="KV residency"))
 
     # 5. Speculative decoding window (--spec)
     if _flag_supported_for_arch("spec", probe):
         default_spec = int(probe.gpu_plan.get("spec") or 0)
-        if default_spec > 8:
+        if probe.pack.arch == "qwen35" and default_spec >= 16:
+            spec_levels = [8, 12, 16]
+        elif probe.pack.arch in ("deepseek41", "hy4flash") and default_spec == 6:
+            spec_levels = [2, 4, 6]
+        elif probe.pack.arch == "mistral5" and default_spec == 4:
+            spec_levels = [2, 3, 4]
+        elif default_spec > 8:
             spec_levels = [6, 10, 16]
         elif default_spec > 0:
             spec_levels = [4, 6, 8]
@@ -510,8 +571,9 @@ def build_factor_space(
     footprint_names = {"kv", "max_context", "gpu_topology", "kv_resident", "max_running", "kv_pool", "ram_reserve_mib"}
 
     def _ensure_factor(name: str) -> Factor:
-        if name == "max_running" and not _flag_supported_for_arch("max-running", probe):
-            raise ValueError("max_running is unavailable for this model and Basalt build")
+        if (name in KNOWN_FACTORS - {"gpu_topology", "gpu_share", "kv", "kv_resident"}
+                and not _flag_supported_for_arch(name.replace("_", "-"), probe)):
+            raise ValueError(f"{name} is unavailable for this model and Basalt build")
         if name in by_name:
             return by_name[name]
         if name not in KNOWN_FACTORS:
@@ -538,7 +600,16 @@ def build_factor_space(
         else:
             factor.levels = [val]
 
+    if "kv" in by_name:
+        supported = (probe.gpu_plan.get("kv") or {}).get("supported") or []
+        for level in by_name["kv"].levels:
+            if not include_experimental and level in ((probe.gpu_plan.get("kv") or {}).get("experimental") or []):
+                raise ValueError(f"Enable experimental formats to use {level} KV")
+            if supported and level not in supported:
+                raise ValueError(f"KV format {level} is unavailable. Supported formats: {', '.join(supported)}")
     if "kv_resident" in by_name:
+        if not all(_valid_resident(v, probe) for v in by_name["kv_resident"].levels):
+            raise ValueError(f"Invalid kv_resident for {probe.pack.arch}. Try {_resident_levels(probe)}")
         levels = by_name["kv"].levels if "kv" in by_name else kv_levels
         compatible = [k for k in levels if _resident_supported(k, probe)]
         if not compatible:
@@ -549,6 +620,8 @@ def build_factor_space(
             by_name["kv"].levels = compatible
     if max_ctx_cap > 0 and any(int(v) > max_ctx_cap for v in by_name["max_context"].levels):
         raise ValueError("max_context exceeds --max-ctx")
+    priority = ["gpu_topology", "kv", "max_context", "max_running", "kv_pool", *_priorities(probe)]
+    factors.sort(key=lambda f: priority.index(f.name) if f.name in priority else len(priority))
     return factors
 
 
@@ -579,8 +652,8 @@ def config_to_engine_flags(cfg: dict[str, Any], probe: ProbeResult) -> list[str]
     if ctx:
         flags.extend(["--max-context", str(int(ctx))])
 
-    kv_res = int(cfg.get("kv_resident", 0) or 0)
-    if kv_res > 0 and _resident_supported(kv, probe):
+    kv_res = cfg.get("kv_resident")
+    if kv_res and _valid_resident(kv_res, probe) and _resident_supported(kv, probe):
         flags.extend(["--kv-resident", str(kv_res)])
 
     if "spec" in cfg and _flag_supported_for_arch("spec", probe):
@@ -782,8 +855,8 @@ def config_to_basalt_config(cfg: dict[str, Any], model_path: str, probe: ProbeRe
     engine_sec: dict[str, Any] = {}
     if cfg.get("vram_reserve_mib") and int(cfg["vram_reserve_mib"]) > 0:
         engine_sec["vram-reserve-mib"] = int(cfg["vram_reserve_mib"])
-    if int(cfg.get("kv_resident") or 0) > 0 and _resident_supported(cfg.get("kv"), probe):
-        engine_sec["kv-resident"] = int(cfg["kv_resident"])
+    if cfg.get("kv_resident") and _valid_resident(cfg["kv_resident"], probe) and _resident_supported(cfg.get("kv"), probe):
+        engine_sec["kv-resident"] = cfg["kv_resident"]
     if cfg.get("ple_io"):
         engine_sec["ple-io"] = str(cfg["ple_io"])
     if cfg.get("ple_row_cache") and int(cfg["ple_row_cache"]) > 0:
@@ -1087,7 +1160,7 @@ class FitCache:
         all_flags = config_to_engine_flags(cfg, probe)
         footprint_value_flags = {
             "--gpu", "--gpu-mode", "--gpu-share", "--kv", "--max-context", "--kv-resident",
-            "--spec", "--draft-experts", "--ple-io", "--ple-row-cache", "--max-running", "--kv-pool",
+            "--spec", "--drafter", "--suffix-draft", "--draft-experts", "--ple-io", "--ple-row-cache", "--max-running", "--kv-pool",
             "--vram-reserve-mib", "--peer-reserve-mib", "--resident-budget-gib", "--ram-reserve-mib",
         }
         footprint_switches = {"--peer-exclusive"}
@@ -1137,7 +1210,7 @@ class FitCache:
             return FitVerdict(ok=False, verdict="no", why=str(plan["error"]))
         mem = plan.get("memory")
         if not isinstance(mem, dict):
-            return FitVerdict(ok=True, verdict="unknown")
+            return FitVerdict(ok=True, verdict="unknown", why=str(plan.get("memory_reason") or "No memory estimate returned."))
         verdict_str = str(mem.get("verdict", "fits"))
         why = str(mem.get("why", ""))
         cards = mem.get("cards") or []
