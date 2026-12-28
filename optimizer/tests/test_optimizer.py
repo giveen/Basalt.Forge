@@ -223,8 +223,9 @@ class QuickComparisonTests(unittest.TestCase):
             cli.main(["test.basalt", "--json", "--plan-only", "--quick", "--use-case", "single",
                       "--max-ctx", "4096"])
         plan = json.loads(stdout.getvalue())
-        first, control = plan["candidates"]
-        self.assertEqual(plan["repetitions"], 2)
+        stock, first, control = plan["candidates"]
+        self.assertEqual(stock["source"], "stock")
+        self.assertEqual(plan["repetitions"], 3)
         self.assertEqual(first["spec"], 7)
         self.assertGreater(control["spec"], 1)
         with patch.object(cli, "probe_system", return_value=p), contextlib.redirect_stdout(io.StringIO()) as stdout:
@@ -1120,12 +1121,12 @@ class QuickComparisonTests(unittest.TestCase):
         with patch.object(cli, "_auto_reference", return_value=match), tempfile.TemporaryDirectory() as tmp:
             report = Path(tmp) / "auto.html"
             calls, doc = self.run_cli("--use-case", "auto", "--no-probe-ceiling", "--html", str(report))
-            self.assertEqual(len(calls), 1)
-            self.assertTrue(doc["trials"][0]["community_target_met"])
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(doc["trials"][1]["community_target_met"])
             self.assertIn("Goal: Auto", report.read_text(encoding="utf-8"))
             match.decode_conv_tps = 500
             calls, _ = self.run_cli("--use-case", "auto", "--no-probe-ceiling")
-            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(calls), 3)
 
     def test_profile_port_conflict_and_override(self):
         with patch.object(cli.socket, "socket") as factory:
@@ -1240,7 +1241,8 @@ class QuickComparisonTests(unittest.TestCase):
                 return {"status": "OK", "tg_tps": 100, "agg_tps": 210 + len(calls),
                         "gen_tokens": uc.gen_tokens, "valid_reps": kwargs["reps"],
                         "min_stream_tps": 95, "pp_tps": 0, "fixtures": uc.fixtures, "context": config["max_context"]}
-            return {"status": "OK", "tg_tps": rates[len(calls) - 1] if rates else 100 + len(calls),
+            speed = 80 if config.get("source") == "stock" else 100 + len(calls)
+            return {"status": "OK", "tg_tps": rates[len(calls) - 1] if rates else speed,
                     "valid_reps": kwargs["reps"],
                     "fixtures": uc.fixtures, "pp_by_depth": {"16384": 1500},
                     "pp_tps": 1500, "context": config.get("max_context", 8192)}
@@ -1267,7 +1269,7 @@ class QuickComparisonTests(unittest.TestCase):
         _, plan = self.run_cli("--use-case", "auto", plan=True)
         _, doc = self.run_cli("--use-case", "auto", "--no-probe-ceiling")
         self.assertEqual(plan["repetitions"], 3)
-        self.assertEqual([t["valid_reps"] for t in doc["trials"]], [3, 3])
+        self.assertEqual([t["valid_reps"] for t in doc["trials"]], [3, 3, 3])
         _, explicit = self.run_cli("--use-case", "auto", "--reps", "1", plan=True)
         self.assertEqual(explicit["repetitions"], 1)
 
@@ -1311,7 +1313,7 @@ class QuickComparisonTests(unittest.TestCase):
         def pair(anchor, *_):
             return dict(anchor, max_context=16384), [dict(anchor, max_context=65536)], None
 
-        with patch.object(cli, "_quick_plan", side_effect=pair):
+        with patch.object(cli, "_quick_plan", side_effect=pair), patch.object(cli, "_engine_default", return_value=None):
             for goal, rate, expected in (("auto", 97, 65536), ("auto", 96.99, 16384),
                                          ("max-context", 80, 65536)):
                 with self.subTest(goal=goal, rate=rate):
@@ -1336,7 +1338,7 @@ class QuickComparisonTests(unittest.TestCase):
                     "pp_by_depth": {"16384": 1500}, "pp_tps": 1500,
                     "context": config["max_context"], "valid_reps": kwargs.get("reps", 3)}
 
-        with patch.object(cli, "_quick_plan", side_effect=pair):
+        with patch.object(cli, "_quick_plan", side_effect=pair), patch.object(cli, "_engine_default", return_value=None):
             calls, result = self.run_cli("--use-case", "auto", "--no-probe-ceiling",
                                          respond=respond)
         self.assertEqual(len(calls), 2)
@@ -1357,7 +1359,7 @@ class QuickComparisonTests(unittest.TestCase):
                     "fixtures": uc.fixtures, "pp_by_depth": {"16384": 1500}, "pp_tps": 1500,
                     "context": config["max_context"], "valid_reps": kwargs.get("reps", 3)}
 
-        with patch.object(cli, "_quick_plan", side_effect=pair):
+        with patch.object(cli, "_quick_plan", side_effect=pair), patch.object(cli, "_engine_default", return_value=None):
             calls, result = self.run_cli("--use-case", "auto", "--no-probe-ceiling",
                                          respond=respond)
         self.assertEqual(len(calls), 3)
@@ -1378,7 +1380,7 @@ class QuickComparisonTests(unittest.TestCase):
                     "fixtures": uc.fixtures, "pp_by_depth": {"16384": 1500}, "pp_tps": 1500,
                     "context": config["max_context"], "valid_reps": kwargs.get("reps", 3)}
 
-        with patch.object(cli, "_quick_plan", side_effect=pair):
+        with patch.object(cli, "_quick_plan", side_effect=pair), patch.object(cli, "_engine_default", return_value=None):
             calls, result = self.run_cli("--use-case", "auto", "--no-probe-ceiling",
                                          respond=respond)
         self.assertEqual([c["max_context"] for c in calls], [16384, 65536, 65536, 32768])
@@ -1520,18 +1522,103 @@ class QuickComparisonTests(unittest.TestCase):
     def test_plan_matches_quick_pair_and_failed_anchor_retries(self):
         _, plan = self.run_cli(plan=True)
         calls, doc = self.run_cli()
-        self.assertEqual(plan["planned_configs"], 2)
+        self.assertEqual(plan["planned_configs"], 3)
         self.assertEqual(plan["fixtures"], "conv")
         self.assertEqual(plan["anchor"], calls[0])
         for option in (["--exhaustive"], ["--reps", "2"], ["--full"]):
             _, wider = self.run_cli(*option, plan=True)
             self.assertEqual(wider["fixtures"], "conv,struct,prose")
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(len(doc["trials"]), 2)
-        self.assertNotEqual(calls[0], calls[1])
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(doc["trials"]), 3)
+        self.assertEqual(calls[0]["source"], "stock")
+        self.assertNotEqual(calls[1], calls[2])
         calls, doc = self.run_cli(fail_first=True)
         self.assertEqual(len(calls), 3)
         self.assertEqual([t["status"] for t in doc["trials"]], ["OOM", "OK", "OK"])
+
+    def test_stock_close_run_rechecks_in_reverse_and_keeps_stock(self):
+        calls, outcome = self.run_cli(rates=[100, 102, 90, 101, 100])
+        self.assertEqual(calls[3:], [calls[1], calls[0]])
+        self.assertEqual(outcome["recommendation"]["trial_id"], "t005")
+        self.assertIn("Basalt defaults", outcome["recommendation"]["reason"])
+        calls, outcome = self.run_cli("--max-runs", "3", rates=[100, 102, 90])
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(outcome["recommendation"]["trial_id"], "t001")
+
+    def test_retest_stock_failure_preserves_both_originals(self):
+        def measure(cfg, index, uc, **kwargs):
+            if index == 4:
+                return dict(status="OOM", tg_tps=0)
+            return dict(status="OK", tg_tps=[100, 102, 90, 103][index], context=8192,
+                        fixtures=uc.fixtures, valid_reps=3, pp_tps=100)
+        _, doc = self.run_cli(respond=measure)
+        self.assertEqual(doc["recommendation"]["trial_id"], "t004")
+        self.assertEqual(len({row["config_key"] for row in doc["trials"]}), 5)
+
+    def test_incomplete_stock_service_cannot_win(self):
+        def measure(cfg, index, uc, **kwargs):
+            return dict(status="OK", tg_tps=100, agg_tps=200, context=8192, valid_reps=3,
+                        fixtures=uc.fixtures, pp_tps=0, service=dict(failed=int(index == 0),
+                        within_targets=1, attempted=2, unstarted=0, goodput_rps=2 if index == 0 else 1,
+                        median_latency_ms=50))
+        _, doc = self.run_cli("--workload", "service", respond=measure)
+        self.assertNotEqual(doc["recommendation"]["trial_id"], "t001")
+
+    def test_resume_can_reuse_stock_in_last_slot(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cli.time, "time_ns", return_value=42):
+            self.run_cli("--out", tmp, "--community-dir", tmp, rates=[150, 100, 90])
+            calls, doc = self.run_cli("--resume", tmp, "--community-dir", tmp, "--max-runs", "1")
+            self.assertLessEqual(len(calls), 1)
+            self.assertEqual(doc["recommendation"]["trial_id"], "t001")
+
+    def test_server_resume_separates_python_environments(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cli.time, "time_ns", return_value=42):
+            options = ["--community-dir", tmp, "--use-case", "agents", "--max-runs", "3"]
+            def measure(cfg, index, uc, **kwargs):
+                return dict(status="OK", tg_tps=100, agg_tps=210 + 20 * index, prompt_target=4096,
+                            gen_tokens=128, valid_reps=3, fixtures=uc.fixtures, context=8192, pp_tps=0)
+            self.run_cli("--out", tmp, *options, respond=measure)
+            calls, _ = self.run_cli("--resume", tmp, *options, respond=measure)
+            self.assertFalse(calls)
+            with patch.object(cli.sys, "executable", "/another/venv/python"):
+                calls, doc = self.run_cli("--resume", tmp, *options, respond=measure)
+            self.assertEqual(len(calls), len(doc["trials"]))
+
+    def test_stock_preserves_multi_user_anchor_context(self):
+        def limit(probe, cfg, parallel, cap):
+            return 65536 if cfg.get("kv") else 32768
+        with patch.object(cli, "shared_context", side_effect=limit):
+            calls, _ = self.run_cli("--use-case", "multi-user", "--max-runs", "2")
+        self.assertEqual([cfg["max_context"] for cfg in calls], [65536, 65536])
+
+    def test_placement_loads_consume_retest_budget(self):
+        def pair(anchor, *_):
+            single = dict(anchor, gpu_topology="single", max_context=4096)
+            return single, [dict(single, gpu_topology="peer")], None
+        with patch.object(cli, "_quick_plan", side_effect=pair):
+            calls, doc = self.run_cli("--max-runs", "7", rates=[100, 101, 110, 100, 101, 101, 100])
+        self.assertEqual(len(calls), 7)
+        self.assertFalse(doc["trials"][2]["gpu_confirmation"]["confirmed"])
+
+    def test_all_goals_share_one_run_budget(self):
+        for limit in (1, 3, 4):
+            with self.subTest(limit=limit):
+                calls, outcome = self.run_cli("--use-case", "all", "--max-runs", str(limit),
+                                              "--no-probe-ceiling")
+                self.assertEqual(len(calls), limit)
+                self.assertIn(outcome["recommendation"]["trial_id"],
+                              [row["trial_id"] for row in outcome["trials"]])
+
+    def test_server_python_error_prevents_launch(self):
+        machine = make_probe()
+        machine.hardware.python_error = "missing pypdf"
+        with (patch.object(cli, "probe_system", return_value=machine),
+              patch.object(cli, "run_server_trial") as run,
+              contextlib.redirect_stderr(io.StringIO()) as errors,
+              contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit)):
+            cli.main(["test.basalt", "--json", "--run", "--quick", "--workload", "chat"])
+        self.assertIn("missing pypdf", errors.getvalue())
+        run.assert_not_called()
 
     def test_controlled_gpu_pair_matches_plan_and_only_changes_placement(self):
         options = ["--workload", "prose", "--isolate", "gpu"]
@@ -1563,7 +1650,7 @@ class QuickComparisonTests(unittest.TestCase):
         def pair(anchor, *_):
             return (dict(anchor, gpu_topology="single", max_context=16384),
                     [dict(anchor, gpu_topology="split", max_context=65536)], None)
-        with patch.object(cli, "_quick_plan", side_effect=pair):
+        with patch.object(cli, "_quick_plan", side_effect=pair), patch.object(cli, "_engine_default", return_value=None):
             _, doc = self.run_cli("--no-probe-ceiling", rates=[100, 102])
             self.assertEqual(doc["recommendation"]["selected_context"], 16384)
 
@@ -1680,7 +1767,7 @@ class QuickComparisonTests(unittest.TestCase):
         def pair(anchor, *_):
             return (dict(anchor, gpu_topology="single", max_context=16384, spec=0),
                     [dict(anchor, gpu_topology="peer", max_context=8192, spec=4)], None)
-        with patch.object(cli, "_quick_plan", side_effect=pair):
+        with patch.object(cli, "_quick_plan", side_effect=pair), patch.object(cli, "_engine_default", return_value=None):
             calls, doc = self.run_cli("--no-probe-ceiling", rates=[100, 110, 102, 111, 112, 104])
         self.assertEqual(len(calls), 6)
         self.assertEqual({c["max_context"] for c in calls[2:]}, {8192})
@@ -1755,7 +1842,7 @@ class QuickComparisonTests(unittest.TestCase):
 
     def test_small_context_cap_is_applied_to_anchor_and_alternatives(self):
         calls, _ = self.run_cli("--max-ctx", "4096")
-        self.assertEqual([cfg["max_context"] for cfg in calls], [4096, 4096])
+        self.assertEqual([cfg["max_context"] for cfg in calls], [4096, 4096, 4096])
 
     def test_sweep_controls_are_respected(self):
         calls, _ = self.run_cli("--max-runs", "1")
@@ -1779,7 +1866,7 @@ class QuickComparisonTests(unittest.TestCase):
         anchor = dict(gpu_topology="single", max_context=16384, drafter="dflash2", spec=8,
                       suffix_draft=3, kv="int8", ple_io="ram")
         long = dict(anchor, max_context=262144, spec=0, drafter="mtp", suffix_draft=5, ple_io="direct")
-        args = SimpleNamespace(isolate="", compare_config="", use_case="single")
+        args = SimpleNamespace(isolate="", compare_config="", use_case="single", workload="auto")
         shares = {"int8": .377, "nvfp4": .8122}
         fit = SimpleNamespace(check=lambda c: FitVerdict(ok=True, verdict="ram",
                                                           experts_on_gpu_share=shares[c["kv"]]))
@@ -2905,6 +2992,11 @@ class ProbeAndLedgerTests(unittest.TestCase):
                 info = probe._probe_pack(Path(f.name))
                 self.assertTrue(info.has_drafter)
                 self.assertEqual(info.has_dspark, section.startswith("dspark"))
+            model.return_value.read.return_value = b'{"dspark":{"source":"mtp"}}'
+            model.return_value.names.return_value = ["gguf"]
+            info = probe._probe_pack(Path(f.name))
+            self.assertTrue(info.has_dspark and info.has_drafter)
+            self.assertEqual(info.drafter_label, "DSpark")
 
     def test_alternate_table_plans_keep_gpu_topology(self):
         sample = make_probe()

@@ -2878,7 +2878,9 @@ impl Forge {
             if let Some(candidates) = doc["candidates"].as_array().filter(|c| !c.is_empty()) {
                 let changes = differences(&candidates.iter().collect::<Vec<_>>());
                 for (i, candidate) in candidates.iter().enumerate() {
-                    let title = if candidate["source"] == "saved" {
+                    let title = if candidate["source"] == "stock" {
+                        "Basalt defaults".into()
+                    } else if candidate["source"] == "saved" {
                         "Saved settings".into()
                     } else {
                         format!("Candidate {}", i + 1)

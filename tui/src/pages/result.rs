@@ -1616,7 +1616,9 @@ fn plan_body(app: &App, doc: &Value, d: &mut Doc) {
         let changes = differences(&candidates.iter().collect::<Vec<_>>());
         for (i, candidate) in candidates.iter().enumerate() {
             d.gap();
-            let name = if candidate["source"] == "saved" {
+            let name = if candidate["source"] == "stock" {
+                "Basalt defaults".into()
+            } else if candidate["source"] == "saved" {
                 "Saved settings".into()
             } else {
                 format!("Candidate {}", i + 1)

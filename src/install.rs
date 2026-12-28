@@ -750,14 +750,24 @@ pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
     };
 
     let engine = bin_path(&root, "basalt");
-    // Doctor probes hardware independently of the Python and optimizer checks.
+    let python_path = resolve_python(&root, python_override);
+    let check_machine = |root: &Path, engine: &Path, python: &Path| {
+        let interpreter = python.to_string_lossy();
+        run_quick(
+            engine,
+            &["doctor", "--json", "--python", &interpreter],
+            root,
+        )
+    };
+    // Check the same interpreter Forge uses to launch the optimizer.
     // Collect its result last so the displayed check order stays stable.
     let doctor = engine.is_file().then(|| {
         let engine = engine.clone();
         let root = root.clone();
+        let python = python_path.clone();
         std::thread::Builder::new()
             .name("basalt-doctor".into())
-            .spawn(move || run_quick(&engine, &["doctor", "--json"], &root))
+            .spawn(move || check_machine(&root, &engine, &python))
     });
     if engine.is_file() {
         match run_quick(&engine, &["--version"], &root) {
@@ -829,7 +839,6 @@ pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
         }
     };
 
-    let python_path = resolve_python(&root, python_override);
     let python_exists = python_path.is_file();
     report.python = python_path.to_string_lossy().into_owned();
     if python_exists {
@@ -976,7 +985,7 @@ pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
             Ok(worker) => worker
                 .join()
                 .unwrap_or_else(|_| Err("Machine check interrupted".into())),
-            Err(_) => run_quick(&engine, &["doctor", "--json"], &root),
+            Err(_) => check_machine(&root, &engine, &python_path),
         };
         match result {
             Ok(out) => {
@@ -1000,13 +1009,25 @@ pub fn validate_install(root: &Path, python_override: &str) -> InstallReport {
                     .flatten()
                     .filter(|check| check["status"] == "fail")
                     .collect();
-                let port_only = !failures.is_empty() && failures.iter().all(|c| c["id"] == "port");
+                let server_only = !failures.is_empty()
+                    && failures
+                        .iter()
+                        .all(|c| c["id"] == "port" || c["id"] == "python");
                 let messages = failures
                     .iter()
                     .filter_map(|c| c["message"].as_str().or_else(|| c["id"].as_str()))
                     .collect::<Vec<_>>()
                     .join(" · ");
-                let (status, detail) = if port_only {
+                let (status, detail) = if server_only
+                    && failures.iter().any(|c| c["id"] == "python")
+                {
+                    (
+                        CheckStatus::Warn,
+                        format!(
+                            "{summary} · {messages} · Fix Python before running server workloads."
+                        ),
+                    )
+                } else if server_only {
                     (
                         CheckStatus::Warn,
                         format!(
@@ -1220,6 +1241,7 @@ if [ "$1" = "--version" ]; then
   exit 0
 fi
 if [ "$1" = "doctor" ]; then
+  test "$3" = "--python" && test -n "$4" || exit 1
   echo '{"ok":true,"gpus":[{"name":"Test GPU","vram_mib":16384}],"driver":{"name":"1.2","cuda":"13.0"}}'
   exit 0
 fi
@@ -1340,6 +1362,23 @@ exit 2
         let mut doc = serde_json::json!({"ram":{"total_mib":129024,"available_mib":119808}});
         limit_ram(&mut doc, root, "0::/child");
         assert!(describe_doctor(&doc).contains("110 GiB RAM (90 GiB available)"));
+    }
+
+    #[test]
+    fn missing_server_dependencies_allow_benchmarks() {
+        let temp = Temp::new("server-python");
+        let root = fake_install(&temp, "install");
+        write_exec(
+            &root.join("bin/basalt"),
+            r#"#!/bin/sh
+if [ "$1" = --version ]; then echo v1; exit 0; fi
+echo '{"ok":false,"checks":[{"id":"python","status":"fail","message":"missing pypdf"}]}'
+exit 1
+"#,
+        );
+        let report = validate_install(&root, "");
+        assert!(report.valid);
+        assert!(report.warnings.join(" ").contains("missing pypdf"));
     }
 
     #[test]

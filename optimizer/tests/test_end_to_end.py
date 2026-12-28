@@ -17,6 +17,7 @@ import fake_engine  # noqa: E402
 
 # The two trials of a real Quick run of this model with Basalt v0.11.0.
 FIRST, SECOND = fake_engine.RECORDED["trials"]
+STOCK = dict(FIRST, decode=75.0)
 
 
 class EndToEnd(unittest.TestCase):
@@ -94,22 +95,23 @@ class EndToEnd(unittest.TestCase):
         self.assertTrue(any(t.get("repeat_reason") == "Close decode rates" and t["valid_reps"] == 5 for t in ok))
 
     def test_quick_run_saves_the_profile_it_measured(self):
-        self.install(FIRST, SECOND)
+        self.install(STOCK, FIRST, SECOND)
         code, outcome, stderr = self.finish(self.start())
         self.assertEqual(code, 0, stderr)
         self.assertTrue(outcome["valid"])
         self.assertEqual([(t["status"], t["tg_tps"], t["pp_tps"]) for t in outcome["trials"]],
-                         [("OK", t["decode"], t["prefill"]) for t in (FIRST, SECOND)])
+                         [("OK", t["decode"], t["prefill"]) for t in (STOCK, FIRST, SECOND)])
         saved = json.loads(self.profile.read_text(encoding="utf-8"))["models"][0]
         self.assertEqual(saved["model"], str(self.model))
         self.assertEqual((saved["kv"], saved["max-context"]), ("fp8", 180224))
-        measured = fake_engine.benchmarks(self.basalt)[1]
+        self.assertNotIn("--kv", fake_engine.benchmarks(self.basalt)[0])
+        measured = fake_engine.benchmarks(self.basalt)[2]
         for flag in ("kv", "max-context", "spec", "suffix-draft"):
             self.assertEqual(str(saved[flag]), fake_engine.value(measured, f"--{flag}"), flag)
         self.assertTrue((self.run_dir / "report.html").is_file())
 
     def test_resume_after_stop_keeps_the_finished_trial(self):
-        self.install(FIRST, {"hang": True})
+        self.install(STOCK, {"hang": True})
         process = self.start()
         try:
             deadline = time.monotonic() + 30
@@ -122,15 +124,15 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(list(self.trials()), ["t001"])
         self.assertFalse(self.profile.exists())
 
-        fake_engine.script(self.basalt, [SECOND])
+        fake_engine.script(self.basalt, [FIRST, SECOND])
         code, outcome, stderr = self.finish(self.start("--resume", str(self.run_dir)))
         self.assertEqual(code, 0, stderr)
-        self.assertEqual(len(fake_engine.benchmarks(self.basalt)), 1, "only the stopped trial runs again")
+        self.assertEqual(len(fake_engine.benchmarks(self.basalt)), 2, "the finished stock trial is reused")
         trials = self.trials()
         self.assertEqual({tid: t["status"] for tid, t in trials.items()},
-                         {"t001": "OK", "t002": "STOPPED", "t003": "OK"})
+                         {"t001": "OK", "t002": "STOPPED", "t003": "OK", "t004": "OK"})
         self.assertIn("Re-run of t002", trials["t003"]["retry_reason"])
-        self.assertEqual({t["trial_id"] for t in outcome["trials"]}, {"t001", "t003"})
+        self.assertEqual({t["trial_id"] for t in outcome["trials"]}, {"t001", "t003", "t004"})
         self.assertTrue(self.profile.is_file())
 
     def test_engine_failure_is_reported_and_the_run_can_be_resumed(self):
@@ -142,7 +144,7 @@ class EndToEnd(unittest.TestCase):
         self.assertFalse(self.profile.exists())
 
         # Once the engine works again, the same run can be resumed.
-        fake_engine.script(self.basalt, [FIRST, SECOND])
+        fake_engine.script(self.basalt, [STOCK, FIRST, SECOND])
         code, outcome, stderr = self.finish(self.start("--resume", str(self.run_dir)))
         self.assertEqual(code, 0, stderr)
         self.assertTrue(outcome["valid"])

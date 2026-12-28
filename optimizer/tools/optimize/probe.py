@@ -44,6 +44,7 @@ class HardwareInfo:
     unified_memory: bool = False
     gpus: list[GpuInfo] = field(default_factory=list)
     engine_version: str = ""
+    python_error: str = ""
 
 
 @dataclass
@@ -405,10 +406,13 @@ def _probe_hardware(engine_bin: str, bench_bin: str, device_bin: str) -> Hardwar
     rc, version, _ = _run_cmd([engine_bin, "--version"], timeout=5)
     if rc == 0:
         hw.engine_version = version.strip().lstrip("v")
-    rc, out, _ = _run_cmd([engine_bin, "doctor", "--json"], timeout=30)
+    rc, out, _ = _run_cmd([engine_bin, "doctor", "--json", "--python", sys.executable], timeout=30)
     if out.strip():
         try:
             doc = json.loads(out)
+            for check in doc.get("checks") or []:
+                if check.get("id") == "python" and check.get("status") == "fail":
+                    hw.python_error = check.get("message") or "Basalt rejected this Python environment."
             drv = doc.get("driver") or {}
             hw.driver = str(drv.get("name", ""))
             hw.cuda = str(drv.get("cuda", ""))
@@ -584,6 +588,10 @@ def _drafter_label(meta, names):
     labels = [label for key, label in (("dspark", "DSpark"), ("dflash2", "DFlash2"),
                                       ("dmtp", "DMTP"), ("mtp", "MTP"))
               if any(n.split("/")[0] == key for n in names)]
+    # Some converters store the draft tensors inside the main GGUF section.
+    for key, label in (("assistant", "Gemma Assistant"), ("drafter", "Drafter"), ("dspark", "DSpark")):
+        if isinstance(meta.get(key), dict) and meta[key] and label not in labels:
+            labels.append(label)
     dfly = meta.get("dfly2")
     if isinstance(dfly, dict) or any(n.startswith("dfly") for n in names):
         labels.append("DFly2.1" if isinstance(dfly, dict) and dfly.get("logit_correction_rank") == 128
@@ -735,7 +743,9 @@ def _probe_pack(model_path: Path) -> PackInfo:
     info.has_mtp = bool({"mtp/dense", "mtp/experts"} & names)
     info.has_dflash2 = "dflash2" in names
     info.has_dmtp = "dmtp" in names
-    info.has_dspark = bool({"dspark", "dspark/gguf"} & names)
+    info.has_dspark = bool({"dspark", "dspark/gguf"} & names) or (
+        isinstance(meta.get("dspark"), dict) and bool(meta["dspark"])
+    )
     info.has_drafter = info.has_dspark or info.has_mtp or info.has_dflash2 or info.has_dmtp or any("draft" in n or "dfly" in n for n in names)
     info.drafter_label = _drafter_label(meta, names)
     info.has_drafter |= bool(info.drafter_label)

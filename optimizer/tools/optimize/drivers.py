@@ -383,6 +383,7 @@ def run_bench_trial(
             if len(steady) > 1:
                 accepted = [s["tps"] for s in steady]
                 spread = _spread_pct(accepted, statistics.median(accepted))
+        metrics.setdefault("prefill_spread_pct", {})[str(depth)] = spread
         if spread > 15:
             rates = ", ".join(f"{rate:,.1f}" for rate in accepted)
             anomalies.append(f"Prefill at {depth:,} tokens varied by {spread:.1f}% across passes ({rates} t/s).")
@@ -451,7 +452,7 @@ def watch_forge() -> None:
 
 
 def _spawn_server(cmd, stderr_f):
-    kwargs = {"stdout": subprocess.DEVNULL, "stderr": stderr_f}
+    kwargs = {"stdout": stderr_f, "stderr": subprocess.STDOUT}
     if sys.platform == "win32":
         return subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP, **kwargs)
     return subprocess.Popen(
@@ -770,6 +771,7 @@ def run_server_trial(
         engine_bin,
         "serve",
         model_path,
+        "--python", sys.executable,
         "--host", "127.0.0.1",
         "--port", str(port),
         *srv_flags,
@@ -1017,6 +1019,7 @@ def run_server_trial(
             "warmup_note": warmup,
             "min_stream_tps": min_s,
             "ttft_ms": ttft_ms,
+            "ttft_spread_pct": _spread_pct(wave_ttfts, ttft_ms),
             "ttft_min_ms": ttft_min_ms,
             "ttft_max_ms": ttft_max_ms,
             "cache_hit_pct": cache_hit_pct,

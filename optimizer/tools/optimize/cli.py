@@ -64,6 +64,7 @@ from .report import (
     format_terminal_report,
     profile_candidates,
     workload_pick,
+    selected_metric,
     select_picks,
     select_retry_targets,
     write_basalt_config,
@@ -440,7 +441,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--serve-port", type=int, default=0, help="Saved profile port (0 chooses an available port)")
     ap.add_argument("--instant-config", default="", help="Write a probe-derived basalt_config.json immediately and exit (no sweeps)")
     ap.add_argument("--use-case", choices=["auto", "single", "max-context", "agents", "multi-user", "all"], default="auto")
-    ap.add_argument("--quick", action="store_true", help="Compare two prioritized profiles, retry failed candidates. Use --exhaustive for the full quick array.")
+    ap.add_argument("--quick", action="store_true", help="Compare Basalt defaults and two tuned profiles. Retest close results when budget permits.")
     ap.add_argument("--full", action="store_true", help="Thorough sweep (3 reps + confirm)")
     ap.add_argument("--workload", choices=["auto", "conv", "struct", "prose", "coding", "chat",
                                           "service", "followup", "quality", "prefill", "memory", "throughput"],
@@ -773,7 +774,8 @@ def _memory_previews(probe, fit, anchor, candidates, factors):
     """Price exact variations with a bounded number of engine calls."""
     if fit is None:
         return []
-    options = [(f"Candidate {i}", c) for i, c in enumerate(candidates, 1)]
+    options = [("Basalt defaults" if c.get("source") == "stock" else f"Candidate {i}", c)
+               for i, c in enumerate(candidates, 1)]
     if not options:
         options.append(("Starting profile", anchor))
         for name, title in (("max_context", "Context"), ("kv", "KV"), ("gpu_topology", "Placement")):
@@ -813,7 +815,116 @@ def _untested_placement(probe, uc):
     return " Basalt found no supported multi-GPU placement for this pack and goal."
 
 
-def _quick_plan(anchor, design, probe, uc, baseline, args, fit=None, levels=()):
+def _engine_default(anchor, pins, args, probe):
+    """Omit tuning flags while retaining hard constraints and workload size."""
+    if args.isolate or args.compare_config or (args.max_runs == 1 and not args.resume) or args.factor:
+        return None
+    cfg = dict(pins, source="stock")
+    for key in ("max_context", "max_running", *RESERVES):
+        if key in anchor:
+            cfg[key] = anchor[key]
+    if (args.min_kv != "auto" or probe.pack.arch == "glm5next") and "kv" in anchor:
+        cfg["kv"] = anchor["kv"]
+    return normalize_trial(_apply_vision(cfg, probe, args), probe)
+
+
+def _kv_challenger(anchor, levels, probe, uc):
+    if uc.name != "single" or anchor.get("kv") not in ("fp16", "int8"):
+        return None
+    other = "int8" if anchor["kv"] == "fp16" else "fp16"
+    if other not in levels:
+        return None
+    candidate = normalize_trial(dict(anchor, kv=other), probe)
+    if candidate.get("kv_resident") != anchor.get("kv_resident"):
+        return None
+    return candidate
+
+
+def _workload_challenger(anchor, factors, levels, probe, uc, workload):
+    # Vary just one supported, unpinned setting before the wider design.
+    priorities = {"chat": ("prompt_cache", "kv_pool"), "followup": ("conversation_cache_mib", "prompt_cache"),
+                  "coding": ("suffix_draft", "spec"), "service": ("kv_pool", "max_running"),
+                  "prefill": ("prefill_cpu_share", "prefill")}
+    for name in priorities.get(workload, ()):
+        values = next((f.levels for f in factors if f.name == name), ())
+        if name in anchor and len(values) > 1:
+            other = next((v for v in reversed(values) if v != anchor[name]), None)
+            if other is not None:
+                return dict(anchor, **{name: other})
+    return _kv_challenger(anchor, levels, probe, uc)
+
+
+def _completed(row, workload):
+    if row.get("status") != "OK":
+        return False
+    if workload in ("service", "followup"):
+        service = row.get("service") or {}
+        return service.get("failed") == 0 and service.get("unstarted") == 0
+    return True
+
+
+def _stock_gap(stock, candidate, uc, workload):
+    """Positive means the challenger improves the actual workload objective."""
+    if any(stock.get(k) != candidate.get(k) for k in ("context", "fixtures", "streams_total", "prompt_target")):
+        return None
+    pair = [stock, candidate]
+    a, b = [selected_metric(row, uc.objective, workload, pair) for row in pair]
+    key = a.get("metric_key")
+    required = {"chat": "ttft_ms", "followup": "followup_ms", "prefill": "pp_tps",
+                "service": "service_goodput_rps"}
+    if not key or key != required.get(workload, key) or key != b.get("metric_key"):
+        return None
+    if a.get("metric_depth") != b.get("metric_depth"):
+        return None
+    left, right = a["metric_value"], b["metric_value"]
+    if left <= 0 or right <= 0:
+        return None
+    def spread(row):
+        if key == "pp_tps":
+            return (row.get("prefill_spread_pct") or {}).get(str(a.get("metric_depth")), 0)
+        if key == "ttft_ms":
+            return row.get("ttft_spread_pct", 0)
+        return row.get("spread_pct") or 0
+    margin = max(3.0, *(spread(r) for r in pair))
+    sign = -1 if key in ("ttft_ms", "followup_ms") else 1
+    return sign * (right / left - 1) * 100, margin
+
+
+def _stock_decision(stock, candidate, uc, workload, repeat):
+    if not _completed(stock, workload):
+        return candidate, "Basalt defaults did not complete the workload."
+    if not _completed(candidate, workload):
+        return stock, "The tuned profile did not complete the workload."
+    gap = _stock_gap(stock, candidate, uc, workload)
+    if gap is None or workload in ("memory", "quality"):
+        return candidate, ""
+    gain, margin = gap
+    noisy = any(r.get("anomalies") for r in (stock, candidate))
+    if abs(gain) <= margin or noisy:
+        # Reverse load order. Do not promote a single lucky repeat.
+        pair = repeat(candidate, stock)
+        if pair:
+            second, base = pair
+            if not _completed(base, workload):
+                if _completed(second, workload):
+                    return second, "Basalt defaults failed the retest. Only the tuned profile completed it."
+                return None, "Neither profile completed the retest."
+            if not _completed(second, workload):
+                return base, "Only Basalt defaults completed the retest."
+            check = _stock_gap(base, second, uc, workload)
+            if check and not any(r.get("anomalies") for r in pair):
+                if check[0] > check[1] and gain > 0:
+                    return second, "A reverse-order retest confirmed the tuned profile."
+                return base, "Kept Basalt defaults after a close or noisy reverse-order comparison."
+        if stock.get("anomalies") and not candidate.get("anomalies"):
+            return candidate, "Basalt defaults were unstable. The comparison is inconclusive."
+        return stock, "Kept Basalt defaults because the gain could not be confirmed."
+    if gain < 0:
+        return stock, "Basalt defaults won the matched workload comparison."
+    return candidate, f"Tuned profile improved the workload score by {gain:.1f}% over Basalt defaults."
+
+
+def _quick_plan(anchor, design, probe, uc, baseline, args, fit=None, levels=(), factors=()):
     """Preview and execution must prioritize the same first two candidates."""
     if args.isolate:
         pins = _parse_pins(args.pin)
@@ -860,6 +971,9 @@ def _quick_plan(anchor, design, probe, uc, baseline, args, fit=None, levels=()):
         reference = _auto_reference(choices[0], baseline, probe)
         if reference:
             anchor, choices[0] = choices[0], anchor
+    challenger = _workload_challenger(anchor, factors, levels, probe, uc, args.workload)
+    if challenger and not reference and not (choices and choices[0].get("max_context", 0) > anchor.get("max_context", 0)):
+        choices = [challenger, *(c for c in choices if c != challenger)]
     return anchor, choices, reference
 
 
@@ -1171,7 +1285,7 @@ def _execute(ap, a):
         a.levels, a.reps and not (a.compare_config or a.isolate), factor_overrides, has_targets,
     ))
 
-    if (quick_pair and not a.reps and uc_names == ["single"] and probe.pack.has_ple
+    if (quick_pair and a.compare_config and not a.reps and uc_names == ["single"] and probe.pack.has_ple
             and 0 < probe.hardware.ram_available_mib * 1024**2 < probe.pack.total_bytes):
         reps = 2
 
@@ -1179,7 +1293,7 @@ def _execute(ap, a):
         ap.error("Compare requires Quick without advanced sweep options or targets.")
     if a.isolate and not quick_pair:
         ap.error("Controlled comparisons require Quick without advanced sweep options or targets.")
-    if not a.reps and (a.isolate or (quick_pair and a.use_case == "auto" and not a.compare_config)
+    if not a.reps and (a.isolate or (quick_pair and not a.compare_config)
                        or a.workload in ("coding", "chat", "service", "followup", "quality")
                        or a.use_case in ("agents", "multi-user")):
         reps = 3
@@ -1202,6 +1316,9 @@ def _execute(ap, a):
             return replace(spec, fixtures="conv")
         return spec
 
+    if do_run and any(workload(name).driver == "server" for name in uc_names) and probe.hardware.python_error:
+        ap.error(f"Basalt server Python check failed. {probe.hardware.python_error} "
+                 "Run uv sync --frozen in the Basalt folder and select its .venv interpreter.")
     resolved_model = str(Path(model_path).resolve())
     fit_cache = None if a.no_fit_prune else FitCache(engine_bin, resolved_model, probe)
     if not do_run:
@@ -1257,7 +1374,7 @@ def _execute(ap, a):
         if quick_pair:
             try:
                 levels = next((f.levels for f in factors if f.name == "kv"), ())
-                anchor, choices, reference = _quick_plan(anchor, cfgs, probe, uc, baseline, a, fit_cache, levels)
+                anchor, choices, reference = _quick_plan(anchor, cfgs, probe, uc, baseline, a, fit_cache, levels, factors)
             except ValueError as exc:
                 ap.error(str(exc))
             planned = min(a.max_runs if a.max_runs > 0 else 2, 2, 1 + len(choices))
@@ -1270,6 +1387,14 @@ def _execute(ap, a):
             anchor = preview_candidates[0]
         else:
             anchor = normalize_trial(_apply_vision(anchor, probe, a), probe)
+        tuned_anchor = anchor
+        stock = _engine_default(anchor, pins, a, probe)
+        if stock:
+            planned = min(planned + 1, a.max_runs or planned + 1)
+            if preview_candidates:
+                preview_candidates = [stock, *preview_candidates][:planned]
+                anchor = stock
+            oa_name += " + Basalt defaults"
         # Show which levels the initial design actually uses. Extra columns
         # beyond the array's capacity stay fixed until a later refinement.
         design = preview_candidates or [
@@ -1305,7 +1430,7 @@ def _execute(ap, a):
             "factors": factor_plan,
         }
         if uc.name == "max-context":
-            plan_doc["memory_context"] = memory_context(probe, anchor, factors, pins, a.max_ctx, fit_cache)
+            plan_doc["memory_context"] = memory_context(probe, tuned_anchor, factors, pins, a.max_ctx, fit_cache)
         if device is None:
             plan_doc["placement_support"] = support
         if a.isolate == "gpu":
@@ -1428,6 +1553,7 @@ def _execute(ap, a):
 
     def context_for(uc: Any) -> dict[str, Any]:
         return {
+            **({"server_python": sys.executable} if uc.driver == "server" else {}),
             "measurement_version": (4 if uc.driver == "server" and uc.name not in legacy_prompts
                                     else 3 if uc.name == "agents" and not legacy_agents else 2),
             **({"quality_version": quality_version} if a.workload == "quality" else {}),
@@ -1477,9 +1603,9 @@ def _execute(ap, a):
         )
 
     def execute_cfg(cfg: dict[str, Any], uc: Any, context: dict[str, Any], *,
-                    confirm=False, retry_key="", recheck=False) -> dict[str, Any]:
+                    confirm=False, retry_key="", recheck=False, reuse_only=False) -> dict[str, Any] | None:
         nonlocal trial_counter
-        if not (a.compare_config or a.isolate or retry_key):
+        if not (a.compare_config or a.isolate or retry_key or cfg.get("source") == "stock"):
             cfg = _size_context(cfg, probe, uc, a)
         if not retry_key or confirm:
             cfg = _apply_vision(cfg, probe, a)
@@ -1490,6 +1616,8 @@ def _execute(ap, a):
         existing = ledger.get(ckey)
         reusable = (not a.compare_config and not a.isolate and not confirm and existing is not None
                     and existing.get("status") == "OK" and not existing.get("anomalies"))
+        if reuse_only:
+            return existing if reusable else None
         tid = f"t{offset + trial_counter + 1:03d}"
         retrying = bool(confirm and (a.retry_flagged or a.retry_trial or recheck))
         res = None if reusable or confirm or a.compare_config or a.isolate else cache.get(ckey, uc)
@@ -1622,19 +1750,26 @@ def _execute(ap, a):
         if not controlled and other[uc.objective] <= base[uc.objective] * GPU_GAIN:
             return
         budget = a.max_runs - trial_counter if a.max_runs else None
-        evidence = _confirm_placement(base, other, uc, probe, measure, fit_cache, reps, budget, controlled)
+        def placement_load(cfg, goal, passes):
+            nonlocal trial_counter
+            trial_counter += 1
+            return measure(cfg, goal, passes)
+
+        evidence = _confirm_placement(base, other, uc, probe, placement_load, fit_cache, reps, budget, controlled)
         other["gpu_confirmation"] = evidence
         diagnostics.event("gpu_confirmation", **evidence)
         view = build_result_view(rows, uc.objective, use_case=uc.name, probe=probe)
         ledger.record_picks(uc.name, uc.objective, view["picks"])
 
     def finalize(uc_final, final_trials, effects_last, morris_last, ceiling_info, oob_final):
-        report_txt = format_terminal_report(
-            probe, baseline, final_trials, effects_last, morris_last, oob_final,
-            engine_bin=engine_bin, model_path=resolved_model,
-            metric_key=uc_final.objective, ceiling_info=ceiling_info,
-        )
-        eligible, gpu_note = profile_candidates(final_trials, probe, uc_final.objective)
+        def candidates():
+            complete = [t for t in final_trials if _completed(t, a.workload)]
+            return profile_candidates(complete, probe, uc_final.objective)
+
+        eligible, gpu_note = candidates()
+        stock = next((t for t in reversed(eligible) if t["config"].get("source") == "stock"), None)
+        if stock and uc_final.name != "max-context" and a.workload not in ("memory", "quality"):
+            eligible = [t for t in eligible if t["config"].get("source") != "stock"] or [stock]
         picks = select_picks(eligible, metric_key=uc_final.objective)
         best = picks.get("balanced") or picks.get("fastest")
         reason = "Highest measured throughput among eligible profiles."
@@ -1706,6 +1841,29 @@ def _execute(ap, a):
                                    " Use Rerun unstable trials before giving up this context.")
         if best and a.workload in ("chat", "followup", "service", "quality", "memory", "prefill", "throughput", "coding"):
             best, reason = workload_pick(eligible, uc_final.objective, a.workload, best)
+        if stock and best and stock not in eligible:
+            def repeat(tuned, default):
+                if a.retry_flagged or a.retry_trial or (a.max_runs and trial_counter + 2 > a.max_runs):
+                    return None
+                pair = []
+                # Preserve the original measurements if a paired reload is interrupted.
+                for prior in (tuned, default):
+                    context = dict(context_for(uc_final), repeat_of=prior["trial_id"])
+                    row = execute_cfg(dict(prior["config"]), uc_final, context, confirm=True, recheck=True)
+                    pair.append(row)
+                    all_trials.append(row)
+                    final_trials.append(row)
+                    if len(pair) == 1 and _host_memory_failed([row]):
+                        return None
+                return pair
+
+            best, note = _stock_decision(stock, best, uc_final, a.workload, repeat)
+            eligible, gpu_note = candidates()
+            if best and best not in eligible:
+                best = next((t for t in reversed(eligible) if t["config"].get("source") == "stock"), None)
+                note = "Kept Basalt defaults because the repeat did not confirm GPU placement."
+            if note:
+                reason = note
         if a.compare_config and best:
             other = next((t for t in final_trials if t is not best and t["status"] == "OK"), None)
             name = "Saved profile" if best["config"].get("source") == "saved" else "Forge"
@@ -1804,7 +1962,11 @@ def _execute(ap, a):
         if a.json:
             print(json.dumps(outcome, indent=2))
         else:
-            print(report_txt)
+            print(format_terminal_report(
+                probe, baseline, final_trials, effects_last, morris_last, oob_final,
+                engine_bin=engine_bin, model_path=resolved_model,
+                metric_key=uc_final.objective, ceiling_info=ceiling_info,
+            ))
             if cfg_path:
                 print(recommendation["reason"], "Confidence:", recommendation["confidence"])
                 if recommendation.get("memory_note"):
@@ -1884,6 +2046,8 @@ def _execute(ap, a):
                         saved_oob)
 
     for uc_name in uc_names:
+        if a.max_runs > 0 and trial_counter >= a.max_runs:
+            break
         uc = workload(uc_name)
         metric_key = uc.objective
         try:
@@ -1918,9 +2082,19 @@ def _execute(ap, a):
             _, design = select_orthogonal_array(factors, max_levels=max_levels, defaults=anchor)
             try:
                 levels = next((f.levels for f in factors if f.name == "kv"), ())
-                first, quick_choices, reference = _quick_plan(anchor, design, probe, uc, baseline, a, fit_cache, levels)
+                first, quick_choices, reference = _quick_plan(anchor, design, probe, uc, baseline, a, fit_cache, levels, factors)
             except ValueError as exc:
                 ap.error(str(exc))
+        # Reserve the last available trial for the goal's anchor.
+        stock_cfg = _engine_default(first, pins, a, probe)
+        if previous and not any((t.get("config") or {}).get("source") == "stock" for t in previous):
+            stock_cfg = None  # Preserve interrupted runs started with an older design.
+        stock_row = execute_cfg(stock_cfg, uc, context, reuse_only=a.max_runs == trial_counter + 1) if stock_cfg else None
+        if stock_row:
+            all_trials.append(stock_row)
+            if _host_memory_failed([stock_row]):
+                trials_by_uc[uc.name] = [stock_row]
+                return finalize(uc, [stock_row], [], [], None, {})
         anchor_res = execute_cfg(first, uc, context)
         uc_trials.append(anchor_res)
         all_trials.append(anchor_res)
@@ -1930,6 +2104,8 @@ def _execute(ap, a):
             target_ctx=a.target_ctx, min_stream_tps=a.min_stream_tps,
         ):
             print("Target met by baseline anchor config; stopping early.", file=sys.stderr if a.json else sys.stdout)
+            if stock_row:
+                uc_trials.insert(0, stock_row)
             trials_by_uc[uc.name] = uc_trials
             effects_by_uc[uc.name] = uc_effects
             morris_by_uc[uc.name] = uc_morris
@@ -1968,6 +2144,13 @@ def _execute(ap, a):
         cur_factors = factors
         adaptive = (a.full and not a.exhaustive and not has_targets and not factor_overrides
                     and not a.confirm and uc.name == "single" and a.workload in ("auto", "throughput"))
+        if quick_choices is None and not factor_overrides:
+            levels = next((f.levels for f in factors if f.name == "kv"), ())
+            candidate = _workload_challenger(anchor, factors, levels, probe, uc, a.workload)
+            if candidate and (not a.max_runs or trial_counter < a.max_runs):
+                trial = execute_cfg(candidate, uc, context)
+                uc_trials.append(trial)
+                all_trials.append(trial)
         if adaptive:
             for candidate in _controlled_trials(anchor_res, factors, probe, pins, peer_devices or device is not None):
                 if a.max_runs > 0 and trial_counter >= a.max_runs:
@@ -1994,7 +2177,7 @@ def _execute(ap, a):
                         continue
                 if quick_pair and sum(t["status"] == "OK" for t in uc_trials) >= 2:
                     break
-                if quick_pair and (len(uc_trials) >= 4 or _host_memory_failed(uc_trials)):
+                if quick_pair and (len(uc_trials) + int(stock_row is not None) >= 4 or _host_memory_failed(uc_trials)):
                     cause = "a host memory failure" if _host_memory_failed(uc_trials) else "four attempts"
                     print(f"Stopping Quick after {cause}.", file=sys.stderr)
                     break
@@ -2078,6 +2261,8 @@ def _execute(ap, a):
             if adaptive:
                 cur_factors = _screen_levels(cur_factors, uc_trials, metric_key)
 
+        if stock_row:
+            uc_trials.insert(0, stock_row)
         if uc_name == uc_names[-1]:
             confirm_finalists(uc, uc_trials)
         do_ceil = a.probe_ceiling if a.probe_ceiling is not None else (uc.probe_ceiling and not a.no_probe_ceiling)
@@ -2097,8 +2282,8 @@ def _execute(ap, a):
         morris_by_uc[uc.name] = uc_morris
         factors_by_uc[uc.name] = cur_factors
 
-    uc_final = workload(uc_names[-1])
-    final_trials = trials_by_uc.get(uc_final.name, [])
+    uc_final = workload(next(reversed(trials_by_uc)))
+    final_trials = trials_by_uc[uc_final.name]
     final_factors = factors_by_uc.get(uc_final.name, [])
     effects_last = effects_by_uc.get(uc_final.name, [])
     morris_last = morris_by_uc.get(uc_final.name, [])

@@ -251,6 +251,9 @@ pub fn markdown(result: &ResultData, history: &[String]) -> String {
         }
         let cfg = &t["config"];
         let mut placement = cfg["gpu_topology"].as_str().unwrap_or("single").to_owned();
+        if cfg["source"] == "stock" {
+            placement.push_str(" · Basalt defaults");
+        }
         for detail in ["gpu_order", "gpu_share"] {
             if let Some(value) = cfg[detail].as_str() {
                 placement.push(' ');

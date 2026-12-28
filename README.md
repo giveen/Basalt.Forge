@@ -13,7 +13,7 @@ Basalt Forge is a Linux and Windows desktop app for tuning [Basalt](https://gith
 
 **Windows downloads** are unsigned for this release. In a Windows 11 test with the v0.3.0 executable, Edge warned about an uncommon download and showed an unknown publisher. Defender scanned the file on first launch. Prompts can vary. Keep protections enabled. Download the executable and checksum file from the same [release](https://github.com/giveen/Basalt.Forge/releases/latest), then run `Get-FileHash .\basalt-forge.exe -Algorithm SHA256` in PowerShell and compare the full hash with the Windows entry. A match checks file integrity. It does not identify the publisher. If the hashes differ, do not run the file.
 
-Forge includes the optimizer. You’ll need an existing Basalt installation, Python with NumPy, and a `.basalt` model pack. Live benchmarks also require `bin/basalt-bench`.
+Forge includes the optimizer. You’ll need an existing Basalt installation, Python with NumPy, and a `.basalt` model pack. Live benchmarks also require `bin/basalt-bench`. For server workloads, run `uv sync --frozen` in the Basalt installation and select that environment’s Python in Forge. Forge checks the selected interpreter with Basalt Doctor before launching a server.
 
 ## Create your first profile
 
@@ -134,7 +134,11 @@ Every invocation includes `--basalt-root <root> --model <pack> --json --use-case
 | Preview plan | `--plan-only` with `--quick` or `--full` |
 | Run optimizer | `--run --out <run> --config-out <run>/basalt_config.json --html <run>/report.html` with `--quick` or `--full` |
 
-Quick normally compares two distinct configurations per goal. Auto runs three passes per profile. Single stream normally runs one pass, or two when the pack contains an n-gram table and exceeds available RAM. Repeated measurements show first-pass speed and the median of later passes separately for decode and each prefill depth. The overall median still determines the score. With at least two later passes, Forge checks those passes for prefill variation separately from startup.
+Quick normally measures Basalt defaults and two tuned profiles with three passes each. The control keeps your context, concurrency, precision constraints, reserves and pinned settings. Explicit comparisons, custom factor lists and single-trial budgets retain their own designs. The overall median determines the score. Forge also shows first-pass and subsequent speeds.
+
+If the tuned result is within 3% or the measured spread of the control, or either result is flagged, Forge reloads the two profiles in reverse order when the run budget permits. If the gain remains uncertain, Forge prefers stable Basalt defaults. The trial history includes the additional loads.
+
+For single-stream decode, Forge compares INT8 and FP16 KV at the same context when supported. Chat and follow-up prioritize cache settings, coding prioritizes suffix drafting, service tests KV pool settings and document analysis tests prefill settings when available. The selected workload determines which measurements count toward the recommendation.
 
 Forge prefers drafting when Basalt enables it. Quick keeps the same drafter, speculative window and suffix drafting settings as it increases context. Use **Drafting on vs off** for an explicit comparison or pin `spec=0` to disable drafting.
 
