@@ -783,7 +783,7 @@ def _memory_previews(probe, fit, anchor, candidates, factors):
             continue
         row.update(context=mem.get("context") or row["context"], kv=mem.get("kv") or row["kv"],
                    cards=mem.get("cards") or [], host=mem.get("host") or {},
-                   unified=probe.hardware.unified_memory)
+                   unified=probe.hardware.unified_memory, shared=mem.get("shared"))
     return rows
 
 

@@ -52,6 +52,8 @@ jobs:
           set -euo pipefail
           gh run download "$RUN_ID" -n Basalt-Forge-Linux-x64 -D artifacts/linux
           gh run download "$RUN_ID" -n Basalt-Forge-Linux-x64-portable -D artifacts/portable
+          gh run download "$RUN_ID" -n Basalt-Forge-Linux-arm64 -D artifacts/arm64
+          gh run download "$RUN_ID" -n Basalt-Forge-Linux-arm64-portable -D artifacts/portable-arm64
           gh run download "$RUN_ID" -n Basalt-Forge-Windows-x64 -D artifacts/windows
       - name: Package downloads and checksums
         shell: bash
@@ -59,9 +61,12 @@ jobs:
           set -euo pipefail
           mkdir dist
           cp artifacts/linux/Basalt-Forge-x86_64.AppImage artifacts/windows/basalt-forge.exe dist/
+          cp artifacts/arm64/Basalt-Forge-aarch64.AppImage dist/
+          chmod +x artifacts/portable{,-arm64}/basalt-forge
           tar -C artifacts/portable -czf dist/Basalt-Forge-linux-x86_64.tar.gz basalt-forge
+          tar -C artifacts/portable-arm64 -czf dist/Basalt-Forge-linux-aarch64.tar.gz basalt-forge
           cd dist
-          sha256sum Basalt-Forge-linux-x86_64.tar.gz Basalt-Forge-x86_64.AppImage basalt-forge.exe > SHA256SUMS.txt
+          sha256sum *.tar.gz *.AppImage basalt-forge.exe > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
       - uses: actions/upload-artifact@v7
         with:

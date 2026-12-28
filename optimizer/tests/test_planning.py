@@ -21,6 +21,85 @@ class PlanningTests(unittest.TestCase):
         return {f.name: f.levels for f in factors.build_factor_space(
             self.probe, self.baseline, self.goal, **kwargs)}
 
+    def test_spark_probe_with_missing_nvml_memory(self):
+        from tools.optimize import probe
+        doc = dict(gpus=[dict(name="NVIDIA GB10", arch="12.1", vram_mib=None)],
+                   ram=dict(total_mib=122880, available_mib=102400))
+        replies = [(0, "v1", ""), (0, json.dumps(doc), ""), (0, "0, NVIDIA GB10, N/A, N/A, N/A, N/A, N/A, 580", "")]
+        with patch.object(probe, "_run_cmd", side_effect=replies), patch.object(
+                probe, "_detect_os_name", return_value="Linux"), patch.object(
+                probe, "_cgroup_memory_limits", return_value=(96 << 30, 80 << 30)), patch.object(
+                probe.sys, "platform", "linux"):
+            hw = probe._probe_hardware("basalt", "", "")
+        self.assertTrue(hw.unified_memory)
+        self.assertEqual(hw.gpus[0].free_vram_mib, 81920)
+        self.assertEqual(probe.classify_hardware(hw).total_vram_gib, 96)
+        self.assertEqual(hw.gpus[0].power_limit_w, 0)
+        hw.gpus[0].name, hw.gpus[0].arch = "RTX 5090", "12.0"
+        probe._shared_memory(hw)
+        self.assertFalse(hw.unified_memory)
+
+    def test_spark_strategy_honors_pins(self):
+        p = self.probe
+        p.hardware.unified_memory = True
+        p.hardware.gpus = p.hardware.gpus[:1]
+        p.pack.has_ple = True
+        p.valid_modes = []
+        levels = self.levels()
+        self.assertNotIn("ple_io", levels)
+        self.assertNotIn("ple_row_cache", levels)
+        self.assertEqual(levels["ram_reserve_mib"], [4096])
+        self.assertIn("Spark", factors.capabilities(p)["strategy"][0])
+        cfg = factors.recommend_instant_config(p, self.baseline, self.goal)
+        self.assertNotIn("ple_io", cfg)
+        pins = dict(ple_io="direct", ram_reserve_mib=1024)
+        cfg = factors.recommend_instant_config(p, self.baseline, self.goal, pins=pins)
+        for key, value in pins.items():
+            self.assertEqual(cfg[key], value)
+
+    def test_shared_fit_counts_host_device_and_both_reserves_once(self):
+        p = self.probe
+        p.hardware.unified_memory = True
+        p.hardware.gpus = p.hardware.gpus[:1]
+        p.hardware.ram_available_mib = 80 * 1024
+        mem = dict(cards=[dict(used=60 << 30, reserve=1 << 30, free=2 << 30)],
+                   host=dict(total=16 << 30, available=90 << 30))
+        fit = factors.FitCache("fake", "pack", p)
+        fit._run_plan = Mock(side_effect=lambda flags: factors.FitVerdict(True, "fits", memory=mem))
+        cfg = dict(ram_reserve_mib=4096)
+        result = fit.check(cfg)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.free_vram_min_mib, -1024)
+        row = cli._memory_previews(p, fit, cfg, [], [])[0]
+        self.assertEqual(row["shared"]["remaining"], -(1 << 30))
+        self.assertTrue(fit.check(dict(ram_reserve_mib=3072)).ok)
+        zero = dict(ram_reserve_mib=0, vram_reserve_mib=0)
+        self.assertIn("--ram-reserve-mib", fit.footprint_flags_for(zero, p))
+        saved = factors.config_to_basalt_config(zero, "pack", p)
+        self.assertEqual(saved["engine"]["ram-reserve-mib"], 0)
+        self.assertEqual(saved["engine"]["vram-reserve-mib"], 0)
+        self.assertIsNone(factors.shared_budget(p.hardware, {"cards": [{}]}, cfg))
+        p.hardware.os_name = "Windows"
+        self.assertIsNone(factors.shared_budget(p.hardware, mem, cfg))
+
+    def test_spark_context_search_respects_shared_headroom(self):
+        p = self.probe
+        p.hardware.unified_memory = True
+        p.hardware.gpus = p.hardware.gpus[:1]
+        fit = factors.FitCache("fake", "pack", p)
+
+        def plan(flags):
+            ctx = int(flags[flags.index("--max-context") + 1])
+            self.assertEqual(flags[flags.index("--ram-reserve-mib") + 1], "4096")
+            return factors.FitVerdict(True, "ram", memory=dict(
+                cards=[dict(used=ctx << 20, reserve=1 << 30)],
+                host=dict(total=3 << 30, available=16 << 30, ple_mode="ram"),
+                context=ctx, kv="int8"))
+
+        fit._run_plan = plan
+        estimate = factors.memory_context(p, {"kv": "int8"}, [], {}, 16384, fit)
+        self.assertEqual(estimate["tokens"], 8192)
+
     def test_pack_formats_and_dfly(self):
         from pathlib import Path
         from tools.optimize import probe

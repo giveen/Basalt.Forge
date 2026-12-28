@@ -108,7 +108,9 @@ fn gpu_card(app: &App, index: usize, gpu: &Value, d: &mut Doc) {
         |d| {
             let (memory, used) = memory_cells(gpu);
             d.pair("Memory free", &memory, ui::fg(ui::FG));
-            if let (Some(total), Some(free)) = (gpu["vram_mib"].as_u64(), free_mib(gpu)) {
+            if crate::install::unified_gpu(gpu) {
+                d.muted("CPU and GPU share system RAM.");
+            } else if let (Some(total), Some(free)) = (gpu["vram_mib"].as_u64(), free_mib(gpu)) {
                 let fraction = (total - free) as f64 / total as f64;
                 d.bar("VRAM used", &used, fraction, ui::ACCENT);
             }

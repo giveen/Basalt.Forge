@@ -290,6 +290,16 @@ Forge validates a staged profile with `basalt config check` before replacing a s
 
 </details>
 
+## DGX Spark and Linux ARM64
+
+The development branch supports Linux ARM64. Build Forge on the machine using the instructions below. Use a native [Basalt ARM64 installation](https://github.com/jesdga95/basalt/blob/main/docs/arm64.md) built for the GPU in your system. On a headless Spark, build the terminal edition with `cargo build --release --locked --manifest-path tui/Cargo.toml`.
+
+Forge recognizes GB10 and CUDA compute capability 12.1 even when the driver reports no VRAM size. With a single Spark GPU selected, **Preview** checks GPU allocations, host allocations and both memory reserves against the same available RAM. It respects Linux cgroup limits. A plan needing 60 GiB on the GPU, 16 GiB on the CPU and 5 GiB in reserves is 1 GiB short when 80 GiB is available.
+
+On Spark, Forge starts with a 4 GiB RAM reserve when supported and gives priority to cache, prefill and speculative decoding settings. Basalt chooses expert residency and table storage unless you pin them. Use **Settings** to adjust reserves for other applications. A blank reserve keeps automatic sizing. An explicit zero removes that reserve. Discrete GPUs on ARM64 keep separate RAM and VRAM budgets.
+
+On an ARM64 Linux host with `squashfs-tools` installed, run `cargo build --release --locked` and then `bash packaging/appimage.sh`. The result is `target/Basalt-Forge-aarch64.AppImage`. The portable archive for this architecture is named `Basalt-Forge-linux-aarch64.tar.gz`.
+
 ## Build from source
 
 Use stable Rust with Cargo (2024 edition). On Windows, install the MSVC toolchain and Visual Studio Build Tools with **Desktop development with C++**. On Linux, use a C linker and X11 or XWayland. On Debian or Ubuntu, run the following command.

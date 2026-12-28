@@ -40,17 +40,16 @@ fn embed_windows_icon() {
 /// install the runtime `.so.0` file. Make a linker script that names the
 /// runtime file so a plain `cargo build` still links there.
 fn link_xkbcommon_x11_fallback(out_dir: &Path) {
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+    // A cross build must resolve libraries from the target sysroot.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux")
+        || env::var_os("HOST") != env::var_os("TARGET")
+    {
         return;
     }
-    let dirs = [
-        "/usr/lib/x86_64-linux-gnu",
-        "/usr/lib/aarch64-linux-gnu",
-        "/usr/lib64",
-        "/usr/lib",
-        "/lib/x86_64-linux-gnu",
-        "/lib/aarch64-linux-gnu",
-    ];
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    let usr = format!("/usr/lib/{arch}-linux-gnu");
+    let lib = format!("/lib/{arch}-linux-gnu");
+    let dirs = [usr.as_str(), lib.as_str(), "/usr/lib64", "/usr/lib"];
     for dir in dirs {
         if Path::new(dir).join("libxkbcommon-x11.so").exists() {
             return;

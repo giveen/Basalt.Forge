@@ -231,6 +231,8 @@ def _valid_resident(value, probe):
 
 def _priorities(probe):
     # Only the first columns vary in small experimental designs.
+    if probe.hardware.unified_memory:
+        return ["kv_resident", "prefill", "spec", "suffix_draft"]
     focus = {"qwen4exp": ["gpu_share", "drafter"], "hy4flash": ["ple_io", "ple_row_cache"],
              "deepseek41": ["ple_io", "draft_experts"], "ernie55": ["draft_experts"],
              "mistral5": ["kv_resident", "resident_budget_gib", "pool_workers"],
@@ -252,6 +254,8 @@ def capabilities(probe, factors=()):
         else:
             placement[mode] = plan.get("error") or plan.get("memory_reason") or "No eligible card group."
     strategy = []
+    if probe.hardware.unified_memory:
+        strategy.append("Spark unified memory · CPU and GPU share RAM. Basalt sizes expert and table storage automatically.")
     identity = " · ".join(filter(None, [pack.quant or pack.declared_quant, pack.drafter_label]))
     if identity:
         strategy.append(identity)
@@ -304,6 +308,8 @@ def normalize_trial(cfg: dict[str, Any], probe: ProbeResult) -> dict[str, Any]:
 
 def _pack_reserve(probe: ProbeResult) -> int:
     hw = probe.hardware
+    if hw.unified_memory and hw.os_name == "Linux" and _flag_supported_for_arch("ram-reserve-mib", probe):
+        return 4096
     if (hw.ram_total_mib and probe.pack.total_bytes > hw.ram_total_mib * 1024**2
             and _flag_supported_for_arch("ram-reserve-mib", probe)):
         return min(12288, max(1024, (hw.ram_available_mib or hw.ram_total_mib) // 10))
@@ -505,7 +511,7 @@ def build_factor_space(
     if "peer" in topo_levels and _flag_supported_for_arch("no-prompt-split", probe) and (prof.heterogeneous_gpus or slow_pcie_peer):
         factors.append(Factor("no_prompt_split", [False, True], footprint_relevant=False, description="Keep prompt layers on main GPU in peer mode"))
 
-    if _flag_supported_for_arch("ple-io", probe) and probe.pack.has_ple:
+    if not probe.hardware.unified_memory and _flag_supported_for_arch("ple-io", probe) and probe.pack.has_ple:
         levels = ["direct"]
         pinned = pins or {}
         modes = [pinned["gpu_topology"]] if "gpu_topology" in pinned else topo_levels
@@ -514,13 +520,13 @@ def build_factor_space(
         ):
             levels.append("ram")
         factors.append(Factor("ple_io", levels, footprint_relevant=True, description="PLE n-gram table I/O"))
-    if _flag_supported_for_arch("ple-row-cache", probe) and probe.pack.has_ple:
+    if not probe.hardware.unified_memory and _flag_supported_for_arch("ple-row-cache", probe) and probe.pack.has_ple:
         if prof.ram_tier != "massive" or ram_avail_mib <= host_total_mib + 32768:
             prc_levels = [1048576, 8000000, 24000000] if ram_avail_mib > 16384 else [1048576, 8000000]
             factors.append(Factor("ple_row_cache", prc_levels, footprint_relevant=True, description="PLE n-gram row cache"))
 
     if experts_total > 0 and verdict == "ram":
-        if _flag_supported_for_arch("resident-budget-gib", probe) and (prof.ram_tier == "tight" or (host_total_mib > 0 and host_total_mib > ram_avail_mib * 0.75)):
+        if not probe.hardware.unified_memory and _flag_supported_for_arch("resident-budget-gib", probe) and (prof.ram_tier == "tight" or (host_total_mib > 0 and host_total_mib > ram_avail_mib * 0.75)):
             reserve_mib = next((int(f.levels[0]) for f in factors if f.name == "ram_reserve_mib"), 6144)
             if "ram_reserve_mib" in (pins or {}):
                 reserve_mib = int(pins["ram_reserve_mib"])
@@ -575,7 +581,8 @@ def build_factor_space(
     overrides = factor_overrides or {}
     pin_map = pins or {}
     by_name = {f.name: f for f in factors}
-    footprint_names = {"kv", "max_context", "gpu_topology", "kv_resident", "max_running", "kv_pool", "ram_reserve_mib"}
+    footprint_names = {"kv", "max_context", "gpu_topology", "kv_resident", "max_running", "kv_pool", "ram_reserve_mib",
+                       "resident_budget_gib", "ple_io", "ple_row_cache"}
 
     def _ensure_factor(name: str) -> Factor:
         if (name in KNOWN_FACTORS - {"gpu_topology", "gpu_share", "kv", "kv_resident"}
@@ -689,13 +696,13 @@ def config_to_engine_flags(cfg: dict[str, Any], probe: ProbeResult) -> list[str]
     if "ple_row_cache" in cfg and int(cfg["ple_row_cache"] or 0) > 0 and _flag_supported_for_arch("ple-row-cache", probe):
         flags.extend(["--ple-row-cache", str(int(cfg["ple_row_cache"]))])
 
-    if "ram_reserve_mib" in cfg and int(cfg["ram_reserve_mib"] or 0) > 0 and _flag_supported_for_arch("ram-reserve-mib", probe):
+    if cfg.get("ram_reserve_mib") is not None and int(cfg["ram_reserve_mib"]) >= 0 and _flag_supported_for_arch("ram-reserve-mib", probe):
         flags.extend(["--ram-reserve-mib", str(int(cfg["ram_reserve_mib"]))])
 
     if "checkpoint_pool_mib" in cfg and int(cfg["checkpoint_pool_mib"] or 0) > 0 and _flag_supported_for_arch("checkpoint-pool-mib", probe):
         flags.extend(["--checkpoint-pool-mib", str(int(cfg["checkpoint_pool_mib"]))])
 
-    if "vram_reserve_mib" in cfg and int(cfg["vram_reserve_mib"] or 0) > 0 and _flag_supported_for_arch("vram-reserve-mib", probe):
+    if cfg.get("vram_reserve_mib") is not None and int(cfg["vram_reserve_mib"]) >= 0 and _flag_supported_for_arch("vram-reserve-mib", probe):
         flags.extend(["--vram-reserve-mib", str(int(cfg["vram_reserve_mib"]))])
 
     if topo == "peer" and cfg.get("peer_exclusive") and _flag_supported_for_arch("peer-exclusive", probe):
@@ -866,7 +873,7 @@ def config_to_basalt_config(cfg: dict[str, Any], model_path: str, probe: ProbeRe
         "server": server_sec,
     }
     engine_sec: dict[str, Any] = {}
-    if cfg.get("vram_reserve_mib") and int(cfg["vram_reserve_mib"]) > 0:
+    if cfg.get("vram_reserve_mib") is not None and int(cfg["vram_reserve_mib"]) >= 0:
         engine_sec["vram-reserve-mib"] = int(cfg["vram_reserve_mib"])
     if cfg.get("kv_resident") and _valid_resident(cfg["kv_resident"], probe) and _resident_supported(cfg.get("kv"), probe):
         engine_sec["kv-resident"] = cfg["kv_resident"]
@@ -874,7 +881,7 @@ def config_to_basalt_config(cfg: dict[str, Any], model_path: str, probe: ProbeRe
         engine_sec["ple-io"] = str(cfg["ple_io"])
     if cfg.get("ple_row_cache") and int(cfg["ple_row_cache"]) > 0:
         engine_sec["ple-row-cache"] = int(cfg["ple_row_cache"])
-    if cfg.get("ram_reserve_mib") and int(cfg["ram_reserve_mib"]) > 0:
+    if cfg.get("ram_reserve_mib") is not None and int(cfg["ram_reserve_mib"]) >= 0:
         engine_sec["ram-reserve-mib"] = int(cfg["ram_reserve_mib"])
     if cfg.get("checkpoint_pool_mib") and int(cfg["checkpoint_pool_mib"]) > 0:
         engine_sec["checkpoint-pool-mib"] = int(cfg["checkpoint_pool_mib"])
@@ -1048,7 +1055,7 @@ def recommend_instant_config(
         cfg["peer_exclusive"] = True
     if topo == "peer" and (prof.heterogeneous_gpus or slow_pcie_peer) and _flag_supported_for_arch("no-prompt-split", probe):
         cfg["no_prompt_split"] = True
-    if _flag_supported_for_arch("ple-io", probe) and probe.pack.has_ple:
+    if not probe.hardware.unified_memory and _flag_supported_for_arch("ple-io", probe) and probe.pack.has_ple:
         cfg["ple_io"] = "direct" if prefer_direct(probe, cfg) else "ram"
         if cfg["ple_io"] == "direct" and _flag_supported_for_arch("ple-row-cache", probe) and probe.hardware.ram_available_mib > 16384:
             cfg["ple_row_cache"] = 24000000 if probe.hardware.ram_available_mib >= 24576 else 8000000
@@ -1096,6 +1103,28 @@ def recommend_instant_config(
     return cfg
 
 
+def shared_budget(hw, mem, cfg):
+    """Linux GB10 host.available is sampled before device allocations."""
+    cards = mem.get("cards") or []
+    if not hw.unified_memory or hw.os_name != "Linux" or len(cards) != 1:
+        return None
+    card = cards[0]
+    host = mem.get("host") or {}
+    gpu, cpu, available = card.get("used"), host.get("total"), host.get("available")
+    gpu_reserve = card.get("reserve")
+    if gpu_reserve is None and cfg.get("vram_reserve_mib") is not None:
+        gpu_reserve = int(cfg["vram_reserve_mib"]) * 1024**2
+    if any(type(v) is not int or v < 0 for v in (gpu, cpu, available, gpu_reserve)):
+        return None
+    limits = [available]
+    for bound in (hw.ram_available_mib * 1024**2, hw.ram_total_mib * 1024**2, card.get("total")):
+        if type(bound) is int and bound > 0:
+            limits.append(bound)
+    reserve = gpu_reserve + int(cfg.get("ram_reserve_mib", 2048)) * 1024**2
+    return dict(used=gpu + cpu, available=min(limits), reserve=reserve,
+                remaining=min(limits) - gpu - cpu - reserve)
+
+
 def memory_context(probe, anchor, factors, pins, cap, fit):
     """Estimate the largest single-session window without disk-backed weights."""
     if fit is None:
@@ -1126,6 +1155,8 @@ def memory_context(probe, anchor, factors, pins, cap, fit):
             cfg.update(gpu_topology=mode, kv=kv)
             if probe.pack.has_ple:
                 cfg["ple_io"] = "ram"
+            if probe.hardware.unified_memory and (automatic := _pack_reserve(probe)):
+                cfg.setdefault("ram_reserve_mib", automatic)
             reserve = int(cfg.get("ram_reserve_mib", _pack_reserve(probe) or 2048)) * 1024**2
             # Test the model/cap boundary first, then search in 1,024-token steps.
             low, high, target = best.get("tokens", 0) // 1024, (top - 1) // 1024, top
@@ -1142,6 +1173,9 @@ def memory_context(probe, anchor, factors, pins, cap, fit):
                     break
                 if probe.hardware.ram_available_mib and available:
                     available = min(available, probe.hardware.ram_available_mib * 1024**2)
+                shared = mem.get("shared")
+                if probe.hardware.unified_memory and probe.hardware.os_name == "Linux" and not shared and verdict.ok:
+                    break
                 if (verdict.ok and verdict.verdict in ("fits", "ram") and needed + reserve <= available
                         and (not probe.pack.has_ple or host.get("ple_mode") == "ram")
                         and host.get("ple_mode") != "direct" and not mem.get("spill_bytes")
@@ -1279,5 +1313,12 @@ class FitCache:
             return v
 
         v = self._run_plan(self.footprint_flags_for(cfg, self.probe))
+        budget = shared_budget(self.probe.hardware, v.memory or {}, cfg)
+        if budget:
+            v.memory = dict(v.memory, shared=budget)
+            v.free_vram_min_mib = budget["remaining"] // 1024**2
+            if v.ok and budget["remaining"] < 0:
+                v.ok, v.verdict = False, "no"
+                v.why = f"Unified memory is {-v.free_vram_min_mib} MiB short after CPU and GPU reserves."
         self._cache[key] = v
         return v

@@ -282,7 +282,18 @@ fn memory_lines(entry: &Value) -> Vec<(String, Option<f32>)> {
                 if used > free { "short" } else { "remaining" }
             ));
         }
-        lines.push((title, ratio));
+        if entry["shared"].is_object() {
+            lines.push((
+                format!(
+                    "GPU {} · {} needed",
+                    compact_value(&card["visible"]),
+                    gib(&card["used"])
+                ),
+                None,
+            ));
+        } else {
+            lines.push((title, ratio));
+        }
         let parts = [
             ("Weights incl. drafter", &card["weights"]),
             ("Experts", &card["experts"]["bytes"]),
@@ -312,7 +323,24 @@ fn memory_lines(entry: &Value) -> Vec<(String, Option<f32>)> {
             None,
         ));
     }
-    if entry["unified"] == true {
+    let pool = &entry["shared"];
+    if let Some(left) = pool["remaining"].as_i64() {
+        let fraction = pool["available"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .map(|n| 1. - left as f32 / n as f32);
+        lines.push((
+            format!(
+                "Unified memory · {} needed + {} reserved · {} available · {:.2} GiB {}",
+                gib(&pool["used"]),
+                gib(&pool["reserve"]),
+                gib(&pool["available"]),
+                left.unsigned_abs() as f64 / 1073741824.,
+                if left < 0 { "short" } else { "remaining" }
+            ),
+            fraction,
+        ));
+    } else if entry["unified"] == true {
         lines.push((
             "Unified memory is shared by CPU and GPU. Do not add the estimates.".into(),
             None,
@@ -3813,6 +3841,11 @@ mod tests {
         assert!(lines[3].0.contains("unknown"));
         assert_eq!(lines[3].1, None);
         assert!(lines.last().unwrap().0.contains("shared"));
+        let pool = super::memory_lines(
+            &json!({"shared":{"remaining":-1073741824,"available":2147483648u64}}),
+        );
+        assert!(pool.last().unwrap().0.contains("1.00 GiB short"));
+        assert_eq!(pool.last().unwrap().1, Some(1.5));
     }
 
     #[test]
