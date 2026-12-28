@@ -22,14 +22,39 @@ def enabled():
     return _current.get() is not None
 
 
-def thermal_count(probe, cfg):
-    log = _current.get()
-    if not log:
-        return 0
+def _devices(probe, cfg, *, require_all=False):
     topology = cfg.get("gpu_topology", "single")
     cards = {"peer": probe.profile.peer_gpus, "split": probe.profile.split_gpus,
-             "pool": probe.profile.split_gpus}.get(topology, str(probe.profile.main_gpu)).split(",")
-    return sum(log.thermal_events.get(g.smi_index, 0) for g in probe.hardware.gpus if str(g.index) in cards)
+             "tensor": probe.profile.split_gpus, "pool": probe.profile.split_gpus}.get(
+                 topology, str(probe.profile.main_gpu)).split(",")
+    ids = {g.smi_index for g in probe.hardware.gpus if str(g.index) in cards and g.smi_index >= 0}
+    return ids if not require_all or len(ids) == len(cards) else set()
+
+
+def thermal_count(probe, cfg):
+    log = _current.get()
+    return sum(log.thermal_events.get(i, 0) for i in _devices(probe, cfg)) if log else 0
+
+
+def power_metrics(probe, cfg, started, result):
+    """Estimate board power from complete, simultaneous samples of participating GPUs."""
+    log = _current.get()
+    if not log or result.get("status") != "OK":
+        return {}
+    ids = _devices(probe, cfg, require_all=True)
+    if not ids:
+        return {}
+    with log.lock:
+        samples = [sum(draw[i] for i in ids) for stamp, draw in log.power
+                   if stamp >= started and all(draw.get(i, 0) > 0 for i in ids)]
+    if len(samples) < 2:
+        return {}
+    watts = sum(samples) / len(samples)
+    rate = result.get("agg_tps") or result.get("tg_tps")
+    if not rate or rate <= 0:
+        return {}
+    return dict(mean_gpu_w=round(watts, 2), peak_gpu_w=round(max(samples), 2),
+                power_samples=len(samples), tokens_per_joule=round(rate / watts, 5))
 
 
 def event(kind, **data):
@@ -51,6 +76,7 @@ class _Log:
         self.lock = threading.Lock()
         self.thread = None
         self.thermal_events = {}
+        self.power = []
 
     def write(self, kind, **data):
         with self.lock:
@@ -75,6 +101,8 @@ class _Log:
         command[2] += ",clocks_event_reasons.hw_thermal_slowdown,clocks_event_reasons.sw_thermal_slowdown"
         while not self.stop.is_set():
             try:
+                stamp = time.monotonic()
+                draw = {}
                 rows = subprocess.check_output(command, text=True, stderr=subprocess.DEVNULL, timeout=2)
                 for row in rows.splitlines():
                     fields = [v.strip() for v in row.split(",")]
@@ -84,8 +112,12 @@ class _Log:
                         if any(v.lower() in ("active", "yes", "1") for v in fields[8:10]):
                             self.thermal_events[values[0]] = self.thermal_events.get(values[0], 0) + 1
                             self.write("thermal_throttle", smi_index=values[0])
+                        if values[6]:
+                            draw[values[0]] = values[6]
                         self.write("gpu", **dict(zip(("smi_index", "used_mib", "free_mib", "gpu_pct",
                             "memory_pct", "sm_mhz", "watts", "temp_c"), values)))
+                with self.lock:
+                    self.power.append((stamp, draw))
             except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
                 if isinstance(exc, subprocess.CalledProcessError) and command != basic:
                     command = basic

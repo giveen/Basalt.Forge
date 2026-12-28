@@ -365,6 +365,33 @@ pub fn view(app: &App, d: &mut Doc) {
         );
         d.gap();
     }
+    if mode == Mode::Run
+        && res.status == "done"
+        && matches!(tab, ResultTab::Summary | ResultTab::Performance)
+    {
+        let mut buttons = vec![ui::button(
+            "markdown",
+            "Export Markdown",
+            ui::act(|a| a.export_markdown()),
+        )];
+        if !verifying
+            && app.active_run.is_none()
+            && res.request.is_some()
+            && app.report.as_ref().is_some_and(|r| r.live_ready)
+        {
+            d.muted("Rebenchmark starts a new live run on the current engine without using cached measurements.");
+            buttons.push(ui::button(
+                "rebenchmark",
+                "Rebenchmark now",
+                ui::act(|a| a.rebenchmark()),
+            ));
+        }
+        d.row(buttons);
+        for line in &app.benchmark_history {
+            d.muted(line);
+        }
+        d.gap();
+    }
     if let Some(notice) = &app.history_notice {
         d.warn(notice);
         if app.show_details
@@ -1241,6 +1268,9 @@ fn trial_group(
             );
             if on {
                 trial_detail(res, use_case, trial, d);
+                if let (Some(mean),Some(peak),Some(rate)) = (trial["mean_gpu_w"].as_f64(),trial["peak_gpu_w"].as_f64(),trial["tokens_per_joule"].as_f64()){
+                    d.muted(&format!("  GPU estimate · {mean:.1} W average · {peak:.1} W peak · {rate:.3} tokens/J"));
+                }
                 if !has_anomalies(trial)
                     && let (Some(low), Some(high)) = (
                         trial["decode_mean_ci95"][0].as_f64(),

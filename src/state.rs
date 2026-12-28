@@ -157,6 +157,7 @@ pub struct Notice {
 }
 
 pub enum AppEvent {
+    BenchmarkHistory(String, Vec<String>),
     CommunityUpdated(Result<String, String>),
     Validated {
         serial: u64,
@@ -228,6 +229,7 @@ pub struct ForgeState {
     pub history_offset: usize,
     pub active_run: Option<ActiveRun>,
     pub result: Option<ResultData>,
+    pub benchmark_history: Vec<String>,
     pub result_tab: ResultTab,
     pub selected_trial: Option<(String, Value)>,
     pub verify: Option<VerifyState>,
@@ -328,6 +330,7 @@ impl Default for ForgeState {
             history_offset: 0,
             active_run: None,
             result: None,
+            benchmark_history: Vec::new(),
             result_tab: ResultTab::Summary,
             selected_trial: None,
             verify: None,

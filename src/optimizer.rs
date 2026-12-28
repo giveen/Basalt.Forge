@@ -490,7 +490,31 @@ fn validate(opts: &FormOptions) -> Result<(Numbers, Pairs, Pairs), String> {
     Ok((numbers, pins, factors))
 }
 
+pub const PRESETS: [(&str, Goal, &str); 4] = [
+    ("Interactive chat", Goal::Single, "chat"),
+    ("Coding agent", Goal::Agents, "coding"),
+    ("Document analysis", Goal::MaxContext, "prefill"),
+    ("Serving", Goal::MultiUser, "service"),
+];
+
 impl FormOptions {
+    pub fn preset_selected(&self) -> bool {
+        self.mode != Mode::Instant
+            && PRESETS
+                .iter()
+                .any(|(_, goal, key)| self.goal == *goal && self.workload == *key)
+    }
+    pub fn apply_preset(&mut self, index: usize) {
+        let (_, goal, workload) = PRESETS[index];
+        if self.goal == goal && self.workload == workload {
+            self.workload.clear();
+            return;
+        }
+        self.goal = goal;
+        self.workload = workload.into();
+        self.isolate.clear();
+        self.compare_config.clear();
+    }
     pub fn streams(&self) -> bool {
         matches!(self.goal, Goal::Agents | Goal::MultiUser | Goal::All)
     }
@@ -1545,6 +1569,83 @@ mod tests {
             ]
         );
         assert!(!args.contains(&"--auto".to_string()));
+    }
+
+    #[test]
+    fn preset_requests_match_in_preview_and_run() {
+        let temp = Temp::new("presets");
+        let model = write_model(&temp);
+        let paths = run_paths(&temp);
+        for (i, (_, goal, key)) in PRESETS.into_iter().enumerate() {
+            let mut opts = FormOptions {
+                isolate: "spec".into(),
+                compare_config: "old".into(),
+                ..Default::default()
+            };
+            opts.apply_preset(i);
+            assert!(opts.isolate.is_empty() && opts.compare_config.is_empty());
+            for mode in [Mode::Plan, Mode::Run] {
+                let args = make_args(temp.path(), &opts, &model, mode, &paths, false).unwrap();
+                assert_eq!(
+                    flag_value(&args, "--use-case").as_deref(),
+                    Some(goal.value())
+                );
+                assert_eq!(flag_value(&args, "--workload").as_deref(), Some(key));
+            }
+        }
+    }
+
+    #[test]
+    fn rebenchmark_uses_validated_engine_and_new_paths() {
+        let temp = Temp::new("rebenchmark");
+        let model = write_model(&temp);
+        let mut opts = FormOptions {
+            reuse_measurements: true,
+            ..Default::default()
+        };
+        opts.apply_preset(0);
+        let mut req = prepare_request(temp.path(), &model, &opts, "", temp.path()).unwrap();
+        req.args.push("--resume".into());
+        let record = crate::settings::RunRecord {
+            id: req.id.clone(),
+            dir: req.run_dir.clone(),
+            model: req.model.clone(),
+            ..Default::default()
+        };
+        let result = crate::artifacts::ResultData {
+            status: "done".into(),
+            record: Some(record),
+            request: Some(req.clone()),
+            ..Default::default()
+        };
+        let root = temp.path().join("new-engine");
+        std::fs::create_dir_all(&root).unwrap();
+        let settings = crate::settings::Settings {
+            root: path_string(&root),
+            python: path_string(&model),
+            ..Default::default()
+        };
+        let scan = crate::install::InstallReport {
+            valid: true,
+            live_ready: true,
+            python: settings.python.clone(),
+            root: root.clone(),
+            ..Default::default()
+        };
+        assert!(crate::benchmarks::replay(&result, None, &settings).is_err());
+        let (updated, pack, _, options) =
+            crate::benchmarks::replay(&result, Some(&scan), &settings).unwrap();
+        assert_eq!(updated, root);
+        let fresh = prepare_request(&updated, &pack, &options, "", temp.path()).unwrap();
+        assert_ne!(fresh.run_dir, req.run_dir);
+        assert!(
+            !fresh
+                .args
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "--resume" | "--reuse-measurements"))
+        );
+        assert_eq!(fresh.options.workload, "chat");
+        assert!(crate::benchmarks::export(&result, &[]).unwrap().is_file());
     }
 
     #[test]

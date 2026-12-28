@@ -142,6 +142,22 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual(fit.check.call_count, 3)
         self.assertFalse(cli._memory_previews(self.probe, None, anchor, [], []))
 
+    def test_efficiency_counts_only_complete_samples_for_active_cards(self):
+        log = diagnostics._Log(io.StringIO())
+        self.probe.hardware.gpus[0].smi_index = 1
+        self.probe.hardware.gpus[1].smi_index = 0
+        log.power = [(0, {1: 10, 0: 20}), (2, {1: 200, 0: 100}), (3, {0: 50}), (4, {0: 100, 1: 400})]
+        with patch.object(diagnostics, "_current") as current:
+            current.get.return_value = log
+            result = {"status": "OK", "tg_tps": 150}
+            peer = {"gpu_topology": "peer"}
+            self.assertEqual(diagnostics.power_metrics(self.probe, {}, 1, result)["tokens_per_joule"], 0.5)
+            self.assertEqual(diagnostics.power_metrics(self.probe, peer, 1, dict(result, agg_tps=200)),
+                             dict(mean_gpu_w=400, peak_gpu_w=500, power_samples=2, tokens_per_joule=0.5))
+            self.assertFalse(diagnostics.power_metrics(self.probe, peer, 3, result))
+            self.probe.hardware.gpus[0].smi_index = -1
+            self.assertFalse(diagnostics.power_metrics(self.probe, peer, 1, result))
+
     def test_thermal_reason_and_legacy_driver_fallback(self):
         log = diagnostics._Log(io.StringIO())
         def read(cmd, **kwargs):

@@ -1548,7 +1548,9 @@ def _execute(ap, a):
                              and not t.get("anomalies") and t.get("context") == cfg.get("max_context")
                              and t.get("fixtures") == uc.fixtures), default=0.0)
             thermal_before = diagnostics.thermal_count(probe, cfg)
+            started = time.monotonic()
             res = measure(cfg, uc, reps, tid, contender)
+            res.update(diagnostics.power_metrics(probe, cfg, started, res))
             if diagnostics.thermal_count(probe, cfg) > thermal_before:
                 res.setdefault("anomalies", []).append("NVIDIA reported thermal throttling during this trial. "
                                                        "Let the system cool and rerun it.")

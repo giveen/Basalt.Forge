@@ -1015,6 +1015,17 @@ impl Forge {
 
     fn handle_event(&mut self, event: AppEvent, _window: &mut Window, cx: &mut Context<Self>) {
         match event {
+            AppEvent::BenchmarkHistory(id, rows) => {
+                if self
+                    .s
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.record.as_ref())
+                    .is_some_and(|r| r.id == id)
+                {
+                    self.s.benchmark_history = rows;
+                }
+            }
             AppEvent::CommunityUpdated(result) => {
                 self.s.refreshing_community = false;
                 match result {
@@ -1409,6 +1420,7 @@ impl Forge {
             self.s.result_tab = crate::state::ResultTab::Summary;
             let mut result = artifacts::load_result(&run_dir, Some(updated));
             result.refresh_checks(self.s.report.as_ref());
+            self.load_benchmark_history(&result);
             self.s.result = Some(result);
         }
         cx.notify();
@@ -1521,6 +1533,34 @@ impl Forge {
         }
     }
 
+    fn load_benchmark_history(&mut self, result: &artifacts::ResultData) {
+        self.s.benchmark_history.clear();
+        let sender = self.events.clone();
+        crate::benchmarks::load_history(result, &self.s.recent, move |id, rows| {
+            let _ = sender.send_blocking(AppEvent::BenchmarkHistory(id, rows));
+        });
+    }
+
+    pub fn export_markdown(&mut self, cx: &mut Context<Self>) {
+        let Some(result) = &self.s.result else { return };
+        match crate::benchmarks::export(result, &self.s.benchmark_history) {
+            Ok(path) => self.notice(format!("Saved {}", path.display()), false),
+            Err(error) => self.notice(error, true),
+        }
+        cx.notify();
+    }
+
+    pub fn rebenchmark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.s.active_run.is_some() || self.verify_control.is_some() {
+            return;
+        }
+        let Some(result) = &self.s.result else { return };
+        match crate::benchmarks::replay(result, self.s.report.as_ref(), &self.s.settings) {
+            Ok((root, model, name, opts)) => self.launch_fresh(root, model, name, opts, window, cx),
+            Err(error) => self.notice(error, true),
+        }
+    }
+
     pub fn start_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.s.active_run.is_some() {
             self.navigate(Page::Run, window, cx);
@@ -1566,9 +1606,28 @@ impl Forge {
         {
             bind_previewed_peer_group(&mut options, cards);
         }
+        self.launch_fresh(
+            report.root,
+            model_buf,
+            model.name.clone(),
+            options,
+            window,
+            cx,
+        );
+    }
+
+    fn launch_fresh(
+        &mut self,
+        root: PathBuf,
+        model_buf: PathBuf,
+        model_name: String,
+        options: FormOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let runs_base = PathBuf::from(&self.s.settings.runs_dir);
         let request = match optimizer::prepare_request(
-            &report.root,
+            &root,
             &model_buf,
             &options,
             &self.s.settings.python,
@@ -1591,7 +1650,7 @@ impl Forge {
             snapshot: settings::SnapshotState::Current,
             updated: now,
             model: request.model.clone(),
-            model_name: model.name.clone(),
+            model_name,
             mode: request.mode.as_str().to_string(),
             goal: request.goal.clone(),
             status: "running".into(),
@@ -1990,6 +2049,7 @@ impl Forge {
             }
             self.reset_verify();
         }
+        self.load_benchmark_history(&result);
         self.s.result = Some(result);
         self.s.page = Page::Result;
         window.focus(&self.focus);
