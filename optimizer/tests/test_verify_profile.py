@@ -20,11 +20,13 @@ class VerifyTests(unittest.TestCase):
         log = checks.diagnostics._Log(io.StringIO())
         log.write = Mock()
         log.stop = Mock()
+        log.scoring.wait = Mock()
         log.stop.is_set.side_effect = [False, False, True]
         with patch.object(checks.diagnostics.subprocess, "check_output",
                           side_effect=[TimeoutExpired("nvidia-smi", 2), "0, 1, 2, 3, 4, 5, 6, 7"]):
             checks.diagnostics._Log.sample(log, [0])
         self.assertEqual([c.args[0] for c in log.write.call_args_list], ["gpu_unavailable", "gpu"])
+        log.scoring.wait.assert_called_with(2)
 
     def test_baseline_preserves_source_and_grades_only_matched_fixtures(self):
         document = {"models": [{"kv": "int8", "route-tail-skip": 6}], "engine": {"route-prior": .1}}

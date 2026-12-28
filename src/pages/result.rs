@@ -488,12 +488,20 @@ fn trial_leaders(trials: &[Value]) -> Vec<String> {
 }
 
 fn efficiency(trial: &Value) -> Option<String> {
+    if let Some(note) = trial["power_note"].as_str() {
+        return Some(note.to_owned());
+    }
+    let scope = if trial["gpu_joules"].is_number() {
+        "Scored batches"
+    } else {
+        "Whole trial including startup"
+    };
     let mean = trial["mean_gpu_w"].as_f64()?;
     let peak = trial["peak_gpu_w"].as_f64()?;
     let rate = trial["tokens_per_joule"].as_f64()?;
     let samples = trial["power_samples"].as_u64()?;
     Some(format!(
-        "{mean:.1} W average · {peak:.1} W peak · {rate:.3} tokens/J · {samples} samples"
+        "{scope} · {mean:.1} W average · {peak:.1} W peak · {rate:.3} tokens/J · {samples} samples"
     ))
 }
 
@@ -3444,8 +3452,8 @@ impl Forge {
                 })
                 .and_then(efficiency)
             {
-                history = history.child(label(format!("Estimated GPU power · {power}"),13.,FG).w_full())
-                    .child(label("Throughput divided by sampled GPU board power across the trial, including startup.",12.,MUTED).w_full());
+                history = history
+                    .child(label(format!("Estimated GPU power · {power}"), 13., FG).w_full());
             }
             body = body.child(history);
         }

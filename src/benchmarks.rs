@@ -235,8 +235,8 @@ pub fn markdown(result: &ResultData, history: &[String]) -> String {
         format!("{} · {} · Basalt {}",cell(&pack["model"]),cell(&pack["quant"]),cell(&result.probe["hardware"]["engine_version"])),
         format!("\nWorkload {} · selected trial {}",cell(&doc["workload"]),cell(&doc["recommendation"]["trial_id"])),
         String::new(),
-        "| Trial | Goal | Placement | KV | Spec | Context | Decode t/s | Total t/s | Prefill t/s | TTFT ms | Mean GPU W | Peak GPU W | Tokens/J |".into(),
-        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|".into()];
+        "| Trial | Goal | Placement | KV | Spec | Context | Decode t/s | Total t/s | Prefill t/s | TTFT ms | Mean GPU W | Peak GPU W | Tokens/J | Power window |".into(),
+        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|".into()];
     let mut seen = std::collections::HashSet::new();
     for t in doc["trials"]
         .as_array()
@@ -260,6 +260,15 @@ pub fn markdown(result: &ResultData, history: &[String]) -> String {
                 placement.push_str(value);
             }
         }
+        let scope = if t["gpu_joules"].is_number() {
+            "Scored batches"
+        } else if t["tokens_per_joule"].is_number() {
+            "Whole trial"
+        } else if t["power_note"].is_string() {
+            "Too few samples"
+        } else {
+            ""
+        };
         let cells = [
             &t["trial_id"],
             &t["use_case"],
@@ -274,11 +283,12 @@ pub fn markdown(result: &ResultData, history: &[String]) -> String {
             &t["mean_gpu_w"],
             &t["peak_gpu_w"],
             &t["tokens_per_joule"],
+            &json!(scope),
         ]
         .map(cell);
         lines.push(format!("| {} |", cells.join(" | ")));
     }
-    lines.extend([String::new(),"Only successful, unflagged, uncached trials are shown. Efficiency estimates divide throughput by sampled GPU board power across the trial, including startup.".into()]);
+    lines.extend([String::new(), "Only successful, unflagged, uncached trials are shown. Scored batches use output tokens divided by estimated GPU energy during those batches. Whole trials use throughput divided by average GPU power including startup.".into()]);
     if !history.is_empty() {
         lines.push("\n## Earlier engines\n".into());
         for row in history {
@@ -342,6 +352,10 @@ mod tests {
     fn report_omits_paths_and_cached_results() {
         let report = markdown(&run(), &[]);
         assert!(report.contains("t1") && report.contains("0.5"));
+        assert!(report.contains("Whole trial |"));
+        let mut data = run();
+        data.outcome["trials"][0]["gpu_joules"] = json!(100);
+        assert!(markdown(&data, &[]).contains("Scored batches |"));
         assert!(!report.contains("private") && !report.contains("hidden"));
     }
 }

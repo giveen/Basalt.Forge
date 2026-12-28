@@ -884,6 +884,8 @@ def _stock_gap(stock, candidate, uc, workload):
             return (row.get("prefill_spread_pct") or {}).get(str(a.get("metric_depth")), 0)
         if key == "ttft_ms":
             return row.get("ttft_spread_pct", 0)
+        if key == "followup_ms":
+            return row["service"].get("followup_spread_pct") or 0
         return row.get("spread_pct") or 0
     margin = max(3.0, *(spread(r) for r in pair))
     sign = -1 if key in ("ttft_ms", "followup_ms") else 1
@@ -1704,7 +1706,8 @@ def _execute(ap, a):
             thermal_before = diagnostics.thermal_count(probe, cfg)
             started = time.monotonic()
             res = measure(cfg, uc, reps, tid, contender)
-            res.update(diagnostics.power_metrics(probe, cfg, started, res))
+            if uc.driver == "bench":
+                res.update(diagnostics.power_metrics(probe, cfg, started, res))
             if diagnostics.thermal_count(probe, cfg) > thermal_before:
                 res.setdefault("anomalies", []).append("NVIDIA reported thermal throttling during this trial. "
                                                        "Let the system cool and rerun it.")
@@ -1855,6 +1858,8 @@ def _execute(ap, a):
                     final_trials.append(row)
                     if len(pair) == 1 and _host_memory_failed([row]):
                         return None
+                pair[0]["retest_peer"] = pair[1]["trial_id"]
+                pair[1]["retest_peer"] = pair[0]["trial_id"]
                 return pair
 
             best, note = _stock_decision(stock, best, uc_final, a.workload, repeat)

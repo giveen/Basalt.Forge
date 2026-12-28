@@ -34,7 +34,9 @@ With **Quick** or **Full**, select **Preview plan** to see the proposed trials w
 
 In Optimize, choose **Interactive chat** for first-token latency, **Coding agent** for concurrent coding requests, **Document analysis** for long-context prefill or **Serving** for requests meeting latency targets. The presets select a goal and workload, clear isolated comparisons and preserve manual resource limits.
 
-Enable **GPU power and advanced logging** to record board power in the run folder. Trials show average and peak sampled watts and approximate tokens per joule (tokens per second per watt). Forge sums participating cards for each complete sample and requires two samples. It divides aggregate server throughput or single-stream decode by mean trial power, including startup. This estimate excludes CPU and system power and can include other activity on those GPUs.
+Enable **GPU power and advanced logging** to record board power in the run folder. For server trials, Forge divides generated tokens by estimated GPU joules over the same scored batches, including extra passes. It excludes startup, gaps between batches, replay, separate checks and shutdown. Forge sums participating cards, interpolates between complete readings and holds the nearest reading at each batch edge. It needs at least two samples overall, one per batch and no gap over 0.6 seconds within a batch. Short runs may show a sampling warning.
+
+Single-stream benchmarks and older results divide throughput by mean GPU power over the whole trial, including startup. Both estimates exclude CPU and system power and can include other activity on those GPUs.
 
 ### Compare engine updates
 

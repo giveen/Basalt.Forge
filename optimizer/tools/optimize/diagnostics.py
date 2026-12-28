@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from bisect import bisect_left
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -57,6 +58,52 @@ def power_metrics(probe, cfg, started, result):
                 power_samples=len(samples), tokens_per_joule=round(rate / watts, 5))
 
 
+def scoring_batches(active):
+    log = _current.get()
+    if log:
+        if active:
+            log.scoring.set()
+        else:
+            log.scoring.clear()
+
+
+def batch_power(probe, cfg, batches):
+    """Integrate only the scored server requests, including any extra passes."""
+    log = _current.get()
+    if not log or not batches:
+        return {}
+    ids = _devices(probe, cfg, require_all=True)
+    if not ids:
+        return {}
+    with log.lock:
+        first = bisect_left(log.power, (batches[0][0],))
+        readings = log.power[first:]
+    samples = [(stamp, sum(draw[i] for i in ids)) for stamp, draw in readings
+               if all(draw.get(i, 0) > 0 for i in ids)]
+    sparse = {"power_note": "Too few complete GPU power samples during scored batches."}
+    energy = duration = peak = 0.0
+    count = tokens = 0
+    for start, end, generated in batches:
+        points = [(t, w) for t, w in samples if start <= t < end]
+        if not points:
+            return sparse
+        # Hold the nearest in-batch reading at each edge. Never bridge gaps between batches.
+        edges = [(start, points[0][1]), *points, (end, points[-1][1])]
+        for (t0, w0), (t1, w1) in zip(edges, edges[1:]):
+            if t1 - t0 > 0.6:
+                return sparse
+            energy += (w0 + w1) * (t1 - t0) / 2
+            peak = max(peak, w1)
+        count += len(points)
+        duration += end - start
+        tokens += generated
+    if count < 2 or energy <= 0:
+        return sparse
+    return dict(mean_gpu_w=round(energy / duration, 2), peak_gpu_w=round(peak, 2),
+                power_samples=count, gpu_joules=round(energy, 3), power_tokens=tokens,
+                tokens_per_joule=round(tokens / energy, 5))
+
+
 def event(kind, **data):
     log = _current.get()
     if log:
@@ -73,6 +120,7 @@ class _Log:
         self.file = file
         self.start = time.monotonic()
         self.stop = threading.Event()
+        self.scoring = threading.Event()
         self.lock = threading.Lock()
         self.thread = None
         self.thermal_events = {}
@@ -101,9 +149,9 @@ class _Log:
         command[2] += ",clocks_event_reasons.hw_thermal_slowdown,clocks_event_reasons.sw_thermal_slowdown"
         while not self.stop.is_set():
             try:
-                stamp = time.monotonic()
                 draw = {}
                 rows = subprocess.check_output(command, text=True, stderr=subprocess.DEVNULL, timeout=2)
+                stamp = time.monotonic()
                 for row in rows.splitlines():
                     fields = [v.strip() for v in row.split(",")]
                     values = [float(v) if re.fullmatch(r"[\d]+(?:\.\d+)?", v) else None
@@ -125,7 +173,11 @@ class _Log:
                 self.write("gpu_unavailable", error_type=type(exc).__name__)
                 if not isinstance(exc, subprocess.TimeoutExpired):
                     break
-            self.stop.wait(2)
+            # Wake promptly for short server batches. Keep normal logging cheap elsewhere.
+            if self.scoring.is_set():
+                self.stop.wait(0.2)
+            else:
+                self.scoring.wait(2)
 
 
 def hardware(probe):
@@ -177,6 +229,7 @@ def session(folder, **details):
         raise
     finally:
         log.stop.set()
+        log.scoring.set()
         if log.thread:
             log.thread.join(timeout=2.5)
         _current.reset(token)

@@ -1268,8 +1268,21 @@ fn trial_group(
             );
             if on {
                 trial_detail(res, use_case, trial, d);
-                if let (Some(mean),Some(peak),Some(rate)) = (trial["mean_gpu_w"].as_f64(),trial["peak_gpu_w"].as_f64(),trial["tokens_per_joule"].as_f64()){
-                    d.muted(&format!("  GPU estimate · {mean:.1} W average · {peak:.1} W peak · {rate:.3} tokens/J"));
+                if let Some(note) = trial["power_note"].as_str() {
+                    d.muted(note);
+                } else if let (Some(mean), Some(peak), Some(rate)) = (
+                    trial["mean_gpu_w"].as_f64(),
+                    trial["peak_gpu_w"].as_f64(),
+                    trial["tokens_per_joule"].as_f64(),
+                ) {
+                    let scope = if trial["gpu_joules"].is_number() {
+                        "Scored batches"
+                    } else {
+                        "Whole trial including startup"
+                    };
+                    d.muted(&format!(
+                        "  {scope} · {mean:.1} W average · {peak:.1} W peak · {rate:.3} tokens/J"
+                    ));
                 }
                 if !has_anomalies(trial)
                     && let (Some(low), Some(high)) = (

@@ -2205,6 +2205,7 @@ basalt_preemptions_total 12
             return row
         with (patch.object(drivers, "_spawn_server") as spawn,
               patch.object(drivers, "_noisy", return_value=False),
+              patch.object(drivers.diagnostics, "batch_power", return_value={}) as power,
               patch.object(drivers, "_kill_pg"),
               patch.object(drivers.http.client, "HTTPConnection") as http):
             spawn.return_value.poll.return_value = None
@@ -2216,6 +2217,7 @@ basalt_preemptions_total 12
         waves = result["waves"]
         self.assertEqual([w["phase"] for w in waves], ["cold", "warm", "replay"])
         self.assertEqual([w["tokens"] for w in waves], [3, 3, 5])
+        self.assertEqual([tokens for _, _, tokens in power.call_args.args[2]], [3, 3])
         self.assertTrue(all(w["wall_s"] > 0 and w["finish_gap_ms"] == 0 for w in waves))
         self.assertEqual(result["cache_hit_pct"], 12.5)
         self.assertEqual(result["valid_reps"], 2)
