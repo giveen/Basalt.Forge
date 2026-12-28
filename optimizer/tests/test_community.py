@@ -54,6 +54,30 @@ class CommunityTests(unittest.TestCase):
             (self.root / "runs" / f"{i}.json").write_text(json.dumps(self.row | change), encoding="utf-8")
         return match_baseline(self.probe, self.root, gpu_mode_filter=mode, today=date(2026, 12, 16))
 
+    def test_refresh_cache_and_fallback(self):
+        from unittest.mock import patch
+        from refresh_community import compact
+        cache = self.root / "community.cache"
+        with patch("tools.optimize.baselines.UPDATED", cache):
+            cache.write_text("1 records\n" + compact(json.dumps(self.row)) + "\n")
+            self.assertEqual(load_community_runs(community_source(self.root, None))[0]["model"], self.row["model"])
+            cache.write_text("corrupted\n")
+            self.assertEqual(load_community_runs(cache), load_community_runs(SNAPSHOT))
+            with self.assertRaises(ValueError):
+                compact('{"model":"abc","gpus":[42]}')
+
+    def test_mismatched_drafter_cannot_skip_measurements(self):
+        self.probe.pack.drafter_label = "DFlash2"
+        row = self.match({"engine_args": self.row["engine_args"] + " --drafter mtp"}).top_matches[0]
+        self.assertIn("different drafter", row.eligibility_reasons)
+        self.assertFalse(row.early_stop_eligible)
+
+    def test_bitrate_spelling_and_unknown_bitrate(self):
+        self.probe.pack.quant = "STQ 4 bpw"
+        self.assertTrue(self.match({"quant": "stq-4.0bpw"}).top_matches[0].early_stop_eligible)
+        for label in ("STQ 3.5 bpw", "STQ"):
+            self.assertFalse(self.match({"quant": label}).top_matches[0].early_stop_eligible)
+
     def test_one_close_source_is_eligible(self):
         match = self.match({}).top_matches[0]
         self.assertTrue(match.early_stop_eligible)

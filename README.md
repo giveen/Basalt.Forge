@@ -32,7 +32,17 @@ With **Quick** or **Full**, select **Preview plan** to see the proposed trials w
 
 ### Compare memory estimates
 
-In **Preview plan**, use **Estimated memory** to switch between Quick candidates. Full shows the starting profile and up to three alternatives for context length, KV format and GPU placement. The terminal edition lists the estimates together. The tabs only change the view. To change the benchmark, edit the settings in Optimize and preview again.
+In **Preview plan**, use **Estimated memory** to switch between Quick candidates. Full shows the starting profile and up to three alternatives each for context length, KV format and GPU placement. Select a tab to update the allocation chart for each card. The terminal edition lists estimates together. To change the benchmark, edit the settings in Optimize and preview again.
+
+### Compare Full trials
+
+For single-stream throughput, Full uses draft acceptance to test a shorter window below 70% or a longer window at or above 70%, when available. A speculation-off control measures the net effect at the same context. With different GPUs, Full can also test reversed order after a successful placement check and compare alternative GPU shares. Explicit device selections, pins and run limits take precedence. These extra comparisons use the trial budget before the broader search.
+
+**Results → Trials** identifies the highest measured decode, prefill at a shared depth and context for matching fixtures. It excludes cached, earlier and flagged trials from these highlights. The approximate 95% Student t interval describes mean decode across at least three valid passes. The optimizer ranks median throughput. Shared thermal conditions and adaptive repetitions can affect the interval, so close results deserve a repeat.
+
+Pack details identify STQ rates from expert types, mixed formats and embedded drafters when metadata permits. A DFly2 correction rank of 128 identifies DFly2.1. An unknown STQ bitrate or unspecified mixed format cannot trigger early stopping.
+
+### Interpret the planner
 
 Forge asks the installed Basalt planner for each estimate. The bar compares startup memory with free GPU memory at preview time. The reserve is part of the free space left after startup. Weights include the drafter. On unified-memory machines the CPU and GPU share memory, so adding their totals would double count it. Pool and imported comparison profiles have no combined estimate. Disabling fit checks also disables this comparison.
 
@@ -71,7 +81,7 @@ Forge accepts the Basalt folder, its `tools` folder or the engine executable. It
 - `.venv/bin/python` or `.venv\Scripts\python.exe`, or a Python override (needs NumPy)
 - `bin/basalt-bench` for live optimizer runs
 - `bin/basalt-device` (recommended for hardware detection)
-- `docs/community/runs` (optional). Forge uses its bundled snapshot when the folder is absent.
+- `docs/community/runs` (optional). Forge prefers this folder, then the refreshed cache, then the bundled snapshot. **Settings → Folders → Refresh community data** downloads a Basalt source archive from GitHub using the validated Python installation. Forge reads only community JSON and replaces the cache after validation. Main desktop builds refresh the bundled snapshot automatically.
 - `data/flags.toml` (recommended for flag metadata)
 - `docs/models/models.json` (recommended for model context metadata)
 

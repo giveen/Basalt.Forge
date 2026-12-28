@@ -12,6 +12,7 @@ pub struct PackIdentity {
     pub arch: String,
     pub quant: String,
     pub declared_quant: String,
+    pub drafter_label: String,
     pub base: String,
     pub name: String,
     pub tune: String,

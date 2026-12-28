@@ -252,10 +252,17 @@ def capabilities(probe, factors=()):
         else:
             placement[mode] = plan.get("error") or plan.get("memory_reason") or "No eligible card group."
     strategy = []
+    identity = " · ".join(filter(None, [pack.quant or pack.declared_quant, pack.drafter_label]))
+    if identity:
+        strategy.append(identity)
     active = {f.name: f for f in factors if len(f.levels) > 1}
     focus = [active[k].description for k in _priorities(probe) if k in active]
     if focus:
         strategy.append("Tuning priorities · " + " · ".join(focus))
+    if len(probe.hardware.gpus) > 1:
+        for card in probe.hardware.gpus:
+            if card.h2d_gbps > 0:
+                strategy.append(f"GPU {card.index} · {card.name} · host transfer {card.h2d_gbps:.1f} GB/s")
     if pack.arch == "glm5next":
         strategy.append("GLM uses fixed f32 cache storage. Forge omits --kv.")
     if probe.gpu_plan.get("spec") and "spec" in active:
@@ -625,16 +632,22 @@ def build_factor_space(
     return factors
 
 
+def ordered_cards(cfg, cards):
+    if cfg.get("gpu_order") == "reverse" and cfg.get("gpu_topology") in ("peer", "split"):
+        return ",".join(reversed(cards.split(",")))
+    return cards
+
+
 def config_to_engine_flags(cfg: dict[str, Any], probe: ProbeResult) -> list[str]:
     """Single source of truth: convert a config dict to exact engine CLI flags."""
     flags: list[str] = []
     topo = str(cfg.get("gpu_topology", "single"))
     prof = probe.profile
     if topo == "peer" and len(prof.peer_gpus.split(",")) >= 2:
-        gpu_arg = prof.peer_gpus
+        gpu_arg = ordered_cards(cfg, prof.peer_gpus)
         flags.extend(["--gpu", gpu_arg, "--gpu-mode", "peer"])
     elif topo in ("split", "tensor") and len(prof.split_gpus.split(",")) >= 2:
-        gpu_arg = prof.split_gpus
+        gpu_arg = ordered_cards(cfg, prof.split_gpus)
         flags.extend(["--gpu", gpu_arg, "--gpu-mode", topo])
     else:
         gpu_arg = str(prof.main_gpu)
@@ -779,10 +792,10 @@ def config_to_basalt_config(cfg: dict[str, Any], model_path: str, probe: ProbeRe
     topo = str(cfg.get("gpu_topology", "single"))
     prof = probe.profile
     if topo == "peer" and len(prof.peer_gpus.split(",")) >= 2:
-        entry["gpu"] = prof.peer_gpus
+        entry["gpu"] = ordered_cards(cfg, prof.peer_gpus)
         entry["gpu-mode"] = "peer"
     elif topo in ("split", "tensor", "pool") and len(prof.split_gpus.split(",")) >= 2:
-        entry["gpu"] = prof.split_gpus
+        entry["gpu"] = ordered_cards(cfg, prof.split_gpus)
         entry["gpu-mode"] = topo
     else:
         entry["gpu"] = str(prof.main_gpu)

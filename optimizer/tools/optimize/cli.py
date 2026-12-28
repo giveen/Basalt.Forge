@@ -701,8 +701,45 @@ def _size_context(cfg, probe, uc, args, *, anchor=False):
     return dict(cfg, max_context=limit if anchor else min(limit, cfg.get("max_context", limit)))
 
 
+def _controlled_trials(anchor, factors, probe, pins, fixed_devices):
+    """Vary one dimension at the measured context before screening combinations."""
+    if anchor.get("status") != "OK" or anchor.get("anomalies"):
+        return
+    cfg = anchor["config"]
+    levels = {f.name: f.levels for f in factors}
+    window = cfg.get("spec", probe.gpu_plan.get("spec"))
+    if window and "spec" in levels and "spec" not in pins and anchor.get("drafted"):
+        yield dict(cfg, spec=0)
+        # Low acceptance wastes verification work. High acceptance can amortize a longer window.
+        direction = 1 if anchor["acceptance_pct"] >= 70 else -1
+        choices = [v for v in levels["spec"] if v > 0 and (v - window) * direction > 0]
+        if choices:
+            yield dict(cfg, spec=min(choices, key=lambda v: abs(v - window)))
+    if fixed_devices or "gpu_share" in pins or len(probe.hardware.gpus) < 2:
+        return
+    mode = cfg.get("gpu_topology", "single")
+    modes = [mode] if "gpu_topology" in pins else levels.get("gpu_topology", [])
+    for target in modes:
+        if target not in ("single", "peer", "split"):
+            continue
+        candidate = dict(cfg, gpu_topology=target)
+        candidate.pop("gpu_share", None)
+        if target != mode:
+            yield candidate
+        if target == "single":
+            continue
+        cards = probe.profile.peer_gpus if target == "peer" else probe.profile.split_gpus
+        group = [g for g in probe.hardware.gpus if str(g.index) in cards.split(",")]
+        if len({(g.name, g.vram_mib) for g in group}) < 2:
+            continue
+        yield dict(candidate, gpu_order="reverse")
+        for share in levels.get("gpu_share", []):
+            if share != "auto" and len(share.split(",")) == len(group) and (target != mode or share != cfg.get("gpu_share")):
+                yield dict(candidate, gpu_share=share)
+
+
 def _memory_previews(probe, fit, anchor, candidates, factors):
-    """Price Quick candidates or up to three one-setting variations of the Full anchor."""
+    """Price exact variations with a bounded number of engine calls."""
     if fit is None:
         return []
     options = [(f"Candidate {i}", c) for i, c in enumerate(candidates, 1)]
@@ -711,9 +748,10 @@ def _memory_previews(probe, fit, anchor, candidates, factors):
         for name, title in (("max_context", "Context"), ("kv", "KV"), ("gpu_topology", "Placement")):
             levels = next((f.levels for f in factors if f.name == name), [])
             other = [v for v in levels if v != anchor.get(name, "single") and v != "pool"]
-            if other:
-                value = max(other, key=lambda v: abs(v - anchor.get(name, v))) if name == "max_context" else other[0]
-                options.append((title, normalize_trial({**anchor, name: value}, probe)))
+            if name == "max_context":
+                other.sort(key=lambda v: abs(v - anchor.get(name, v)), reverse=True)
+            for value in other[:3]:
+                options.append((f"{title} {value}", normalize_trial({**anchor, name: value}, probe)))
     rows = []
     for title, cfg in options:
         mode = cfg.get("gpu_topology", "single")
@@ -1886,6 +1924,17 @@ def _execute(ap, a):
         cur_factors = factors
         adaptive = (a.full and not a.exhaustive and not has_targets and not factor_overrides
                     and not a.confirm and uc.name == "single" and a.workload in ("auto", "throughput"))
+        if adaptive:
+            for candidate in _controlled_trials(anchor_res, factors, probe, pins, peer_devices or device is not None):
+                if a.max_runs > 0 and trial_counter >= a.max_runs:
+                    break
+                if candidate.get("gpu_order"):
+                    verdict = fit_cache.check(candidate) if fit_cache else None
+                    if not verdict or not verdict.ok or verdict.verdict not in ("fits", "ram"):
+                        continue
+                trial = execute_cfg(candidate, uc, context)
+                uc_trials.append(trial)
+                all_trials.append(trial)
         for _ in range(max(1, a.iterate)):
             if quick_choices is None:
                 _, cfgs = select_orthogonal_array(cur_factors, max_levels=max_levels, defaults=anchor)

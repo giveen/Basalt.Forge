@@ -275,6 +275,8 @@ def run_bench_trial(
     by_rep_tg: dict[int, tuple[float, float]] = {}
     measured_fixtures: dict[int, set[str]] = {}
     pp_by_depth: dict[int, list[dict[str, float]]] = {}
+    drafted = accepted_tokens = windows = 0
+    window_ms = window_tokens = 0.0
     acc_vals: list[float] = []
     ms_win_vals: list[float] = []
     sm_clocks: list[int] = []
@@ -300,6 +302,15 @@ def run_bench_trial(
             ms = float(r.get("decode_ms", 0.0) or 0.0)
             prev_toks, prev_ms = by_rep_tg.get(rep, (0.0, 0.0))
             by_rep_tg[rep] = (prev_toks + toks, prev_ms + ms)
+            offered, kept = r.get("drafted"), r.get("accepted")
+            if type(offered) is int and type(kept) is int and 0 <= kept <= offered:
+                drafted += offered
+                accepted_tokens += kept
+            count = r.get("windows")
+            if type(count) is int and count > 0 and ms > 0:
+                windows += count
+                window_ms += ms
+                window_tokens += toks
             if r.get("acceptance_pct") is not None:
                 acc_vals.append(float(r["acceptance_pct"]))
             if r.get("ms_per_window") is not None:
@@ -324,6 +335,19 @@ def run_bench_trial(
         metrics["first_tg_tps"] = round(rates.pop(1), 2)
         metrics["repeat_tg_tps"] = round(statistics.median(rates.values()), 2)
 
+    if drafted:
+        metrics.update(drafted=drafted, accepted=accepted_tokens)
+        acc_vals = [100 * accepted_tokens / drafted]
+    if windows:
+        metrics.update(windows=windows, tokens_per_window=round(window_tokens / windows, 2))
+        ms_win_vals = [window_ms / windows]
+    if len(tg_samples) >= 3 and not tg_rej and len(tg_samples) == reps:
+        values = [s["tps"] for s in tg_samples]
+        # Two-sided Student t critical values, conservatively rounded up beyond 10 df.
+        critical = (0, 12.707, 4.303, 3.183, 2.777, 2.571, 2.447, 2.365, 2.307, 2.263, 2.229)
+        mean = statistics.mean(values)
+        radius = critical[min(len(values) - 1, 10)] * statistics.stdev(values) / math.sqrt(len(values))
+        metrics["decode_mean_ci95"] = [round(mean - radius, 2), round(mean + radius, 2)]
     pp_by_depth_med: dict[str, float] = {}
     anomalies = [retry_warning] if retry_warning else []
     if tg_rej or len(by_rep_tg) < reps:

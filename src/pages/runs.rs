@@ -161,11 +161,16 @@ fn history_labels(record: &RunRecord, metadata: &HistoryMetadata) -> (String, St
             .map(String::as_str)
     };
     let (fallback, suffix) = split_pack(filename);
-    let quant = [&pack.quant, &pack.declared_quant, &scanned.declared_quant]
-        .into_iter()
-        .map(|s| s.trim())
-        .find(|s| !s.is_empty())
-        .unwrap_or_default();
+    let quant = [
+        &pack.quant,
+        &scanned.quant,
+        &pack.declared_quant,
+        &scanned.declared_quant,
+    ]
+    .into_iter()
+    .map(|s| s.trim())
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
     let embedded = if pack.name.is_empty() {
         &scanned.name
     } else {
@@ -199,7 +204,12 @@ fn history_labels(record: &RunRecord, metadata: &HistoryMetadata) -> (String, St
     } else {
         &pack.tune
     };
-    for tag in [tune.trim(), quant] {
+    let draft = if pack.drafter_label.is_empty() {
+        &scanned.drafter_label
+    } else {
+        &pack.drafter_label
+    };
+    for tag in [tune.trim(), quant, draft.trim()] {
         if !tag.is_empty() && !normalized(&variant).contains(&normalized(tag)) {
             if !variant.is_empty() {
                 variant.push_str(" · ");

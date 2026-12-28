@@ -77,7 +77,7 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("cards", rows[0])
         self.assertEqual(rows[0]["context"], outcome["anchor"]["max_context"])
         self.assertGreater(len(rows), 1)
-        self.assertLessEqual(len(rows), 4)
+        self.assertLessEqual(len(rows), 10)
         self.assertEqual(fake_engine.benchmarks(self.basalt), [])
         self.assertFalse(self.profile.exists())
 
@@ -88,6 +88,9 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(code, 0, stderr)
         ok = [t for t in outcome["trials"] if t["status"] == "OK"]
         self.assertLessEqual(len({t["trial_id"] for t in ok}), 3)
+        self.assertEqual(ok[0]["decode_mean_ci95"], [round(FIRST["decode"], 2)] * 2)
+        self.assertEqual(ok[0]["tokens_per_window"], 1.98)
+        self.assertTrue(any(t["config"].get("spec") == 0 for t in ok))
         self.assertTrue(any(t.get("repeat_reason") == "Close decode rates" and t["valid_reps"] == 5 for t in ok))
 
     def test_quick_run_saves_the_profile_it_measured(self):

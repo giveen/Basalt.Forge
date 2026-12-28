@@ -58,6 +58,14 @@ def _norm_slug(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", s.lower())
 
 
+def _quant_key(label):
+    label = label.strip().casefold()
+    stq = re.fullmatch(r"stq[ _-]*([0-9](?:\.[0-9]+)?)\s*(?:bpw)?", label)
+    if stq:
+        return f"stq {float(stq[1]):g}"
+    return re.sub(r"\s*[-+/]\s*", "/", label)
+
+
 def _quant_tier(q: str) -> str:
     ql = q.lower()
     if "nvfp4" in ql or "fp4" in ql:
@@ -89,14 +97,27 @@ def _parse_engine_args(args_str: str) -> dict[str, str]:
 
 
 SNAPSHOT = Path(__file__).with_name("community.jsonl")
+UPDATED = SNAPSHOT.parents[2] / "community.cache"
 
 
 def community_source(root: Path, override: str | None) -> str:
     local = root / "docs" / "community"
-    return override or str(local if (local / "runs").is_dir() else SNAPSHOT)
+    return override or str(local if (local / "runs").is_dir() else UPDATED if UPDATED.is_file() else SNAPSHOT)
 
 
 def load_community_runs(community_dir: str | Path) -> list[dict[str, Any]]:
+    if Path(community_dir) == UPDATED:
+        try:
+            with UPDATED.open(encoding="utf-8") as source:
+                count = int(source.readline().split(" ")[0])
+                rows = [dict(json.loads(line), _file_path=str(UPDATED)) for line in source]
+                if rows and len(rows) == count and all(
+                        isinstance(row.get("model"), str) and isinstance(row.get("gpus"), list)
+                        and all(isinstance(g, dict) for g in row["gpus"]) for row in rows):
+                    return rows
+        except (OSError, TypeError, ValueError):
+            pass
+        community_dir = SNAPSHOT
     if Path(community_dir) == SNAPSHOT:
         with SNAPSHOT.open(encoding="utf-8") as source:
             return [dict(json.loads(line), _file_path=str(SNAPSHOT)) for line in source]
@@ -138,11 +159,16 @@ def _assess(match: BaselineMatch, row: dict[str, Any], probe: ProbeResult, today
         reasons.append("similarity below 90")
     if row.get("preset") != "community-1" or not match.submitter:
         reasons.append("unverified benchmark source")
-    if not match.quant or match.quant.casefold() != probe.pack.quant.casefold():
+    if not match.quant or _quant_key(match.quant) != _quant_key(probe.pack.quant):
         reasons.append("different or unknown quantization")
     if not match.kv or not (match.decode_tps and match.decode_conv_tps and match.prefill_16k_tps):
         reasons.append("missing or invalid workload measurements")
     parsed = _parse_engine_args(match.engine_args)
+    if match.quant.upper() in {"STQ", "MIXED"}:
+        reasons.append("pack bitrate or mixed formats unknown")
+    if probe.pack.drafter_label and "--drafter" in parsed:
+        if parsed["--drafter"].casefold() not in probe.pack.drafter_label.casefold().split(" + "):
+            reasons.append("different drafter")
     supported = (probe.gpu_plan.get("kv") or {}).get("supported")
     if supported and match.kv not in supported:
         reasons.append("KV format unsupported by this installation")
@@ -219,6 +245,9 @@ def _score_row(row: dict[str, Any], probe: ProbeResult) -> tuple[float, Baseline
     # An idle second card must not lower a single-card reference's score.
     r_total_vram = sum(_number(g.get("vram_gib")) for g in gpus)
     local_cards = [main_gpu] if hw.gpus and r_mode == "single" else hw.gpus
+    if r_mode in ("peer", "split"):
+        selected = getattr(probe.profile, r_mode + "_gpus").split(",")
+        local_cards = [gpu for gpu in hw.gpus if str(gpu.index) in selected]
     my_total_vram = sum(g.vram_mib for g in local_cards) / 1024.0
     if r_total_vram > 0 and my_total_vram > 0:
         score += 15.0 * (min(my_total_vram, r_total_vram) / max(my_total_vram, r_total_vram))
@@ -229,7 +258,7 @@ def _score_row(row: dict[str, Any], probe: ProbeResult) -> tuple[float, Baseline
 
     # Quant match
     r_quant = str(row.get("quant", ""))
-    if probe.pack.quant and r_quant.lower() == probe.pack.quant.lower():
+    if probe.pack.quant and _quant_key(r_quant) == _quant_key(probe.pack.quant):
         score += 15.0
     elif probe.pack.quant and _quant_tier(r_quant) == _quant_tier(probe.pack.quant):
         score += 7.0
@@ -275,10 +304,14 @@ def _score_row(row: dict[str, Any], probe: ProbeResult) -> tuple[float, Baseline
 def comparable_reference(baseline, probe, cfg, fixtures):
     field_name = {"conv": "decode_conv_tps", "struct": "decode_struct_tps",
                   "prose": "decode_prose_tps", "conv,struct,prose": "decode_tps"}.get(fixtures)
-    if not field_name or not probe.pack.quant:
+    if not field_name or not probe.pack.quant or cfg.get("gpu_order") == "reverse":
         return None
     for match in baseline.top_matches:
-        if (match.early_stop_eligible and match.quant.casefold() == probe.pack.quant.casefold()
+        flags = _parse_engine_args(match.engine_args)
+        if any(cfg.get(key) and cfg[key] != "auto" and cfg[key] != flags.get("--" + key.replace("_", "-"))
+               for key in ("drafter", "gpu_share")):
+            continue
+        if (match.early_stop_eligible and _quant_key(match.quant) == _quant_key(probe.pack.quant)
                 and match.kv == cfg.get("kv") and match.gpu_mode == cfg.get("gpu_topology", "single")
                 and getattr(match, field_name) > 0):
             return {"decode_tps": getattr(match, field_name), "fixtures": fixtures,
@@ -294,7 +327,7 @@ def _rank_matches(matches: list[BaselineMatch]) -> list[BaselineMatch]:
     unique: dict[tuple[str, ...], BaselineMatch] = {}
     cohorts: dict[tuple[str, ...], list[BaselineMatch]] = {}
     for match in matches:
-        workload = (match.gpu_mode, match.kv, match.quant.casefold())
+        workload = (match.gpu_mode, match.kv, _quant_key(match.quant))
         key = (*workload, match.submitter.casefold() or match.file_path)
         if key in unique:
             continue

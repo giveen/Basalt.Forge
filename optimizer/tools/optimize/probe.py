@@ -72,6 +72,7 @@ class PackInfo:
     has_ple: bool = False
     has_vision: bool = False
     has_drafter: bool = False
+    drafter_label: str = ""
     has_mtp: bool = False
     has_dflash2: bool = False
     has_dmtp: bool = False
@@ -558,6 +559,25 @@ def _iter_expert_layout(mf: ModelFile) -> Iterator[tuple[int, int, int, int]]:
         yield gu, down, up, nb
 
 
+def _expert_label(tid):
+    # Basalt tools/convert/stq_pack.py encodes bits per 16 weights.
+    if 192 <= tid <= 227:
+        base, n = (192, 24) if tid <= 212 else (213, 16) if tid <= 216 else (217, 44)
+        return f"STQ {(n + 2 * (tid - base)) / 16:g} bpw"
+    return _EXPERT_TYPE_NAMES.get(tid, "")
+
+
+def _drafter_label(meta, names):
+    labels = [label for key, label in (("dspark", "DSpark"), ("dflash2", "DFlash2"),
+                                      ("dmtp", "DMTP"), ("mtp", "MTP"))
+              if any(n.split("/")[0] == key for n in names)]
+    dfly = meta.get("dfly2")
+    if isinstance(dfly, dict) or any(n.startswith("dfly") for n in names):
+        labels.append("DFly2.1" if isinstance(dfly, dict) and dfly.get("logit_correction_rank") == 128
+                      else "DFly2" if isinstance(dfly, dict) else "DFly")
+    return " + ".join(labels)
+
+
 def _detect_quant(
     mf: ModelFile,
     meta: dict[str, Any],
@@ -568,7 +588,7 @@ def _detect_quant(
     entries = layout_entries if layout_entries is not None else list(_iter_expert_layout(mf))
     for gu, down, up, nb in entries:
         for tid in (gu, down, up):
-            tname = _EXPERT_TYPE_NAMES.get(tid) or ("STQ" if 192 <= tid <= 212 else "")
+            tname = _expert_label(tid)
             if tname:
                 by_type[tname] = by_type.get(tname, 0) + max(1, nb)
     if by_type:
@@ -577,7 +597,7 @@ def _detect_quant(
                 match = re.search(r"UD-([A-Z0-9_]+)", name, re.IGNORECASE)
                 if match:
                     return match.group(1).upper()
-            return "MIXED"
+            return " / ".join(sorted(by_type, reverse=True)) if len(by_type) <= 3 else "MIXED"
         return max(by_type.items(), key=lambda kv: kv[1])[0]
 
     tensors = meta.get("tensors") or {}
@@ -667,7 +687,14 @@ def scan_metadata(path: str) -> dict | None:
         kv = meta.get("gguf_kv")
         if not isinstance(kv, dict):
             return None
+        names = set(mf.names())
+        draft = _drafter_label(meta, names)
+        quant = ""
+        if "experts.layout" in names and mf.section("experts.layout")[1] <= 1 << 20:
+            quant = _detect_quant(mf, meta, Path(path))
         return dict(has_vision=_has_vision(mf.names(), kv), arch=_engine_arch(str(kv.get("general.architecture") or "")),
+                    **({"drafter_label": draft} if draft else {}),
+                    **({"quant": quant} if quant else {}),
                     **_pack_labels(meta, kv))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, struct.error, OverflowError):
         return None
@@ -697,6 +724,8 @@ def _probe_pack(model_path: Path) -> PackInfo:
     info.has_dmtp = "dmtp" in names
     info.has_dspark = bool({"dspark", "dspark/gguf"} & names)
     info.has_drafter = info.has_dspark or info.has_mtp or info.has_dflash2 or info.has_dmtp or any("draft" in n or "dfly" in n for n in names)
+    info.drafter_label = _drafter_label(meta, names)
+    info.has_drafter |= bool(info.drafter_label)
     layout_entries = list(_iter_expert_layout(mf))
     info.quant = _detect_quant(mf, meta, model_path, layout_entries=layout_entries)
     info.expert_types = sorted({tid for gu, down, up, _ in layout_entries for tid in (gu, down, up)})
@@ -719,7 +748,7 @@ def _run_gpu_plan(engine_bin: str, model_path: Path, extra_args: list[str]) -> d
 
 
 def _is_exl3_or_stq_type(tid: int) -> bool:
-    if 192 <= tid <= 212:
+    if 192 <= tid <= 227:
         return True
     if 162 <= tid <= 176:
         k2 = tid - 160

@@ -25,7 +25,34 @@ env:
   RELEASE_BUILD: ${{ github.ref == 'refs/heads/main' }}
 
 jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        if: github.ref == 'refs/heads/main'
+        with:
+          repository: jesdga95/basalt
+          path: upstream
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /docs/community/runs/
+      - if: github.ref == 'refs/heads/main'
+        run: python3 packaging/community_snapshot.py upstream
+      - uses: actions/upload-artifact@v7
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: community-data
+          path: |
+            optimizer/tools/optimize/community.jsonl
+            optimizer/tools/optimize/community.info
+          if-no-files-found: error
+      - if: github.ref != 'refs/heads/main'
+        run: |
+          test "$(wc -l < optimizer/tools/optimize/community.jsonl)" = "$(cut -d ' ' -f1 optimizer/tools/optimize/community.info)"
+
   rust:
+    needs: snapshot
     name: Forge on ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -41,6 +68,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           clean: ${{ runner.environment != 'self-hosted' }}
+      - uses: actions/download-artifact@v8
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: community-data
+          path: optimizer/tools/optimize
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

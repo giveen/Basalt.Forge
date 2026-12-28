@@ -21,6 +21,45 @@ class PlanningTests(unittest.TestCase):
         return {f.name: f.levels for f in factors.build_factor_space(
             self.probe, self.baseline, self.goal, **kwargs)}
 
+    def test_pack_formats_and_dfly(self):
+        from pathlib import Path
+        from tools.optimize import probe
+        self.assertEqual([probe._expert_label(i) for i in (204, 208, 212, 213, 227)],
+                         ["STQ 3 bpw", "STQ 3.5 bpw", "STQ 4 bpw", "STQ 1 bpw", "STQ 4 bpw"])
+        self.assertEqual(probe._detect_quant(None, {}, Path("pack"), [(14, 13, 14, 100)]), "Q6_K / Q5_K")
+        self.assertEqual(probe._drafter_label({"dfly2": {"logit_correction_rank": 128}}, []), "DFly2.1")
+        self.assertEqual(probe._drafter_label({}, ["dspark/gguf"]), "DSpark")
+
+    def test_adaptive_window_and_control(self):
+        anchor = dict(status="OK", config=dict(spec=6), drafted=100, acceptance_pct=85)
+        levels = [factors.Factor("spec", [4, 6, 8])]
+        def windows(pins):
+            return [c["spec"] for c in cli._controlled_trials(anchor, levels, self.probe, pins, True)]
+        self.assertEqual(windows({}), [0, 8])
+        anchor["acceptance_pct"] = 40
+        self.assertEqual(windows({}), [0, 4])
+        self.assertFalse(windows({"spec": 6}))
+        anchor.update(context=4096, fixtures="conv", tg_tps=120, trial_id="t1")
+        off = dict(anchor, config=dict(spec=0), tg_tps=100, trial_id="t2")
+        self.assertIn("+20.0%", report._spec_comparison(anchor, [off]))
+        self.assertFalse(report._spec_comparison(anchor, [dict(off, context=8192)]))
+
+    def test_card_order_reaches_plan_benchmark_and_saved_profile(self):
+        self.probe.profile.peer_gpus = "0,1"
+        anchor = dict(status="OK", config=dict(gpu_topology="single"))
+        levels = [factors.Factor("gpu_topology", ["single", "peer"]),
+                  factors.Factor("gpu_share", ["auto", "2,1"])]
+        choices = list(cli._controlled_trials(anchor, levels, self.probe, {}, False))
+        self.assertEqual(len(choices), 3)
+        reverse = choices[1]
+        for flags in (factors.config_to_engine_flags(reverse, self.probe),
+                      factors.FitCache.footprint_flags_for(reverse, self.probe)):
+            self.assertEqual(flags[flags.index("--gpu") + 1], "1,0")
+        saved = factors.config_to_basalt_config(reverse, "model", self.probe)
+        self.assertEqual(saved["models"][0]["gpu"], "1,0")
+        self.assertEqual(choices[2]["gpu_share"], "2,1")
+        self.assertFalse(list(cli._controlled_trials(anchor, levels, self.probe, {}, True)))
+
     def test_registry_and_binary_must_agree(self):
         self.probe.flag_specs["spec"] = {"models": ["deepseek41"]}
         self.probe.supported_flags = ["--kv", "--spec"]

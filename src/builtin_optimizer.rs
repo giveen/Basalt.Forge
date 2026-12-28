@@ -3,6 +3,10 @@ use std::path::{Path, PathBuf};
 
 const FILES: &[(&str, &str)] = &[
     (
+        "refresh_community.py",
+        include_str!("../optimizer/refresh_community.py"),
+    ),
+    (
         "tools/optimize/community.jsonl",
         include_str!("../optimizer/tools/optimize/community.jsonl"),
     ),
@@ -71,6 +75,18 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../optimizer/tools/optimize/state.py"),
     ),
 ];
+
+pub fn community_info() -> String {
+    use std::io::BufRead;
+    std::fs::File::open(crate::settings::data_dir().join("optimizer/community.cache"))
+        .ok()
+        .and_then(|f| std::io::BufReader::new(f).lines().next()?.ok())
+        .unwrap_or_else(|| {
+            include_str!("../optimizer/tools/optimize/community.info")
+                .trim()
+                .to_owned()
+        })
+}
 
 #[cfg(not(test))]
 pub fn ensure_extracted() -> Result<PathBuf, String> {
