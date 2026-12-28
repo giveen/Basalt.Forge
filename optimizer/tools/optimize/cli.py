@@ -1605,7 +1605,7 @@ def _execute(ap, a):
         )
 
     def execute_cfg(cfg: dict[str, Any], uc: Any, context: dict[str, Any], *,
-                    confirm=False, retry_key="", recheck=False, reuse_only=False) -> dict[str, Any] | None:
+                    confirm=False, retry_key="", recheck=False, reuse_only=False, retest_pair=None) -> dict[str, Any] | None:
         nonlocal trial_counter
         if not (a.compare_config or a.isolate or retry_key or cfg.get("source") == "stock"):
             cfg = _size_context(cfg, probe, uc, a)
@@ -1716,6 +1716,8 @@ def _execute(ap, a):
         if not res.get("cached") and not res.get("anomalies") and not a.isolate:
             cache.put(ckey, uc, res)
         rec = {"trial_id": tid, "config_key": ckey, "config": cfg, "use_case": uc.name, **res}
+        if retest_pair is not None:
+            rec["retest_pair"] = retest_pair
         if a.workload == "memory" and fit_cache is not None:
             rec["headroom_mib"] = fv.free_vram_min_mib
         if fit_verdict:
@@ -1849,17 +1851,17 @@ def _execute(ap, a):
                 if a.retry_flagged or a.retry_trial or (a.max_runs and trial_counter + 2 > a.max_runs):
                     return None
                 pair = []
+                pair_id = f"t{offset + trial_counter + 1:03d}"
                 # Preserve the original measurements if a paired reload is interrupted.
                 for prior in (tuned, default):
                     context = dict(context_for(uc_final), repeat_of=prior["trial_id"])
-                    row = execute_cfg(dict(prior["config"]), uc_final, context, confirm=True, recheck=True)
+                    row = execute_cfg(dict(prior["config"]), uc_final, context, confirm=True,
+                                      recheck=True, retest_pair=pair_id)
                     pair.append(row)
                     all_trials.append(row)
                     final_trials.append(row)
                     if len(pair) == 1 and _host_memory_failed([row]):
                         return None
-                pair[0]["retest_peer"] = pair[1]["trial_id"]
-                pair[1]["retest_peer"] = pair[0]["trial_id"]
                 return pair
 
             best, note = _stock_decision(stock, best, uc_final, a.workload, repeat)

@@ -1537,7 +1537,11 @@ class QuickComparisonTests(unittest.TestCase):
         self.assertEqual([t["status"] for t in doc["trials"]], ["OOM", "OK", "OK"])
 
     def test_stock_close_run_rechecks_in_reverse_and_keeps_stock(self):
-        calls, outcome = self.run_cli(rates=[100, 102, 90, 101, 100])
+        with tempfile.TemporaryDirectory() as tmp:
+            calls, outcome = self.run_cli("--out", tmp, rates=[100, 102, 90, 101, 100])
+            rows = cli.TrialLedger(tmp).all_results()
+            self.assertEqual([r["trial_id"] for r in rows if r.get("retest_pair") == "t004"],
+                             ["t004", "t005"])
         self.assertEqual(calls[3:], [calls[1], calls[0]])
         self.assertEqual(outcome["recommendation"]["trial_id"], "t005")
         self.assertIn("Basalt defaults", outcome["recommendation"]["reason"])

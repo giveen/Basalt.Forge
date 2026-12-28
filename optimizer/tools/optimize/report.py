@@ -165,12 +165,12 @@ def close_finish_note(best, candidates, metric_key):
     if best_rate <= 0:
         return ""
     signature = _config_signature(best)
-    peer_id = best.get("retest_peer")
+    pair = best.get("retest_pair")
     peers = []
     for trial in candidates:
         if trial is best or not isinstance(trial, dict):
             continue
-        if peer_id and trial.get("trial_id") != peer_id:
+        if pair and trial.get("retest_pair") != pair:
             continue
         if signature is not None and _config_signature(trial) == signature:
             continue

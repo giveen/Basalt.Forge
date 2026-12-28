@@ -41,7 +41,7 @@ class PlanningTests(unittest.TestCase):
         self.assertIn("t004", note)
         self.assertIn("1.14% gap", note)
         earlier = dict(tuned, trial_id="t003", agg_tps=632)
-        saved["retest_peer"] = "t004"
+        saved["retest_pair"] = tuned["retest_pair"] = "t004"
         self.assertEqual(report.close_finish_note(saved, [earlier, first, tuned], "agg_tps"), note)
 
     def test_followup_margin_uses_only_successful_second_replies(self):
