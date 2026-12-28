@@ -37,6 +37,7 @@ from .factors import (
     USE_CASES,
     Factor,
     FitCache,
+    FitVerdict,
     build_factor_space,
     capabilities,
     capacity_kv,
@@ -607,6 +608,10 @@ def _comparison_candidate(path, model, anchor, probe, pins):
     cfg = {k.replace("-", "_"): v for k, v in {**entry, **engine}.items()
            if k not in ("gpu", "model", "gpu-mode")}
     cfg["gpu_topology"] = entry.get("gpu-mode", "single")
+    if cfg["gpu_topology"] in ("peer", "split"):
+        group = probe.profile.peer_gpus if cfg["gpu_topology"] == "peer" else probe.profile.split_gpus
+        if "," in group and entry.get("gpu") == ",".join(reversed(group.split(","))):
+            cfg["gpu_order"] = "reverse"
     try:
         emitted = config_to_basalt_config(cfg, entry["model"], probe)
         if emitted["models"][0] != entry or emitted.get("engine", {}) != engine:
@@ -701,8 +706,53 @@ def _size_context(cfg, probe, uc, args, *, anchor=False):
     return dict(cfg, max_context=limit if anchor else min(limit, cfg.get("max_context", limit)))
 
 
+def _trial_fit(fit, cfg):
+    verdict = fit.check(cfg) if fit is not None else None
+    if cfg.get("gpu_order") == "reverse" and (verdict is None or
+            (verdict.ok and verdict.verdict not in ("fits", "ram"))):
+        return FitVerdict(False, "unknown", "Reversed GPU order requires a confirmed placement plan.")
+    return verdict
+
+
+def _controlled_trials(anchor, factors, probe, pins, fixed_devices):
+    """Vary one dimension at the measured context before screening combinations."""
+    if anchor.get("status") != "OK" or anchor.get("anomalies"):
+        return
+    cfg = anchor["config"]
+    levels = {f.name: f.levels for f in factors}
+    window = cfg.get("spec", probe.gpu_plan.get("spec"))
+    if window and "spec" in levels and "spec" not in pins and anchor.get("drafted"):
+        yield dict(cfg, spec=0)
+        # Low acceptance wastes verification work. High acceptance can amortize a longer window.
+        direction = 1 if anchor["acceptance_pct"] >= 70 else -1
+        choices = [v for v in levels["spec"] if v > 0 and (v - window) * direction > 0]
+        if choices:
+            yield dict(cfg, spec=min(choices, key=lambda v: abs(v - window)))
+    if fixed_devices or "gpu_share" in pins or len(probe.hardware.gpus) < 2:
+        return
+    mode = cfg.get("gpu_topology", "single")
+    modes = [mode] if "gpu_topology" in pins else levels.get("gpu_topology", [])
+    for target in modes:
+        if target not in ("single", "peer", "split"):
+            continue
+        candidate = dict(cfg, gpu_topology=target)
+        candidate.pop("gpu_share", None)
+        if target != mode:
+            yield candidate
+        if target == "single":
+            continue
+        cards = probe.profile.peer_gpus if target == "peer" else probe.profile.split_gpus
+        group = [g for g in probe.hardware.gpus if str(g.index) in cards.split(",")]
+        if len({(g.name, g.vram_mib) for g in group}) < 2:
+            continue
+        yield dict(candidate, gpu_order="reverse")
+        for share in levels.get("gpu_share", []):
+            if share != "auto" and len(share.split(",")) == len(group) and (target != mode or share != cfg.get("gpu_share")):
+                yield dict(candidate, gpu_share=share)
+
+
 def _memory_previews(probe, fit, anchor, candidates, factors):
-    """Price Quick candidates or up to three one-setting variations of the Full anchor."""
+    """Price exact variations with a bounded number of engine calls."""
     if fit is None:
         return []
     options = [(f"Candidate {i}", c) for i, c in enumerate(candidates, 1)]
@@ -711,9 +761,10 @@ def _memory_previews(probe, fit, anchor, candidates, factors):
         for name, title in (("max_context", "Context"), ("kv", "KV"), ("gpu_topology", "Placement")):
             levels = next((f.levels for f in factors if f.name == name), [])
             other = [v for v in levels if v != anchor.get(name, "single") and v != "pool"]
-            if other:
-                value = max(other, key=lambda v: abs(v - anchor.get(name, v))) if name == "max_context" else other[0]
-                options.append((title, normalize_trial({**anchor, name: value}, probe)))
+            if name == "max_context":
+                other.sort(key=lambda v: abs(v - anchor.get(name, v)), reverse=True)
+            for value in other[:3]:
+                options.append((f"{title} {value}", normalize_trial({**anchor, name: value}, probe)))
     rows = []
     for title, cfg in options:
         mode = cfg.get("gpu_topology", "single")
@@ -800,6 +851,7 @@ def _confirm_placement(base, other, uc, probe, measure, fit, reps, budget, reuse
     multi = dict(other["config"])
     mode = multi["gpu_topology"]
     single = dict(multi, gpu_topology="single")
+    single.pop("gpu_order", None)
     single.pop("gpu_share", None)
     if mode == "split" and single.get("drafter") == "dmtp":
         single["drafter"] = "mtp"  # Same effective drafter as config_to_engine_flags.
@@ -828,9 +880,11 @@ def _confirm_placement(base, other, uc, probe, measure, fit, reps, budget, reuse
                   and not base.get("cached") and not other.get("cached"))
     if budget is not None and budget < (2 if reuse_pair else 4):
         return inconclusive("the run limit leaves too few loads for a repeat")
+    if not fit and multi.get("gpu_order"):
+        return inconclusive("reversed GPU order requires a placement plan")
     if fit:
         for cfg in (single, multi):
-            verdict = fit.check(cfg)
+            verdict = _trial_fit(fit, cfg)
             if not verdict.ok or (cfg is single and verdict.verdict != "fits"):
                 return inconclusive("the matched settings did not pass the fit check")
 
@@ -1441,8 +1495,8 @@ def _execute(ap, a):
 
         fit_verdict = None
         fit_fields: dict[str, Any] = {}
-        if fit_cache is not None:
-            fv = fit_cache.check(cfg)
+        fv = _trial_fit(fit_cache, cfg)
+        if fv is not None:
             fit_verdict = fv.verdict
             fit_fields = _fit_record(fv)
             diagnostics.event("fit", trial=existing["trial_id"] if reusable and fv.ok else tid,
@@ -1886,6 +1940,15 @@ def _execute(ap, a):
         cur_factors = factors
         adaptive = (a.full and not a.exhaustive and not has_targets and not factor_overrides
                     and not a.confirm and uc.name == "single" and a.workload in ("auto", "throughput"))
+        if adaptive:
+            for candidate in _controlled_trials(anchor_res, factors, probe, pins, peer_devices or device is not None):
+                if a.max_runs > 0 and trial_counter >= a.max_runs:
+                    break
+                if candidate.get("gpu_order") and not _trial_fit(fit_cache, candidate).ok:
+                    continue
+                trial = execute_cfg(candidate, uc, context)
+                uc_trials.append(trial)
+                all_trials.append(trial)
         for _ in range(max(1, a.iterate)):
             if quick_choices is None:
                 _, cfgs = select_orthogonal_array(cur_factors, max_levels=max_levels, defaults=anchor)

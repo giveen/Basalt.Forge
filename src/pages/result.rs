@@ -71,6 +71,7 @@ fn setting(key: &str, value: Option<&Value>) -> String {
     let name = match key {
         "gpu_topology" => "GPU mode".into(),
         "gpu_share" => "GPU share".into(),
+        "gpu_order" => "GPU order".into(),
         "max_context" => "Context".into(),
         "kv" => "KV".into(),
         "vision" => "Vision".into(),
@@ -168,6 +169,76 @@ fn capability_lines(doc: &Value) -> Vec<String> {
         lines.extend(notes.iter().filter_map(Value::as_str).map(str::to_owned));
     }
     lines
+}
+
+fn allocation_charts(entry: &Value) -> Vec<Div> {
+    entry["cards"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|card| {
+            let used = card["used"].as_u64().filter(|n| *n > 0)?;
+            let mut bar = row()
+                .w_full()
+                .h(px(10.))
+                .rounded(px(4.))
+                .overflow_hidden()
+                .bg(rgba(BORDER));
+            let mut legend = row().flex_wrap().gap(px(10.));
+            let mut left = used;
+            for (key, value, color) in [
+                ("Weights", &card["weights"], 0xf48352),
+                ("Experts", &card["experts"]["bytes"], 0x56bda1),
+                ("KV", &card["kv"]["bytes"], 0x769fea),
+                ("Workspace", &card["workspace"], 0xc498ef),
+                ("Runtime", &card["runtime"], 0xe6bd61),
+                ("Vision", &card["vision"], 0xe78dbe),
+            ] {
+                let Some(bytes) = value.as_u64().filter(|v| *v > 0) else {
+                    continue;
+                };
+                // Some engine versions report overlapping totals. Never stack those.
+                left = left.checked_sub(bytes)?;
+                bar = bar.child(
+                    div()
+                        .flex_none()
+                        .h_full()
+                        .w(relative(bytes as f32 / used as f32))
+                        .bg(rgb(color)),
+                );
+                legend = legend.child(label(
+                    format!("{key} {:.1}%", 100. * bytes as f64 / used as f64),
+                    12.,
+                    color,
+                ));
+            }
+            if left == used {
+                return None;
+            }
+            if left > 0 {
+                legend = legend.child(label(
+                    format!("Other {:.1}%", 100. * left as f64 / used as f64),
+                    12.,
+                    SOFT,
+                ));
+            }
+            Some(
+                col()
+                    .w_full()
+                    .gap(px(5.))
+                    .child(label(
+                        format!(
+                            "GPU {} · share of required memory",
+                            compact_value(&card["visible"])
+                        ),
+                        12.,
+                        FG,
+                    ))
+                    .child(bar)
+                    .child(legend),
+            )
+        })
+        .collect()
 }
 
 fn memory_lines(entry: &Value) -> Vec<(String, Option<f32>)> {
@@ -331,6 +402,88 @@ pub(super) fn readable_error(detail: &str) -> String {
     detail.to_owned()
 }
 
+fn trial_leaders(trials: &[Value]) -> Vec<String> {
+    let clean: Vec<_> = trials
+        .iter()
+        .filter(|t| {
+            t["status"] == "OK"
+                && !has_anomalies(t)
+                && t["earlier"] != true
+                && t["cached"] != true
+                && t["fixtures"].is_string()
+        })
+        .collect();
+    if clean.len() < 2 || clean.iter().any(|t| t["fixtures"] != clean[0]["fixtures"]) {
+        return vec![];
+    }
+    let depth = clean[0]["pp_by_depth"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.keys())
+        .filter(|k| {
+            clean
+                .iter()
+                .all(|t| t["pp_by_depth"][*k].as_f64().is_some_and(|v| v > 0.))
+        })
+        .filter_map(|s| s.parse::<u64>().ok())
+        .max();
+    let mut notes = Vec::new();
+    for (metric, title) in [
+        ("tg_tps", "Decode".to_owned()),
+        ("context", "Context".to_owned()),
+        (
+            "pp_tps",
+            format!("Prefill at {}", grouped_number(depth.unwrap_or_default())),
+        ),
+    ] {
+        let value = |t: &Value| {
+            if metric == "pp_tps" {
+                depth.and_then(|d| t["pp_by_depth"][d.to_string()].as_f64())
+            } else {
+                t[metric].as_f64()
+            }
+        };
+        let best = clean
+            .iter()
+            .filter_map(|t| value(t))
+            .fold(0.0_f64, f64::max);
+        let ids: Vec<_> = clean
+            .iter()
+            .filter(|t| value(t) == Some(best))
+            .filter_map(|t| t["trial_id"].as_str())
+            .collect();
+        if best > 0. && !ids.is_empty() && ids.len() < clean.len() {
+            notes.push(format!("{title} · {}", ids.join(", ")));
+        }
+    }
+    notes
+}
+
+fn trial_detail(trial: &Value) -> String {
+    let mut parts = vec![config_brief(trial)];
+    if !has_anomalies(trial)
+        && let (Some(low), Some(high)) = (
+            trial["decode_mean_ci95"][0].as_f64(),
+            trial["decode_mean_ci95"][1].as_f64(),
+        )
+    {
+        parts.push(format!("Mean decode 95% CI {low:.1}–{high:.1} t/s"));
+    }
+    if let Some(rate) = trial["acceptance_pct"]
+        .as_f64()
+        .filter(|_| trial["drafted"].is_number())
+    {
+        parts.push(format!("{rate:.1}% drafts accepted"));
+    }
+    if let (Some(tokens), Some(ms)) = (
+        trial["tokens_per_window"].as_f64(),
+        trial["ms_per_window"].as_f64(),
+    ) {
+        parts.push(format!("{tokens:.2} tokens / {ms:.2} ms per window"));
+    }
+    parts.join(" · ")
+}
+
 fn config_brief(trial: &Value) -> String {
     let Some(cfg) = trial.get("config").and_then(|v| v.as_object()) else {
         return String::new();
@@ -342,6 +495,7 @@ fn config_brief(trial: &Value) -> String {
         "max_context",
         "gpu_topology",
         "gpu_share",
+        "gpu_order",
         "vision",
         "max_running",
         "resident_budget_gib",
@@ -1913,6 +2067,22 @@ impl Forge {
         if let Some(charts) = super::throughput::finished(group_index, &trials, server) {
             group = group.child(charts);
         }
+        if !server {
+            let leaders = trial_leaders(&trials);
+            if !leaders.is_empty() {
+                group = group.child(
+                    label(
+                        format!(
+                            "Highest measured values   |   {}",
+                            leaders.join("    |    ")
+                        ),
+                        13.,
+                        GREEN,
+                    )
+                    .w_full(),
+                );
+            }
+        }
         let mut table = col().w_full().gap(px(0.));
         table = table.child(
             row()
@@ -2014,6 +2184,9 @@ impl Forge {
                 ui.s.selected_trial = Some((uc_clone.clone(), trial_clone.clone()));
                 cx.notify();
             }));
+            if status == "OK" && !server {
+                table = table.child(label(trial_detail(trial), 12., SOFT).px(px(6.)).w_full());
+            }
             if let Some(new_id) = replaced.get(&id) {
                 table = table
                     .child(label(format!("{id} · Replaced by {new_id}."), 12., SOFT).px(px(6.)));
@@ -2653,7 +2826,7 @@ impl Forge {
                         );
                     }
                 }
-                plan = plan.child(memory);
+                plan = plan.child(memory.children(allocation_charts(&items[selected])));
             }
             for line in capability_lines(doc) {
                 plan = plan.child(label(line, 12.5, SOFT).w_full());
@@ -3540,6 +3713,22 @@ mod tests {
             super::hardware_lines(&json!({"hardware":{"ram_total_mib":8192}})),
             ["8 GiB RAM"]
         );
+    }
+
+    #[test]
+    fn comparison_uses_shared_depth_and_clean_trials() {
+        let mut first = json!({"status":"OK","trial_id":"a","fixtures":"conv","tg_tps":90,"context":8192,
+                               "pp_by_depth":{"4096":800,"8192":400},"decode_mean_ci95":[85,95]});
+        let second = json!({"status":"OK","trial_id":"b","fixtures":"conv","tg_tps":100,"context":4096,
+                            "pp_by_depth":{"4096":700}});
+        let leaders = super::trial_leaders(&[first.clone(), second.clone()]);
+        assert_eq!(
+            leaders,
+            ["Decode · b", "Context · a", "Prefill at 4,096 · a"]
+        );
+        assert!(super::trial_detail(&first).contains("85.0–95.0"));
+        first["cached"] = json!(true);
+        assert!(super::trial_leaders(&[first, second]).is_empty());
     }
 
     #[test]

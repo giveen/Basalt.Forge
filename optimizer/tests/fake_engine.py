@@ -118,6 +118,8 @@ def bench(root, args):
             print(f"  run {repetition} {fixture:<7} {run['decode']:.1f} tok/s, 1000 tokens", file=sys.stderr)
             results.append({"repetition": repetition, "test": f"tg {fixture}", "tok_s": run["decode"],
                             "tokens": 1000, "decode_ms": 1e6 / run["decode"], "acceptance_pct": 49.4,
+                            "drafted": 1000 if value(args, "--spec") != "0" else 0,
+                            "accepted": 494 if value(args, "--spec") != "0" else 0, "windows": 506,
                             "ms_per_window": 36.9, "sm_mhz_after": 2790})
         for depth in map(int, value(args, "-p").split(",")):
             print(f"  run {repetition} pp{depth} {depth} tokens, {run['prefill']:.0f} t/s engine, "

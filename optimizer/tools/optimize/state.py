@@ -165,6 +165,8 @@ class TrialLedger:
             if not isinstance(ev, dict) or not isinstance(ev.get("trial_id"), str) or not ev["trial_id"]:
                 continue
             event_type = ev.get("event")
+            if event_type in ("ORDERED_PENDING", "ORDERED_RESULT"):
+                event_type = ev["event"] = event_type.removeprefix("ORDERED_")
             key = ev.get("config_key")
             if not isinstance(key, str) or not key:
                 continue
@@ -188,6 +190,9 @@ class TrialLedger:
             }
 
     def _append(self, payload: dict[str, Any]) -> None:
+        # Older readers ignore event types they cannot replay faithfully.
+        if (payload.get("config") or {}).get("gpu_order") == "reverse":
+            payload = dict(payload, event="ORDERED_" + payload["event"])
         with self.ledger_path.open("a+b") as f:
             # A killed writer can leave an unterminated line. Preserve the
             # original bytes and start the next event on its own line.

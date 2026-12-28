@@ -157,6 +157,7 @@ pub struct Notice {
 }
 
 pub enum AppEvent {
+    CommunityUpdated(Result<String, String>),
     Validated {
         serial: u64,
         result: Result<InstallReport, String>,
@@ -194,6 +195,8 @@ pub struct ForgeState {
     pub report: Option<InstallReport>,
     pub bootstrapping: bool,
     pub validating: bool,
+    pub refreshing_community: bool,
+    pub community_info: String,
     pub validate_serial: u64,
     pub install_error: Option<String>,
     pub models: Vec<ModelPack>,
@@ -292,6 +295,8 @@ impl Default for ForgeState {
             report: None,
             bootstrapping: false,
             validating: false,
+            refreshing_community: false,
+            community_info: crate::builtin_optimizer::community_info(),
             validate_serial: 0,
             install_error: None,
             models: Vec::new(),

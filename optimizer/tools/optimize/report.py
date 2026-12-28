@@ -553,11 +553,39 @@ def _reference_gap(trial):
     return note
 
 
+def _spec_comparison(best, trials):
+    cfg = best["config"]
+    if ("spec" not in cfg or not best.get("fixtures") or not best.get("context") or best.get("cached")
+            or best.get("anomalies") or not _number(best.get("tg_tps"))):
+        return ""
+    matches = [t for t in trials if t.get("status") == "OK" and not t.get("anomalies")
+               and not t.get("cached") and _number(t.get("tg_tps")) > 0
+               and all(t.get(k) == best.get(k) for k in ("use_case", "context", "fixtures"))
+               and "spec" in t["config"] and bool(t["config"]["spec"]) != bool(cfg["spec"])
+               and dict(t["config"], spec=cfg["spec"]) == cfg]
+    if not matches:
+        return ""
+    other = max(matches, key=lambda t: t["tg_tps"])
+    on, off = (best, other) if cfg["spec"] else (other, best)
+    delta = 100 * (on["tg_tps"] / off["tg_tps"] - 1)
+    return (f"Draft window {on['config']['spec']} measured {delta:+.1f}% decode versus speculation off"
+            f" at {best['context']:,} tokens ({on['trial_id']} vs {off['trial_id']}).")
+
+
 def _placement_comparison(best, trials):
     """Compare measured profiles without attributing unrelated setting changes to a GPU."""
     def settings(t):
         return {k: v for k, v in t["config"].items()
-                if k not in ("gpu_topology", "gpu_share", "peer_exclusive", "no_prompt_split", "peer_reserve_mib")}
+                if k not in ("gpu_topology", "gpu_share", "gpu_order", "peer_exclusive", "no_prompt_split", "peer_reserve_mib")}
+
+    def layout(t):
+        cfg = t["config"]
+        label = cfg.get("gpu_topology", "single")
+        if cfg.get("gpu_order") == "reverse":
+            label += " (reversed)"
+        if cfg.get("gpu_share", "auto") != "auto":
+            label += " share " + str(cfg["gpu_share"])
+        return label
 
     def usable(t):
         return (t.get("status") == "OK" and not t.get("anomalies") and not t.get("cached")
@@ -565,14 +593,14 @@ def _placement_comparison(best, trials):
 
     if not usable(best) or best.get("use_case") in ("multi-user", "agents"):
         return ""
-    mode = best["config"].get("gpu_topology", "single")
+    mode = layout(best)
     others = [t for t in trials if usable(t) and t.get("use_case") == best.get("use_case")
               and t.get("fixtures") == best["fixtures"] and t.get("context") == best["context"]
-              and t["config"].get("gpu_topology", "single") != mode and settings(t) == settings(best)]
+              and layout(t) != mode and settings(t) == settings(best)]
     if not others:
         return ""
     other = max(others, key=lambda t: _number(t["tg_tps"]))
-    reference = other["config"].get("gpu_topology", "single")
+    reference = layout(other)
     delta = 100 * (_number(best["tg_tps"]) / _number(other["tg_tps"]) - 1)
     note = f"At {best['context']:,} tokens, {mode} versus {reference} ({other['trial_id']}) measured {delta:+.1f}% decode"
     depth = _prefill_depth([best, other])
@@ -651,6 +679,8 @@ def describe_selection(best, probe, baseline, reason, *, candidates=None, object
         reason += " Reused a recent matching measurement."
     if best.get("repeat_reason") and best.get("extra_reps"):
         reason += f" {best['repeat_reason']} prompted {best['extra_reps']} additional passes."
+    if comparison := _spec_comparison(best, measured or candidates or []):
+        reason += " " + comparison
     if comparison := _placement_comparison(best, measured or candidates or []):
         reason += " " + comparison
     if gap := _reference_gap(best):

@@ -1241,6 +1241,20 @@ fn trial_group(
             );
             if on {
                 trial_detail(res, use_case, trial, d);
+                if !has_anomalies(trial)
+                    && let (Some(low), Some(high)) = (
+                        trial["decode_mean_ci95"][0].as_f64(),
+                        trial["decode_mean_ci95"][1].as_f64(),
+                    )
+                {
+                    d.muted(&format!("  Mean decode 95% CI {low:.1}–{high:.1} t/s"));
+                }
+                if let (Some(tokens), Some(ms)) = (
+                    trial["tokens_per_window"].as_f64(),
+                    trial["ms_per_window"].as_f64(),
+                ) {
+                    d.muted(&format!("  {tokens:.2} tokens / {ms:.2} ms per window"));
+                }
             }
             if let Some(new_id) = replaced.get(&id) {
                 d.muted(&format!("  {id} · Replaced by {new_id}."));

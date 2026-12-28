@@ -870,6 +870,35 @@ impl Forge {
         cx.notify();
     }
 
+    pub fn refresh_community(&mut self, cx: &mut Context<Self>) {
+        if self.s.refreshing_community {
+            return;
+        }
+        let Some(report) = self.s.report.as_ref().filter(|r| r.valid) else {
+            self.notice("Validate your installation to select Python first.", true);
+            return;
+        };
+        self.s.refreshing_community = true;
+        let python = report.python.clone();
+        let sender = self.events.clone();
+        std::thread::spawn(move || {
+            let result = builtin_optimizer::ensure_extracted().and_then(|root| {
+                let output = std::process::Command::new(python)
+                    .args(["-I", "-X", "utf8"])
+                    .arg(root.join("refresh_community.py"))
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                if output.status.success() {
+                    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+                } else {
+                    Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+                }
+            });
+            let _ = sender.send_blocking(AppEvent::CommunityUpdated(result));
+        });
+        cx.notify();
+    }
+
     pub fn rescan_models(&mut self, cx: &mut Context<Self>) {
         if !self.s.settings.model_path.trim().is_empty() {
             self.s.settings.model_path.clear();
@@ -986,6 +1015,16 @@ impl Forge {
 
     fn handle_event(&mut self, event: AppEvent, _window: &mut Window, cx: &mut Context<Self>) {
         match event {
+            AppEvent::CommunityUpdated(result) => {
+                self.s.refreshing_community = false;
+                match result {
+                    Ok(info) => {
+                        self.s.community_info = info;
+                        self.notice("Community benchmarks updated.", false);
+                    }
+                    Err(error) => self.notice(error, true),
+                }
+            }
             AppEvent::Validated { serial, result } => {
                 if serial != self.s.validate_serial {
                     return;

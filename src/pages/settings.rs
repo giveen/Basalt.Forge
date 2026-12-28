@@ -443,6 +443,15 @@ impl Forge {
             .gap(px(10.))
             .child(models_panel)
             .child(runs_panel)
+            .child(panel().gap(px(8.))
+                .child(section_title("Community benchmarks", "Refresh from Basalt on GitHub. A source installation’s own runs take priority."))
+                .child(label(self.s.community_info.clone(), 13., SOFT))
+                .child(if self.s.refreshing_community {
+                    disabled_button("Refreshing…").into_any_element()
+                } else {
+                    action(cx, "refresh-community", secondary_button("Refresh community data"),
+                        |ui, _, cx| ui.refresh_community(cx)).into_any_element()
+                }))
     }
 
     fn optimize_settings(&self, cx: &Context<Self>) -> Div {

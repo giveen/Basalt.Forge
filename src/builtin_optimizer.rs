@@ -3,6 +3,10 @@ use std::path::{Path, PathBuf};
 
 const FILES: &[(&str, &str)] = &[
     (
+        "refresh_community.py",
+        include_str!("../optimizer/refresh_community.py"),
+    ),
+    (
         "tools/optimize/community.jsonl",
         include_str!("../optimizer/tools/optimize/community.jsonl"),
     ),
@@ -72,6 +76,32 @@ const FILES: &[(&str, &str)] = &[
     ),
 ];
 
+fn cache_info(path: &Path) -> Option<String> {
+    use std::io::BufRead;
+    let mut lines = std::io::BufReader::new(fs::File::open(path).ok()?).lines();
+    let header = lines.next()?.ok()?;
+    let expected = header.split(' ').next()?.parse::<usize>().ok()?;
+    let mut count = 0;
+    for line in lines {
+        let row: serde_json::Value = serde_json::from_str(&line.ok()?).ok()?;
+        if !row["model"].is_string() || !row["gpus"].as_array()?.iter().all(|gpu| gpu.is_object()) {
+            return None;
+        }
+        count += 1;
+    }
+    (count > 0 && count == expected).then_some(header)
+}
+
+pub fn community_info() -> String {
+    cache_info(&crate::settings::data_dir().join("optimizer/community.cache")).unwrap_or_else(
+        || {
+            include_str!("../optimizer/tools/optimize/community.info")
+                .trim()
+                .to_owned()
+        },
+    )
+}
+
 #[cfg(not(test))]
 pub fn ensure_extracted() -> Result<PathBuf, String> {
     ensure_extracted_in(&crate::settings::data_dir().join("optimizer"))
@@ -119,6 +149,23 @@ pub fn selftest_args(script: &Path) -> Vec<String> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn cache_header_requires_complete_records() {
+        let temp = Temp::new("cache");
+        let file = temp.path().join("community.cache");
+        for content in [
+            "1 records\n",
+            "1 records\n{}\n",
+            "0 records\n",
+            "1 records\ninvalid\n",
+        ] {
+            fs::write(&file, content).unwrap();
+            assert!(cache_info(&file).is_none());
+        }
+        fs::write(&file, "1 records\n{\"model\":\"test\",\"gpus\":[{}]}\n").unwrap();
+        assert_eq!(cache_info(&file).as_deref(), Some("1 records"));
+    }
 
     pub(super) struct Temp(PathBuf);
 
