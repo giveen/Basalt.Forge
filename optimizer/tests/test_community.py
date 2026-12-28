@@ -60,6 +60,16 @@ class CommunityTests(unittest.TestCase):
         self.assertEqual((match.confidence, match.independent_sources), ("medium", 1))
         self.assertLessEqual(match.similarity, 100)
 
+    def test_deepseek_storage_label_requires_matching_engine_argument(self):
+        self.probe.pack.arch = "deepseek41"
+        self.probe.pack.model = self.row["model"] = "DeepSeek-V4.1-Flash"
+        self.probe.gpu_plan["kv"]["supported"] = ["fp8", "fp16"]
+        self.row["kv"] = "fp8+fp4"
+        match = self.match({"engine_args": "--gpu 0 --kv fp8"}).top_matches[0]
+        self.assertEqual(match.kv, "fp8")
+        self.assertTrue(match.early_stop_eligible)
+        self.assertFalse(self.match({"engine_args": "--kv fp16"}).top_matches[0].early_stop_eligible)
+
     def test_single_card_score_ignores_idle_cards(self):
         self.probe.hardware.gpus[1].vram_mib = 32768
         self.probe.profile.total_vram_gib = 64
