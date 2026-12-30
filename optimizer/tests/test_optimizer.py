@@ -2265,6 +2265,52 @@ basalt_preemptions_total 12
         self.assertEqual(result["valid_reps"], 5)
         self.assertEqual(result["tg_tps"], 110)
 
+    def test_bench_retry_requires_matching_disk_spill(self):
+        def batch(info, rates):
+            rows = []
+            for rep, rate in enumerate(rates, 1):
+                rows.extend(dict(test="tg " + fixture, repetition=rep, tokens=rate,
+                                 decode_ms=1000, windows=10)
+                            for fixture in ("conv", "struct", "prose"))
+                rows.append(dict(test="pp16384", repetition=rep, prompt_tokens=16384,
+                                 engine_tok_s=rate * 100))
+            return subprocess.CompletedProcess([], 0, json.dumps(dict(engine_info=info, results=rows)), "")
+
+        def measure(first, retry, rates=(98, 100, 104), returncode=0):
+            follow = batch(retry, [110, 110])
+            follow.returncode = returncode
+            loads = [batch(first, rates), follow]
+            with patch("tools.optimize.drivers.subprocess.run", side_effect=loads) as run:
+                row = run_bench_trial("bench", "pack", {}, make_probe(), USE_CASES["single"],
+                                      reps=3, contender_tps=100, repeat_close=True)
+            self.assertEqual(run.call_count, 2)
+            return row
+
+        original = dict(spill_experts="20", spill_bytes="4096")
+        for retry, field in ((dict(original, spill_experts=10), "spill_experts 20 vs 10"),
+                             (dict(original, spill_bytes=0), "spill_bytes 4096 vs 0"),
+                             (dict(spill_experts=20), "spill_bytes 4096 vs unknown")):
+            with self.subTest(retry=retry):
+                row = measure(original, retry)
+                self.assertEqual((row["valid_reps"], row["extra_reps"]), (3, 0))
+                self.assertEqual((row["tg_tps"], row["pp_tps"], row["windows"]), (100, 10000, 90))
+                self.assertEqual(row["spill_experts"], 20)
+                self.assertIn(field, " ".join(row["anomalies"]))
+                self.assertNotIn("repeat_reason", row)
+
+        # A noisy trial can retry even when its median is outside the close-result margin.
+        noisy = measure({}, dict(spill_experts=0), (80, 106, 150))
+        self.assertEqual((noisy["valid_reps"], noisy["tg_tps"]), (3, 106))
+        self.assertIn("spill_experts unknown vs 0", " ".join(noisy["anomalies"]))
+
+        matched = measure(original, dict(spill_experts=20, spill_bytes=4096, ram_experts_mib=128))
+        self.assertEqual((matched["valid_reps"], matched["extra_reps"], matched["tg_tps"]), (5, 2, 104))
+        self.assertEqual(matched["anomalies"], [])
+
+        failed = measure(original, original, returncode=1)
+        self.assertEqual((failed["valid_reps"], failed["extra_reps"], failed["tg_tps"]), (3, 0, 100))
+        self.assertIn("could not be completed", " ".join(failed["anomalies"]))
+
     def test_noisy_decode_retry_does_not_flag_steady_prefill(self):
         def batch(rates, prefill, start_rep=1):
             rows = [dict(test="tg conv", tokens=rate, decode_ms=1000, repetition=start_rep + i)

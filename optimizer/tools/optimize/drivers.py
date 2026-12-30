@@ -168,6 +168,17 @@ def _live_bench(cmd, timeout_s, trial_id, context):
     return result
 
 
+def _bench_placement(info: Any) -> dict[str, int]:
+    if not isinstance(info, dict):
+        return {}
+    placement = {}
+    for key in ("spill_bytes", "spill_experts", "ram_experts_mib"):
+        value = str(info.get(key, ""))
+        if value.isascii() and value.isdigit():
+            placement[key] = int(value)
+    return placement
+
+
 def run_bench_trial(
     bench_bin: str,
     model_path: str,
@@ -230,14 +241,7 @@ def run_bench_trial(
     except json.JSONDecodeError as e:
         return {"status": "PARSE_FAIL", "tg_tps": 0.0, "pp_tps": 0.0, "elapsed_s": elapsed, "error": str(e)}
 
-    info = doc.get("engine_info")
-    if not isinstance(info, dict):
-        info = {}
-    metrics: dict[str, Any] = {}
-    for key in ("spill_bytes", "spill_experts", "ram_experts_mib"):
-        value = str(info.get(key, ""))
-        if value.isascii() and value.isdigit():
-            metrics[key] = int(value)
+    metrics: dict[str, Any] = _bench_placement(doc.get("engine_info"))
     results = doc.get("results") or []
     # Check a noisy contender once more. Keep every original sample in the
     # median and stay inside the per-trial time budget.
@@ -262,8 +266,17 @@ def run_bench_trial(
                 try:
                     follow = subprocess.run(retry, capture_output=True, text=True, timeout=timeout_s - elapsed)
                     if follow.returncode == 0:
-                        extra = json.loads(follow.stdout).get("results") or []
-                        if {r.get("repetition") for r in extra if str(r.get("test", "")).startswith("tg ")} == {1, 2}:
+                        retry_doc = json.loads(follow.stdout)
+                        extra = retry_doc.get("results") or []
+                        # A fresh process can leave more experts on disk even with identical flags.
+                        placement = _bench_placement(retry_doc.get("engine_info"))
+                        changes = [f"{key} {metrics.get(key, 'unknown')} vs {placement.get(key, 'unknown')}"
+                                   for key in ("spill_experts", "spill_bytes")
+                                   if metrics.get(key) != placement.get(key)]
+                        if changes:
+                            retry_warning = f"Skipped both extra passes. Disk spill reports differed ({', '.join(changes)})."
+                            diagnostics.event("bench_retry_spill", original=metrics, retry=placement)
+                        elif {r.get("repetition") for r in extra if str(r.get("test", "")).startswith("tg ")} == {1, 2}:
                             results.extend(dict(r, repetition=reps + r["repetition"]) for r in extra)
                             additional = 2
                             metrics["repeat_reason"] = trigger
