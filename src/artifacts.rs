@@ -59,6 +59,62 @@ pub struct ResultData {
     pub error: Option<String>,
 }
 
+impl ResultData {
+    pub fn retry_problem(
+        &self,
+        report: Option<&crate::install::InstallReport>,
+    ) -> Option<&'static str> {
+        let identity = self
+            .summary
+            .get("identity")
+            .or_else(|| self.ledger.first()?.get("identity"));
+        if self.summary.is_null() && self.ledger.is_empty() {
+            return None;
+        }
+        match identity {
+            Some(id) if id["version"] == 1 && id["fingerprint"].is_string() => {
+                if report
+                    .filter(|r| r.live_ready)
+                    .is_some_and(|r| id["engine"] != r.engine_version.trim_start_matches('v'))
+                {
+                    Some(
+                        "Basalt has changed. Benchmark again to keep the original results separate.",
+                    )
+                } else {
+                    None
+                }
+            }
+            _ => Some(
+                "Forge cannot verify these measurements. Benchmark again to keep the original results separate.",
+            ),
+        }
+    }
+}
+
+/// History stores a proposed path before the process starts. Only expose it after publication.
+pub fn reconcile_record(record: &mut RunRecord) {
+    if record.mode != "run" || record.status != "done" {
+        return;
+    }
+    let dir = Path::new(&record.dir);
+    let summary = read_json(&dir.join("summary.json"));
+    if !publication_matches(dir, &summary) {
+        record.status = "interrupted".into();
+        record.detail =
+            "Saved files are incomplete or changed. Resume recovery or start a fresh benchmark."
+                .into();
+        record.config_path.clear();
+    } else if speed_offer(&summary).is_some() {
+        record.config_path.clear();
+        record.detail = "Report saved. No profile selected.".into();
+    } else if summary["valid"] == true && summary["artifacts"].is_object() {
+        record.config_path = dir
+            .join("basalt_config.json")
+            .to_string_lossy()
+            .into_owned();
+    }
+}
+
 fn read_json(path: &Path) -> Value {
     fs::read(path)
         .ok()
@@ -82,10 +138,168 @@ fn text_tail(path: &Path) -> String {
 }
 
 /// A zero exit code alone does not establish that this request published its outputs.
+pub enum Resume {
+    Continue,
+    RetryFlagged,
+    RetryTrial(String),
+    Speed,
+}
+
+pub fn prepare_resume(
+    record: &RunRecord,
+    mut request: RunRequest,
+    action: &Resume,
+) -> Result<(RunRequest, String), String> {
+    use crate::optimizer;
+    if request.id != record.id
+        || Path::new(&request.run_dir) != Path::new(&record.dir)
+        || request.model != record.model
+    {
+        return Err("Saved request does not match the run. Start a fresh benchmark.".into());
+    }
+    if request.mode != optimizer::Mode::Run {
+        return Err("Only live optimizer runs can resume or re-measure trials.".into());
+    }
+    crate::install::check_resume_paths(
+        &request.root_path(),
+        &request.model_path(),
+        &request.python_override,
+    )?;
+    let (args, detail) = match action {
+        Resume::Continue => (optimizer::resume_args(&request)?, "Resuming…".into()),
+        Resume::RetryFlagged => (
+            optimizer::retry_flagged_args(&request, None)?,
+            "Re-measuring unstable trials…".into(),
+        ),
+        Resume::RetryTrial(id) => (
+            optimizer::retry_flagged_args(&request, Some(id))?,
+            format!("Re-measuring trial {id}…"),
+        ),
+        Resume::Speed => {
+            let mut args = optimizer::resume_args(&request)?;
+            args.push("--accept-speed-fallback".into());
+            (args, "Validating speed profile…".into())
+        }
+    };
+    request.args = args;
+    Ok((request, detail))
+}
+
+pub fn finish<'a>(
+    request: &RunRequest,
+    run_dir: &Path,
+    parsed: &Value,
+    code: Option<i32>,
+    cancelled: bool,
+    log: impl DoubleEndedIterator<Item = &'a str>,
+) -> (&'static str, String, Option<SnapshotState>) {
+    use crate::optimizer::Mode;
+    let (mut status, mut detail) = if cancelled {
+        let message = match request.mode {
+            Mode::Run => "Run stopped. You can resume it from Profiles & runs.",
+            Mode::Instant => "Instant profile generation canceled.",
+            Mode::Plan => "Preview canceled before a plan was generated.",
+        };
+        ("cancelled", message.to_owned())
+    } else if request.mode == Mode::Plan
+        && parsed["mode"] == "placement-blocked"
+        && let Some(reason) = parsed["blocked"].as_str()
+    {
+        ("blocked", reason.to_owned())
+    } else if code == Some(0) {
+        match completed_output(request, parsed) {
+            Ok(message) => ("done", message.to_owned()),
+            Err(reason) => {
+                let detail = parsed["error"]
+                    .as_str()
+                    .map_or_else(|| reason.to_owned(), |error| format!("{reason} {error}"));
+                ("failed", detail)
+            }
+        }
+    } else {
+        let mut lines: Vec<_> = log
+            .rev()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(3)
+            .collect();
+        lines.reverse();
+        let tail = lines.join(" · ");
+        let mut message = if let Some(code) = code {
+            format!("Optimizer exited with code {code}.")
+        } else {
+            "The optimizer stopped before it finished.".to_string()
+        };
+        let reason = parsed["error"].as_str().unwrap_or(&tail);
+        if let Some((_, detail)) = reason.rsplit_once("basalt-optimize: error: ") {
+            message = detail.to_owned();
+        } else if !reason.is_empty() {
+            message = format!("{message} {reason}");
+        }
+        ("failed", message)
+    };
+    let snapshot = (status == "done" || parsed["valid"] == false).then(|| {
+        let Err(err) = save_result_json(run_dir, parsed) else {
+            return SnapshotState::Current;
+        };
+        if status == "done" && request.mode == Mode::Plan {
+            status = "failed";
+            detail = "The preview could not be saved.".into();
+        }
+        detail.push_str(&format!(" Could not save Forge’s result snapshot. {err:#}"));
+        SnapshotState::WriteFailed {
+            at: std::time::SystemTime::now(),
+            rejected: parsed["valid"] == false,
+        }
+    });
+    (status, detail, snapshot)
+}
+
+pub fn unchanged_result(doc: &Value, code: Option<i32>, cancelled: bool) -> Option<(String, bool)> {
+    if doc["incompatible"] == true || doc["publication_failed"] == true {
+        return Some((
+            doc["error"]
+                .as_str()
+                .unwrap_or("Unable to save this result.")
+                .to_owned(),
+            true,
+        ));
+    }
+    (!cancelled && code == Some(0) && doc["retry_unchanged"] == true).then(|| {
+        (
+            "No trials needed remeasurement. The previous result is unchanged.".to_owned(),
+            false,
+        )
+    })
+}
+
+pub fn speed_offer(doc: &Value) -> Option<String> {
+    let offer = &doc["fallback"];
+    if doc["valid"] != false || offer["accepted"] != false {
+        return None;
+    }
+    Some(format!(
+        "{} Save {} for speed ({:.2} t/s)?",
+        offer["reason"].as_str()?,
+        offer["trial_id"].as_str()?,
+        offer["speed"].as_f64()?
+    ))
+}
+
 pub fn completed_output(request: &RunRequest, doc: &Value) -> Result<&'static str, &'static str> {
     use crate::optimizer::Mode;
     if !doc.is_object() {
         return Err("The optimizer returned no readable JSON result.");
+    }
+    if request.mode == Mode::Run && speed_offer(doc).is_some() {
+        let path = request.paths().report_path;
+        if doc["html_path"]
+            .as_str()
+            .is_some_and(|p| crate::paths::same_path(Path::new(p), &path))
+            && fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+        {
+            return Ok("Report saved. No profile selected.");
+        }
     }
     if doc["valid"] == false {
         return Err("Profile rejected.");
@@ -157,6 +371,31 @@ fn profile_version(path: &Path) -> Option<Value> {
     ]))
 }
 
+pub fn publication_matches(dir: &Path, summary: &Value) -> bool {
+    use sha2::{Digest, Sha256};
+    if dir.join(".forge-publishing.json").exists() {
+        return false;
+    }
+    if summary.get("artifacts").is_none() {
+        return summary.get("identity").is_none();
+    }
+    [
+        ("probe", "probe.json"),
+        ("baseline", "baseline.json"),
+        ("html", "report.html"),
+        ("config", "basalt_config.json"),
+    ]
+    .into_iter()
+    .all(|(key, file)| {
+        if key == "config" && summary["valid"] == false {
+            return true;
+        }
+        fs::read(dir.join(file)).is_ok_and(|bytes| {
+            summary["artifacts"][key].as_str() == Some(&format!("{:x}", Sha256::digest(bytes)))
+        })
+    })
+}
+
 pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
     let dir = match dir.to_str() {
         Some(text) => PathBuf::from(crate::paths::strip_verbatim_text(text)),
@@ -185,6 +424,7 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
     // Prefer the desktop snapshot on ties. A newer full summary can recover
     // measured results when both the snapshot and history writes failed.
     let recover = failed_write.is_some()
+        || summary["artifacts"].is_object()
         || (summary["valid"].is_boolean()
             && summary["trials"].is_array()
             && summary["use_cases"].is_object()
@@ -222,7 +462,11 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
         .filter(|s| !s.is_empty())
         .map(|s| PathBuf::from(crate::paths::strip_verbatim_text(s)));
     // A resumed run can leave the previous configuration in this folder.
+    let interrupted_save = !publication_matches(&dir, &summary)
+        || (outcome["identity"].is_object() && summary.is_null());
+    let report_only = speed_offer(&outcome).is_some();
     let rejected = rejected_write
+        || interrupted_save
         || outcome
             .get("valid")
             .and_then(Value::as_bool)
@@ -257,6 +501,9 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
             report_path = Some(fallback);
         }
     }
+    if interrupted_save {
+        report_path = None;
+    }
     let log_path = Some(dir.join("forge-output.log"));
     let log_tail = log_path.as_ref().map(|p| text_tail(p)).unwrap_or_default();
 
@@ -273,7 +520,9 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
         });
     if outcome["mode"] == "placement-blocked" && outcome["blocked"].is_string() && rejected {
         status = "blocked".into();
-    } else if rejected && status == "done" {
+    } else if interrupted_save {
+        status = "interrupted".into();
+    } else if rejected && !report_only && status == "done" {
         status = "failed".into();
     }
     let error = record
@@ -290,7 +539,13 @@ pub fn load_result(dir: &Path, record: Option<RunRecord>) -> ResultData {
             }
         })
         .or_else(|| outcome["blocked"].as_str().map(str::to_owned))
-        .or_else(|| rejected.then(|| "The generated profile failed validation.".into()));
+        .or_else(|| {
+            interrupted_save
+                .then(|| "Saved files are incomplete or changed. Resume recovery or start a fresh benchmark.".into())
+        })
+        .or_else(|| {
+            (rejected && !report_only).then(|| "The generated profile failed validation.".into())
+        });
 
     let ledger = crate::optimizer::ledger_results(
         &dir.join("trials.jsonl"),
@@ -380,6 +635,27 @@ mod tests {
         assert_eq!(result.status, "blocked");
         assert_eq!(result.error.as_deref(), Some("Peer unavailable"));
         assert!(result.config_path.is_none());
+    }
+
+    #[test]
+    fn report_only_and_interrupted_publication_block_launch() {
+        let temp = Temp::new("report-only");
+        let req = request(temp.path(), temp.path(), temp.path());
+        fs::write(&req.report_path, "report").unwrap();
+        fs::write(&req.config_path, "old").unwrap();
+        let doc = json!({"valid":false,"html_path":req.report_path,
+            "fallback":{"accepted":false,"reason":"Quality unverified","speed":42,"trial_id":"t001"}});
+        assert!(completed_output(&req, &doc).is_ok());
+        save_result_json(temp.path(), &doc).unwrap();
+        let result = load_result(temp.path(), None);
+        assert_eq!(result.status, "done");
+        assert!(result.config_path.is_none() && result.error.is_none());
+        assert!(speed_offer(&result.outcome).unwrap().contains("42.00"));
+        save_result_json(temp.path(), &json!({"valid":true})).unwrap();
+        fs::write(temp.path().join(".forge-publishing.json"), "{}").unwrap();
+        let result = load_result(temp.path(), None);
+        assert_eq!(result.status, "interrupted");
+        assert!(result.config_path.is_none() && result.report_path.is_none());
     }
 
     #[test]

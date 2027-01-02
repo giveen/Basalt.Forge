@@ -2085,7 +2085,7 @@ impl Forge {
                 let actions = result_actions(
                     mode,
                     &res.status,
-                    true,
+                    res.retry_problem(self.s.report.as_ref()).is_none(),
                     self.s.active_run.is_some(),
                     self.verify_running(),
                     false,
@@ -3166,6 +3166,12 @@ impl Forge {
             },
             "interrupted" => "Run interrupted",
             _ => match mode {
+                Mode::Run if crate::artifacts::speed_offer(&res.outcome).is_some() => {
+                    "Report saved without a profile"
+                }
+                Mode::Run if res.outcome["fallback"]["accepted"] == true => {
+                    "Profile selected for speed"
+                }
                 Mode::Run => "Optimized profile",
                 Mode::Plan => "Plan preview",
                 Mode::Instant => "Instant profile",
@@ -3190,13 +3196,49 @@ impl Forge {
         let actions = result_actions(
             mode,
             &res.status,
-            res.record.is_some(),
+            res.record.is_some() && res.retry_problem(self.s.report.as_ref()).is_none(),
             self.s.active_run.is_some(),
             verifying,
             can_verify,
             result_has_anomalies(res),
         );
         let mut header_actions = row().flex_wrap().gap(px(8.));
+        let mut next_step = None;
+        if mode == Mode::Run
+            && !verifying
+            && self.s.active_run.is_none()
+            && let Some(record) = &res.record
+        {
+            if let Some(problem) = res.retry_problem(self.s.report.as_ref()) {
+                next_step = Some(row().w_full().child(label(problem, 13., SOFT).w_full()));
+            } else if let Some(offer) = crate::artifacts::speed_offer(&res.outcome) {
+                let id = record.id.clone();
+                next_step = Some(
+                    row()
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(label(offer, 13., SOFT).flex_1().min_w_0())
+                        .child(action(
+                            cx,
+                            "save-speed",
+                            primary_button("Save speed profile"),
+                            move |ui, w, cx| {
+                                ui.start_stopped_run(&id, crate::artifacts::Resume::Speed, w, cx)
+                            },
+                        )),
+                );
+            }
+            if res.status != "done" && res.request.is_some() {
+                header_actions = header_actions.child(action(
+                    cx,
+                    "fresh-run",
+                    secondary_button("Benchmark again"),
+                    |ui, w, cx| ui.rebenchmark(w, cx),
+                ));
+            }
+        }
         if mode == Mode::Plan
             && res.outcome["blocked"].is_null()
             && res.status == "done"
@@ -3367,7 +3409,7 @@ impl Forge {
                     |ui, window, cx| ui.ask_verify(true, window, cx),
                 )))
                 .when_some(res.report_path.clone(), |d, report| d.child(action(cx, "result-report", secondary_button("Open report"), move |ui, _, cx| ui.open_path(&report,cx)))))),
-        );
+        ).when_some(next_step, |card, step| card.child(step));
 
         let run_folder = res
             .request

@@ -51,6 +51,8 @@ def service_summary(level, samples, elapsed, ttft, latency, planned):
     return dict(concurrency=level, attempted=len(samples), successful=len(ok), failed=len(samples)-len(ok),
                 unstarted=planned-len(samples), followups=sum(s["turn"] for s in ok), elapsed_s=round(elapsed, 3),
                 failure_pct=round(100 * (1-len(ok)/len(samples)), 2) if samples else None,
+                missed_ttft=sum(s["ttft_s"] > ttft for s in ok),
+                missed_latency=sum(s["wall_s"] > latency for s in ok),
                 ttft_target_s=ttft, latency_target_s=latency, within_targets=meets,
                 goodput_rps=round(meets / elapsed, 3),
                 followup_ms=round(1000 * median, 1) if followups else None,
@@ -81,7 +83,7 @@ def sustained(port, model, slots, args, metrics, *, trial_deadline=None):
                 if now >= deadline or (i >= planned and now >= start + args.duration):
                     break
                 planned = max(planned, i + 1)
-                samples.extend(_conversation(port, model, level, n, deadline))
+                samples.extend(_conversation(port, model, level, n + getattr(args, "stage", 0)*1000, deadline))
                 if not samples or not samples[-1]["ok"]:
                     break
             return samples, planned
@@ -100,6 +102,24 @@ def sustained(port, model, slots, args, metrics, *, trial_deadline=None):
         if time.monotonic() >= deadline or not report["successful"]:
             break
     return results
+
+
+def measure_service(port, model, slots, options, metrics, deadline, count):
+    stages = []
+    for index in range(count):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Service stage deadline exceeded")
+        options.stage = index
+        stages.append(sustained(port, model, slots, options, metrics, trial_deadline=deadline)[0])
+    rates = [s["goodput_rps"] for s in stages]
+    median = statistics.median(rates)
+    result = dict(next(s for s in stages if s["goodput_rps"] == median))
+    for key in ("attempted", "successful", "failed", "unstarted", "within_targets",
+                "missed_ttft", "missed_latency", "elapsed_s", "followups"):
+        result[key] = sum(s.get(key, 0) for s in stages)
+    result["failure_pct"] = round(100 * result["failed"] / result["attempted"], 2) if result["attempted"] else None
+    result.update(stages=stages, goodput_spread_pct=_spread_pct(rates, median) if count > 1 and median else None)
+    return result
 
 
 def _post(port, path, payload, deadline):
@@ -176,18 +196,21 @@ def _leading_expected(name, content):
         match = re.match(r"\s*([+-]?\d+(?:\.\d+)?)(?![0-9.])", lower)
         if not match:
             return False
-        try:
-            if float(match.group(1)) != float(expected):
-                return False
-        except ValueError:
+        if not re.fullmatch(r"\+?0*" + expected + r"(?:\.0+)?", match.group(1)):
             return False
         rest = lower[match.end():]
+        if re.match(r"(?:[,._]\s*\d|[a-z]|\s*[%/+\-×^=]|\s+\d|\s*\*\s*\d)", rest):
+            return False
     else:
         if not lower.startswith(expected):
             return False
         rest = lower[len(expected):]
         if rest and (rest[0].isalnum() or rest[0] == "_"):
             return False
+    if re.search(r"\b(?:or|actually|instead|incorrect|correction|wrong|rather|sorry|not|i meant)\b", rest):
+        return False
+    if expected.isdigit() and any(n != expected for n in re.findall(r"(?:answer is|=)\s*([+-]?\d+)", rest)):
+        return False
     return bool(re.search(r"[a-z0-9]", rest))
 
 

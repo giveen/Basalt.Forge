@@ -93,6 +93,16 @@ def decode_rate(tokens: int, ttft_s: float, wall_s: float) -> tuple[float, float
 HOST_MEMORY_ERROR = re.compile(r"\bRAM (?:critical|ran out)\b", re.I)
 
 
+class HostMemoryStop(RuntimeError):
+    """No further model loads are safe in this invocation."""
+
+
+def check_memory(row):
+    if HOST_MEMORY_ERROR.search(str(row.get("error", ""))):
+        raise HostMemoryStop(row["error"])
+    return row
+
+
 def failure_detail(stderr: str, fallback: str) -> str:
     """Keep actionable failures even when shutdown messages follow them."""
     lines = stderr.strip().splitlines()
@@ -112,6 +122,14 @@ def _classify_failure(rc: int, stderr: str) -> str:
     if rc < 0:
         return "SIGNAL"
     return "ERROR"
+
+
+def _timeout_memory(exc):
+    log = exc.stderr or ""
+    if isinstance(log, bytes):
+        log = log.decode(errors="replace")
+    if HOST_MEMORY_ERROR.search(log):
+        raise HostMemoryStop(failure_detail(log, "RAM critical")) from exc
 
 
 def _live_bench(cmd, timeout_s, trial_id, context):
@@ -159,10 +177,15 @@ def _live_bench(cmd, timeout_s, trial_id, context):
         with os.fdopen(read_fd, encoding="utf-8", errors="replace") as reader:
             relay(reader)
 
-    with os.fdopen(write_fd, "wb") as writer:
-        worker = threading.Thread(target=drain, daemon=True)
-        worker.start()
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=writer, text=True, timeout=timeout_s)
+    worker = threading.Thread(target=drain, daemon=True)
+    worker.start()
+    try:
+        with os.fdopen(write_fd, "wb") as writer:
+            result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=writer, text=True, timeout=timeout_s)
+    except subprocess.TimeoutExpired as exc:
+        worker.join(timeout=2)
+        exc.stderr = "".join(errors)
+        raise
     worker.join(timeout=2)
     result.stderr = "".join(errors)
     return result
@@ -220,13 +243,14 @@ def run_bench_trial(
     try:
         p = (_live_bench(cmd, timeout_s, trial_id, eff_ctx) if trial_id else
              subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s))
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        _timeout_memory(exc)
         return {"status": "TIMEOUT", "tg_tps": 0.0, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": f"timed out after {timeout_s}s"}
     except OSError as exc:
         return {"status": "ERROR", "tg_tps": 0.0, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": str(exc)}
 
     elapsed = round(time.monotonic() - t0, 2)
-    if p.returncode != 0:
+    if p.returncode != 0 or HOST_MEMORY_ERROR.search(p.stderr or ""):
         diagnostics.event("bench_failure", code=p.returncode, host_memory=bool(HOST_MEMORY_ERROR.search(p.stderr)))
         return {
             "status": _classify_failure(p.returncode, p.stderr),
@@ -265,6 +289,8 @@ def run_bench_trial(
                 retry[retry.index("-r") + 1] = "2"
                 try:
                     follow = subprocess.run(retry, capture_output=True, text=True, timeout=timeout_s - elapsed)
+                    if HOST_MEMORY_ERROR.search(follow.stderr or ""):
+                        return dict(status="ERROR", tg_tps=0, error=failure_detail(follow.stderr, "RAM critical"))
                     if follow.returncode == 0:
                         retry_doc = json.loads(follow.stdout)
                         extra = retry_doc.get("results") or []
@@ -282,7 +308,9 @@ def run_bench_trial(
                             metrics["repeat_reason"] = trigger
                             reps += additional
                             retry_warning = ""
-                except (subprocess.TimeoutExpired, OSError, ValueError, KeyError):
+                except subprocess.TimeoutExpired as exc:
+                    _timeout_memory(exc)
+                except (OSError, ValueError, KeyError):
                     pass
                 elapsed = round(time.monotonic() - t0, 2)
     by_rep_tg: dict[int, tuple[float, float]] = {}
@@ -774,6 +802,7 @@ def run_server_trial(
     calibrate: bool = True,
     priority: str = "",
     quality_version: int = 2,
+    service_stages: int = 1,
     reps: int = 1,
     timeout_s: int = 600,
     min_tgs: float = 0.0,
@@ -977,7 +1006,7 @@ def run_server_trial(
             wave_ttft_maxs.append(max(ttfts_ms))
             if hit is not None:
                 wave_hits.append(hit)
-            if len(wave_aggs) == reps and reps >= 2 and _noisy(wave_aggs):
+            if priority != "service" and len(wave_aggs) == reps and reps >= 2 and _noisy(wave_aggs):
                 fresh_count += 2
 
         agg_med, agg_spread, agg_rej, agg_reason = validate_measurements(
@@ -1000,6 +1029,9 @@ def run_server_trial(
         ttft_max_ms = round(statistics.median(wave_ttft_maxs), 1)
         cache_hit_pct = round(statistics.median(wave_hits), 1) if wave_hits else None
         warnings, warmup = _batch_diagnostics(wave_aggs, agg_spread, waves[-1]["phase"] == "replay", waves)
+        if priority == "service":
+            warnings = [w for w in warnings if not w.startswith("Aggregate throughput varied")]
+            warmup = None
         target = use_case.prompt_tokens
         if calibrate and any(abs(w[k] - target) > target * 0.05 for w in waves
                              if w["phase"] != "replay" for k in ("prompt_min", "prompt_max")):
@@ -1012,7 +1044,7 @@ def run_server_trial(
         if offered:
             extra["acceptance_pct"] = round(100 * accepted / offered, 2)
         if priority in ("service", "followup", "quality"):
-            from .checks import sustained, quality_checks
+            from .checks import measure_service, quality_checks
             from types import SimpleNamespace
             if priority == "quality":
                 extra["quality_version"] = quality_version
@@ -1021,8 +1053,8 @@ def run_server_trial(
             else:
                 options = SimpleNamespace(duration=5 if priority == "service" else 0,
                                           conversations=4, ttft_target=2, latency_target=10)
-                extra["service"] = sustained(port, model_id, n_streams, options, metrics,
-                                             trial_deadline=deadline)[0]
+                extra["service"] = measure_service(port, model_id, n_streams, options, metrics,
+                                                   deadline, service_stages)
             _remaining(deadline)
         return {
             "status": "OK",
@@ -1061,7 +1093,11 @@ def run_server_trial(
     finally:
         diagnostics.scoring_batches(False)
         _kill_pg(proc)
-        stderr_f.close()
+        with stderr_f:
+            stderr_f.seek(0)
+            for line in stderr_f:
+                if HOST_MEMORY_ERROR.search(line):
+                    raise HostMemoryStop(line.strip())
 
 
 def probe_context_ceiling(
@@ -1107,6 +1143,7 @@ def probe_context_ceiling(
     # Test hi (up to model native max) directly first
     hi_cfg = dict(base_cfg, max_context=hi)
     hi_res = run_bench_trial(bench_bin, model_path, hi_cfg, probe, small_uc, reps=1, timeout_s=timeout_s)
+    check_memory(hi_res)
     if hi_res.get("status") == "OK":
         return {
             "ceiling_ctx": hi,
@@ -1131,6 +1168,7 @@ def probe_context_ceiling(
             break
         cand = dict(base_cfg, max_context=mid)
         res = run_bench_trial(bench_bin, model_path, cand, probe, small_uc, reps=1, timeout_s=timeout_s)
+        check_memory(res)
         status = res.get("status")
         if status == "OK":
             best_ctx = mid

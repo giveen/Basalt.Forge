@@ -22,6 +22,54 @@ fn file_identity(path: &Path) -> Option<Value> {
     Some(json!([path.to_str()?, meta.len(), meta.modified().ok()?]))
 }
 
+fn pack_identity(path: &Path) -> Option<Value> {
+    use std::io::{Read, Take};
+    let mut files = Vec::new();
+    let mut count = 1;
+    let mut index = 1;
+    while index <= count {
+        let part = if index == 1 {
+            path.to_owned()
+        } else {
+            let stem = path.file_stem()?.to_str()?.strip_suffix("-01")?;
+            path.with_file_name(format!("{stem}-{index:02}.basalt"))
+        };
+        let mut header = Vec::new();
+        let mut reader: Take<_> = fs::File::open(&part).ok()?.take(65536);
+        reader.read_to_end(&mut header).ok()?;
+        if index == 1 && header.starts_with(b"BASALTMF") {
+            count = 1 + usize::from(*header.get(25)?);
+        }
+        files.push(json!([
+            file_identity(&part)?,
+            format!("{:x}", Sha256::digest(header))
+        ]));
+        index += 1;
+    }
+    Some(Value::Array(files))
+}
+
+#[cfg(test)]
+#[test]
+fn secondary_part_changes_verification() {
+    let dir = std::env::temp_dir().join(format!("forge-shard-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let first = dir.join("pack-01.basalt");
+    let second = dir.join("pack-02.basalt");
+    let mut header = [0u8; 64];
+    header[..8].copy_from_slice(b"BASALTMF");
+    header[25] = 1;
+    fs::write(&first, header).unwrap();
+    fs::write(&second, b"before").unwrap();
+    let before = pack_identity(&first).unwrap();
+    fs::write(&second, b"after!").unwrap();
+    assert_ne!(pack_identity(&first), Some(before));
+    fs::remove_file(second).unwrap();
+    assert_eq!(pack_identity(&first), None);
+    fs::remove_file(first).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
 impl Environment {
     pub fn capture(res: &ResultData, report: Option<&InstallReport>) -> Result<Self> {
         let request = res.request.as_ref().context("Missing run request")?;
@@ -60,7 +108,7 @@ impl Environment {
         Ok(Self {
             profile: format!("{:x}", Sha256::digest(profile)),
             engine: file_identity(&crate::install::bin_path(root, "basalt")),
-            pack: file_identity(&model),
+            pack: pack_identity(&model),
             engine_version: report.map(|r| r.engine_version.clone()).unwrap_or_default(),
             optimizer: env!("CARGO_PKG_VERSION").into(),
             driver: hw["driver"]["name"].as_str().unwrap_or_default().to_owned(),

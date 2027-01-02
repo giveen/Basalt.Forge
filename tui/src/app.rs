@@ -138,11 +138,7 @@ pub struct Verifying {
     pub control: Arc<ChildControl>,
 }
 
-pub enum Resume {
-    Continue,
-    RetryFlagged,
-    RetryTrial(String),
-}
+pub use crate::artifacts::Resume;
 
 pub enum Msg {
     BenchmarkHistory(String, Vec<String>),
@@ -970,46 +966,12 @@ impl App {
             self.notice("The saved run request is missing.", true);
             return;
         };
-        if request.id != record.id || Path::new(&request.run_dir) != Path::new(&record.dir) {
-            self.notice(
-                "The saved request belongs to a different run folder. Start a new run instead.",
-                true,
-            );
-            return;
-        }
-        if request.mode != Mode::Run {
-            self.notice(
-                "Only live optimizer runs can resume or re-measure trials.",
-                true,
-            );
-            return;
-        }
-        if let Err(e) = install::check_resume_paths(
-            &request.root_path(),
-            &request.model_path(),
-            &request.python_override,
-        ) {
-            self.notice(e, true);
-            return;
-        }
-        let args = match &resume {
-            Resume::Continue => optimizer::resume_args(&request),
-            Resume::RetryFlagged => optimizer::retry_flagged_args(&request, None),
-            Resume::RetryTrial(trial) => optimizer::retry_flagged_args(&request, Some(trial)),
-        };
-        let args = match args {
-            Ok(args) => args,
+        let (next, detail) = match artifacts::prepare_resume(&record, request, &resume) {
+            Ok(value) => value,
             Err(e) => {
                 self.notice(e, true);
                 return;
             }
-        };
-        let mut next = request;
-        next.args = args;
-        let detail = match &resume {
-            Resume::Continue => "Resuming…".to_owned(),
-            Resume::RetryFlagged => "Re-measuring unstable trials…".to_owned(),
-            Resume::RetryTrial(trial) => format!("Re-measuring trial {trial}…"),
         };
         if let Some(slot) = self.recent.iter_mut().find(|r| r.id == id) {
             slot.status = "running".into();
@@ -1024,7 +986,7 @@ impl App {
         }
         let saved = settings::save_recent(&self.recent);
         self.history_saved(saved);
-        let before_retry = (!matches!(resume, Resume::Continue)).then_some(record);
+        let before_retry = Some(record);
         self.spawn_request(next, before_retry);
     }
 
@@ -1164,79 +1126,21 @@ impl App {
             self.notice("Open a result before checking a profile.", true);
             return;
         };
-        let Some(config_path) = res.config_path.clone() else {
-            self.notice("This result has no saved profile to check.", true);
-            return;
-        };
-        if !config_path.is_file() {
-            self.notice(
-                format!(
-                    "The saved profile no longer exists: {}",
-                    config_path.display()
-                ),
-                true,
-            );
-            return;
-        }
-        let Some(request) = res.request.clone() else {
-            self.notice(
-                "The saved run request is missing, so the profile cannot be checked.",
-                true,
-            );
-            return;
-        };
-        let current = install::active_report(
-            self.report.as_ref(),
-            &self.settings.root,
-            &self.settings.python,
-        )
-        .cloned();
-        let (root, python, python_override) = match &current {
-            Some(report) => (
-                report.root.clone(),
-                PathBuf::from(&report.python),
-                self.settings.python.clone(),
-            ),
-            None => {
-                let root = request.root_path();
-                let python = install::resolve_python(&root, &request.python_override);
-                (root, python, request.python_override.clone())
-            }
-        };
-        if let Err(e) = install::check_resume_paths(&root, &request.model_path(), &python_override)
-        {
-            self.notice(e, true);
-            return;
-        }
-        let script = match builtin_optimizer::ensure_extracted() {
-            Ok(extracted) => builtin_optimizer::verify_script_path(&extracted),
+        let verify::Check {
+            id,
+            python,
+            root,
+            args,
+            environment,
+            totals_cleanup,
+        } = match verify::prepare(res, &self.settings, self.report.as_ref(), extended) {
+            Ok(check) => check,
             Err(e) => {
-                self.notice(
-                    format!("Could not unpack the built-in profile check: {e}"),
-                    true,
-                );
+                self.notice(e, true);
                 return;
             }
         };
-        let environment = match crate::checks::Environment::capture(res, current.as_ref()) {
-            Ok(env) => env,
-            Err(e) => {
-                self.notice(format!("Cannot verify profile. {e}"), true);
-                return;
-            }
-        };
-        let totals_cleanup: Vec<_> = verify::totals_files(&config_path, &root)
-            .into_iter()
-            .filter(|path| !path.exists())
-            .collect();
         let (tx, rx) = async_channel::unbounded();
-        let mut args = verify::verify_args(&script, &root, &config_path);
-        if extended {
-            args.extend(["--sustained".into(), "--quality".into()]);
-        }
-        if request.options.advanced_logging {
-            args.extend(["--log-dir".into(), request.run_dir.clone()]);
-        }
         let control = match process::spawn_streaming(&python, &args, &root, tx, None) {
             Ok(control) => control,
             Err(e) => {
@@ -1251,7 +1155,7 @@ impl App {
             environment,
             extended,
             serial,
-            id: request.id,
+            id,
             control,
         });
         self.notice("Checking the saved profile…", false);
@@ -1514,78 +1418,22 @@ impl App {
             support["root"] = Value::String(active.request.root.clone());
             self.placement = Some((active.request.model.clone(), support));
         }
-        if !cancelled
-            && code == Some(0)
-            && parsed["retry_unchanged"] == true
+        if let Some((message, error)) = artifacts::unchanged_result(&parsed, code, cancelled)
             && let Some(previous) = active.before_retry
         {
             artifacts::log_process(&active.request, "retry_unchanged", code);
             self.publish_run_record(previous);
-            self.notice(
-                "No trials needed remeasurement. The previous result is unchanged.",
-                false,
-            );
+            self.notice(message, error);
             return;
         }
-        let (mut status, mut detail) = if cancelled {
-            let message = match active.request.mode {
-                Mode::Run => "Run stopped. You can resume it from Profiles & runs.",
-                Mode::Instant => "Instant profile generation canceled.",
-                Mode::Plan => "Preview canceled before a plan was generated.",
-            };
-            ("cancelled", message.to_owned())
-        } else if active.request.mode == Mode::Plan
-            && parsed["mode"] == "placement-blocked"
-            && let Some(reason) = parsed["blocked"].as_str()
-        {
-            ("blocked", reason.to_owned())
-        } else if code == Some(0) {
-            match artifacts::completed_output(&active.request, &parsed) {
-                Ok(message) => ("done", message.to_owned()),
-                Err(reason) => {
-                    let detail = parsed["error"]
-                        .as_str()
-                        .map_or_else(|| reason.to_owned(), |e| format!("{reason} {e}"));
-                    ("failed", detail)
-                }
-            }
-        } else {
-            let mut tail: Vec<&str> = active
-                .log
-                .iter()
-                .rev()
-                .map(|line| line.text.trim())
-                .filter(|line| !line.is_empty())
-                .take(3)
-                .collect();
-            tail.reverse();
-            let tail = tail.join(" · ");
-            let mut message = match code {
-                Some(code) => format!("Optimizer exited with code {code}."),
-                None => "The optimizer stopped before it finished.".to_string(),
-            };
-            let reason = parsed["error"].as_str().unwrap_or(&tail);
-            if let Some((_, detail)) = reason.rsplit_once("basalt-optimize: error: ") {
-                message = detail.to_owned();
-            } else if !reason.is_empty() {
-                message = format!("{message} {reason}");
-            }
-            ("failed", message)
-        };
-        let snapshot = (status == "done" || parsed["valid"] == false).then(|| {
-            let Err(err) = artifacts::save_result_json(&run_dir, &parsed) else {
-                return settings::SnapshotState::Current;
-            };
-            if status == "done" && active.request.mode == Mode::Plan {
-                status = "failed";
-                detail = "The preview could not be saved.".into();
-            }
-            detail.push_str(&format!(" Could not save Forge’s result snapshot. {err:#}"));
-            settings::SnapshotState::WriteFailed {
-                at: std::time::SystemTime::now(),
-                rejected: parsed["valid"] == false,
-            }
-        });
+        let (status, detail, snapshot) = artifacts::finish(
+            &active.request,
+            &run_dir,
+            &parsed,
+            code,
+            cancelled,
+            active.log.iter().map(|line| line.text.as_str()),
+        );
         artifacts::log_process(&active.request, status, code);
         let now = chrono::Local::now().to_rfc3339();
         let updated = if let Some(record) = self.recent.iter_mut().find(|r| r.id == active.id) {
@@ -1626,7 +1474,8 @@ impl App {
         self.publish_run_record(updated);
     }
 
-    fn publish_run_record(&mut self, updated: RunRecord) {
+    fn publish_run_record(&mut self, mut updated: RunRecord) {
+        artifacts::reconcile_record(&mut updated);
         let saved = settings::upsert_recent(&mut self.recent, updated.clone());
         self.history_saved(saved);
         if matches!(self.modal, Some(Modal::Confirm(Confirm::Stop))) {

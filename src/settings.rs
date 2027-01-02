@@ -419,7 +419,11 @@ fn read_history(path: &Path) -> (Vec<RunRecord>, Option<String>) {
 }
 
 pub fn load_recent() -> (Vec<RunRecord>, Option<String>) {
-    read_history(&data_dir().join("recent-runs.json"))
+    let (mut records, notice) = read_history(&data_dir().join("recent-runs.json"));
+    for record in &mut records {
+        crate::artifacts::reconcile_record(record);
+    }
+    (records, notice)
 }
 
 pub fn save_recent_file(path: &Path, records: &[RunRecord]) -> Result<()> {
@@ -456,6 +460,8 @@ pub fn checked_run_folder(record: &RunRecord) -> Result<&Path> {
                             | "basalt_config.json"
                             | "baseline.json"
                             | "probe.json"
+                            | ".forge-publishing.json"
+                            | "benchmark.md"
                             | "report.html"
                             | "summary.json"
                             | "trials.jsonl"
@@ -664,6 +670,7 @@ mod tests {
         let mut run = disposable_run(&temp);
         for name in [
             "extended-check.json",
+            "benchmark.md",
             "verification-basic.json",
             "verification-extended.json",
         ] {

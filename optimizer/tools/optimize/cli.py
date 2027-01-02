@@ -70,7 +70,13 @@ from .report import (
     write_basalt_config,
     write_html_report,
 )
-from .state import MeasurementCache, TrialLedger
+from .state import MeasurementCache, TrialLedger, _digest
+from .drivers import check_memory, HostMemoryStop
+from .publication import Publication
+from .report import shared_checks
+from .schedule import _host_memory_failed, _refine_one_at_a_time, _screen_levels
+from .measurement import runner
+from .selection import _completed, _stock_decision, _stock_gap
 
 
 def _parse_kv_pairs(items: list[str]) -> dict[str, list[Any]]:
@@ -475,6 +481,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--advanced-logging", action="store_true", help="Record diagnostics in forge.log under --out or --resume")
     ap.add_argument("--forge-version", default="standalone", help=argparse.SUPPRESS)
     ap.add_argument("--resume", default="")
+    ap.add_argument("--accept-speed-fallback", action="store_true",
+                     help="Save the speed candidate offered by a completed --resume report")
     ap.add_argument("--retry-flagged", action="store_true",
                     help="Re-measure only trials with measurement warnings in the existing ledger")
     ap.add_argument("--retry-trial", action="append", default=[],
@@ -490,10 +498,6 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--compare-config", help="Compare a saved single-stream profile against Quick at the same context and RAM reserve")
     return ap
-
-
-def _host_memory_failed(trials):
-    return any(HOST_MEMORY_ERROR.search(str(t.get("error", ""))) for t in trials)
 
 
 def _load_effects(raw: Any) -> list[MainEffect]:
@@ -644,61 +648,6 @@ def _comparison_candidate(path, model, anchor, probe, pins):
             raise ValueError("This engine cannot apply the comparison RAM reserve.")
         first["ram_reserve_mib"] = reserve
     return first, {**cfg, "source": "saved"}
-
-
-def _refine_one_at_a_time(trials, effects, metric, measure, remaining):
-    """Check up to two large effects against a measured configuration."""
-    best = select_picks(trials, metric_key=metric)["balanced"]
-    if not best or remaining <= 0 or _host_memory_failed(trials):
-        return []
-    checks = []
-    for effect in sorted(effects, key=lambda e: e.delta, reverse=True):
-        cfg = best["config"]
-        if effect.delta <= 0 or cfg.get(effect.factor) == effect.best_level:
-            continue
-        # A placement change can require different shares and memory limits.
-        if effect.factor in ("gpu_topology", "max_context"):
-            continue
-        candidate = dict(cfg, **{effect.factor: effect.best_level})
-        if any(t["config"] == candidate for t in trials):
-            continue
-        trial = measure(candidate)
-        trial["refinement"] = {"from": best["trial_id"], "factor": effect.factor}
-        checks.append(trial)
-        if trial["status"] == "OK" and not trial.get("anomalies") and trial[metric] > best[metric]:
-            best = trial
-        if len(checks) >= min(remaining, 2) or _host_memory_failed(checks):
-            break
-    return checks
-
-
-def _screen_levels(factors, trials, metric):
-    """Only prune tuning knobs with two independent, matched losses. Keep the original measurements."""
-    screened = []
-    for factor in factors:
-        if factor.name not in ("spec", "draft_experts", "pool_workers", "prefill_cpu_share") or len(factor.levels) < 2:
-            screened.append(factor)
-            continue
-        groups = {}
-        for trial in trials:
-            cfg = trial.get("config", {})
-            if (trial.get("status") != "OK" or trial.get("anomalies") or trial.get("cached")
-                    or trial.get("valid_reps", 0) < 2 or trial.get("spread_pct", 100) > 5
-                    or not trial.get(metric) or factor.name not in cfg):
-                continue
-            key = config_key({k: v for k, v in cfg.items() if k != factor.name})
-            groups.setdefault(key, {})[cfg[factor.name]] = trial[metric]
-        kept = []
-        for level in factor.levels:
-            ratios = [g[level] / max(g.values()) for g in groups.values() if level in g and len(g) > 1]
-            if len(ratios) < 2 or max(ratios) >= .85:
-                kept.append(level)
-        if kept and kept != factor.levels:
-            diagnostics.event("screen", factor=factor.name, kept=kept)
-            screened.append(Factor(factor.name, kept, factor.footprint_relevant, factor.description, factor.lossy))
-        else:
-            screened.append(factor)
-    return screened
 
 
 def _size_context(cfg, probe, uc, args, *, anchor=False):
@@ -852,78 +801,6 @@ def _workload_challenger(anchor, factors, levels, probe, uc, workload):
             if other is not None:
                 return dict(anchor, **{name: other})
     return _kv_challenger(anchor, levels, probe, uc)
-
-
-def _completed(row, workload):
-    if row.get("status") != "OK":
-        return False
-    if workload in ("service", "followup"):
-        service = row.get("service") or {}
-        return service.get("failed") == 0 and service.get("unstarted") == 0
-    return True
-
-
-def _stock_gap(stock, candidate, uc, workload):
-    """Positive means the challenger improves the actual workload objective."""
-    if any(stock.get(k) != candidate.get(k) for k in ("context", "fixtures", "streams_total", "prompt_target")):
-        return None
-    pair = [stock, candidate]
-    a, b = [selected_metric(row, uc.objective, workload, pair) for row in pair]
-    key = a.get("metric_key")
-    required = {"chat": "ttft_ms", "followup": "followup_ms", "prefill": "pp_tps",
-                "service": "service_goodput_rps"}
-    if not key or key != required.get(workload, key) or key != b.get("metric_key"):
-        return None
-    if a.get("metric_depth") != b.get("metric_depth"):
-        return None
-    left, right = a["metric_value"], b["metric_value"]
-    if left <= 0 or right <= 0:
-        return None
-    def spread(row):
-        if key == "pp_tps":
-            return (row.get("prefill_spread_pct") or {}).get(str(a.get("metric_depth")), 0)
-        if key == "ttft_ms":
-            return row.get("ttft_spread_pct", 0)
-        if key == "followup_ms":
-            return row["service"].get("followup_spread_pct") or 0
-        return row.get("spread_pct") or 0
-    margin = max(3.0, *(spread(r) for r in pair))
-    sign = -1 if key in ("ttft_ms", "followup_ms") else 1
-    return sign * (right / left - 1) * 100, margin
-
-
-def _stock_decision(stock, candidate, uc, workload, repeat):
-    if not _completed(stock, workload):
-        return candidate, "Basalt defaults did not complete the workload."
-    if not _completed(candidate, workload):
-        return stock, "The tuned profile did not complete the workload."
-    gap = _stock_gap(stock, candidate, uc, workload)
-    if gap is None or workload in ("memory", "quality"):
-        return candidate, ""
-    gain, margin = gap
-    noisy = any(r.get("anomalies") for r in (stock, candidate))
-    if abs(gain) <= margin or noisy:
-        # Reverse load order. Do not promote a single lucky repeat.
-        pair = repeat(candidate, stock)
-        if pair:
-            second, base = pair
-            if not _completed(base, workload):
-                if _completed(second, workload):
-                    return second, "Basalt defaults failed the retest. Only the tuned profile completed it."
-                return None, "Neither profile completed the retest."
-            if not _completed(second, workload):
-                return base, "Only Basalt defaults completed the retest."
-            check = _stock_gap(base, second, uc, workload)
-            if check and not any(r.get("anomalies") for r in pair):
-                if check[0] > check[1] and gain > 0:
-                    return second, "A reverse-order retest confirmed the tuned profile."
-                return base, "Kept Basalt defaults after a close or noisy reverse-order comparison."
-        if stock.get("anomalies") and not candidate.get("anomalies"):
-            return candidate, "Basalt defaults were unstable. The comparison is inconclusive."
-        return stock, "Kept Basalt defaults because the gain could not be confirmed."
-    if gain < 0:
-        return stock, "Basalt defaults won the matched workload comparison."
-    return candidate, f"Tuned profile improved the workload score by {gain:.1f}% over Basalt defaults."
 
 
 def _quick_plan(anchor, design, probe, uc, baseline, args, fit=None, levels=(), factors=()):
@@ -1080,7 +957,14 @@ def main(argv: list[str] | None = None) -> int:
             resume=bool(a.resume), goal=a.use_case, workload=a.workload, quick=a.quick,
             reps=a.reps, parallel=a.parallel, timeout_s=a.timeout, max_ctx=a.max_ctx,
             max_runs=a.max_runs, reuse=a.reuse_measurements, vision_off=a.no_vision):
-        code = _execute(ap, a)
+        if a.accept_speed_fallback and (not a.resume or not a.run or a.retry_flagged or a.retry_trial):
+            ap.error("Use --accept-speed-fallback with --run --resume and the original options.")
+        try:
+            code = _execute(ap, a)
+        except (HostMemoryStop, OSError, ValueError) as exc:
+            print(json.dumps({"error": str(exc)}) if a.json else str(exc),
+                  file=sys.stdout if a.json else sys.stderr)
+            code = 1
         diagnostics.event("exit", code=code)
         return code
 
@@ -1300,12 +1184,9 @@ def _execute(ap, a):
                        or a.use_case in ("agents", "multi-user")):
         reps = 3
 
-    legacy_agents = False
 
     def workload(name):
         spec = USE_CASES[name]
-        if name == "agents" and legacy_agents:
-            spec = replace(spec, gen_tokens=256)
         if a.workload in ("coding", "chat", "service", "followup", "quality"):
             return replace(spec, driver="server", fixtures="coding" if a.workload == "coding" else "conversation")
         if a.workload in ("conv", "struct", "prose"):
@@ -1490,13 +1371,13 @@ def _execute(ap, a):
         if not _validate_config(engine_bin, source):
             ap.error("The comparison profile failed Basalt's config check.")
     ledger = TrialLedger(out_dir)
+    publication = Publication(ledger, a.config_out or out_dir / "basalt_config.json",
+                              a.html or out_dir / "report.html")
+    publication.recover()
     previous = ledger.all_results()
     if any(not _reserve_settings_match(row) for row in previous):
         ap.error("Cannot verify the original memory reserves. Start a new run to apply the current settings.")
-    grading = {t.get("quality_version", 1) for t in previous if t.get("answers")}
-    if a.workload == "quality" and grading and grading not in ({1}, {2}):
-        ap.error("This run contains incompatible answer scores. Start a new Quality run.")
-    quality_version = 1 if grading == {1} else 2
+    quality_version = 3
     probe_path = out_dir / "probe.json"
     prior_probe: dict[str, Any] | None = None
     if previous and probe_path.is_file():
@@ -1527,9 +1408,8 @@ def _execute(ap, a):
             print(json.dumps({"error": changed}) if a.json else f"error: {changed}",
                   file=sys.stdout if a.json else sys.stderr)
             return 2
-    if not (isinstance(prior_probe, dict) and peer_inconclusive):
-        ledger.save_json("probe.json", probe.to_dict())
-        ledger.save_json("baseline.json", baseline.to_dict())
+    preserve_probe = isinstance(prior_probe, dict) and peer_inconclusive
+    service_stages = 3 if a.full and a.workload == "service" else 1
 
     cache = MeasurementCache(out_dir.resolve().parent / ".forge-cache", repo_root,
                              engine_bin, bench_bin, resolved_model, probe,
@@ -1538,11 +1418,6 @@ def _execute(ap, a):
         print("Measurement reuse unavailable: missing identity or fit checks disabled.", file=sys.stderr)
     # Without a complete machine and model identity only deduplicate this invocation.
     fingerprint = cache.fingerprint or str(time.time_ns())
-    legacy_prompts = {t.get("use_case") for t in previous
-                      if t.get("status") == "OK" and ("prompt_target" not in t or t.get("legacy_prompt"))}
-    # Keep retries comparable with already scored trials in pre-change ledgers.
-    legacy_agents = any(t.get("use_case") == "agents" and t.get("status") == "OK"
-                        and t.get("gen_tokens", 256) == 256 for t in previous)
     offset = max((int(t["trial_id"][1:]) for t in previous
                   if re.fullmatch(r"t[0-9]+", str(t.get("trial_id", "")))), default=0)
     all_trials: list[dict[str, Any]] = []
@@ -1556,9 +1431,13 @@ def _execute(ap, a):
     def context_for(uc: Any) -> dict[str, Any]:
         return {
             **({"server_python": sys.executable} if uc.driver == "server" else {}),
-            "measurement_version": (4 if uc.driver == "server" and uc.name not in legacy_prompts
-                                    else 3 if uc.name == "agents" and not legacy_agents else 2),
+            "measurement_version": 5,
             **({"quality_version": quality_version} if a.workload == "quality" else {}),
+            "scoring_version": 3,
+            "vision_disabled": a.no_vision,
+            "isolate": a.isolate,
+            "compare_config": a.compare_config,
+            "service_stages": service_stages,
             "fingerprint": fingerprint,
             "workload": asdict(uc),
             "priority": a.workload,
@@ -1583,26 +1462,39 @@ def _execute(ap, a):
             "pins": pins,
         }
 
+    ledger.identity = {"version": 1, "engine": probe.hardware.engine_version,
+                       "fingerprint": cache.fingerprint,
+                       "settings": _digest([context_for(workload(name)) for name in uc_names])}
+    saved_summary = out_dir / "summary.json"
+    prior = None
+    if saved_summary.is_file():
+        try:
+            prior = json.loads(saved_summary.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            prior = None
+    incompatible = (not cache.fingerprint or not previous
+                    or any(t.get("identity") != ledger.identity for t in previous)
+                    or (saved_summary.is_file() and
+                        (not isinstance(prior, dict) or prior.get("identity") != ledger.identity)))
+    if incompatible and (previous or saved_summary.exists() or a.accept_speed_fallback):
+        message = ("Cannot retry " + str(previous[0].get("trial_id", "") if previous else "this run") +
+                   ". The engine, model, machine or measurement settings changed or could not be verified. "
+                   "Start a fresh benchmark. Original results are preserved.")
+        print(message, file=sys.stderr)
+        if a.json:
+            print(json.dumps({"error": message, "incompatible": True}))
+        return 2
+    if not previous and not a.accept_speed_fallback and not (a.retry_flagged or a.retry_trial):
+        ledger.save_json("probe.json", dict(probe.to_dict(), identity=ledger.identity))
+        ledger.save_json("baseline.json", baseline.to_dict())
+
     def refresh_picks(uc: Any) -> None:
         current = [row for row in ledger.all_results() if row.get("use_case") == uc.name]
         view = build_result_view(current, uc.objective, use_case=uc.name, probe=probe)
         ledger.record_picks(uc.name, uc.objective, view["picks"])
 
-    def measure(cfg, uc, passes, tid="", contender=0.0):
-        if uc.driver == "server":
-            return run_server_trial(
-                engine_bin, resolved_model, cfg, probe, uc,
-                parallel=a.parallel or None, reps=passes, timeout_s=a.timeout, min_tgs=a.min_tgs,
-                calibrate=uc.name not in legacy_prompts,
-                priority=a.workload if tid else "",
-                quality_version=quality_version,
-            )
-        return run_bench_trial(
-            bench_bin, resolved_model, cfg, probe, uc, contender_tps=contender,
-            reps=passes, timeout_s=a.timeout, min_tgs=a.min_tgs, trial_id=tid if a.json else "",
-            repeat_close=bool(a.full and tid and uc.name == "single" and not a.exhaustive
-                              and a.workload in ("auto", "conv", "struct", "prose", "coding", "throughput")),
-        )
+    measure = runner(a, engine_bin, bench_bin, resolved_model, probe, quality_version, service_stages,
+                     run_server_trial, run_bench_trial)
 
     def execute_cfg(cfg: dict[str, Any], uc: Any, context: dict[str, Any], *,
                     confirm=False, retry_key="", recheck=False, reuse_only=False, retest_pair=None) -> dict[str, Any] | None:
@@ -1705,7 +1597,10 @@ def _execute(ap, a):
                              and t.get("fixtures") == uc.fixtures), default=0.0)
             thermal_before = diagnostics.thermal_count(probe, cfg)
             started = time.monotonic()
-            res = measure(cfg, uc, reps, tid, contender)
+            try:
+                res = measure(cfg, uc, reps, tid, contender)
+            except HostMemoryStop as exc:
+                res = dict(status="ERROR", error=str(exc), tg_tps=0, pp_tps=0)
             if uc.driver == "bench":
                 res.update(diagnostics.power_metrics(probe, cfg, started, res))
             if diagnostics.thermal_count(probe, cfg) > thermal_before:
@@ -1725,7 +1620,9 @@ def _execute(ap, a):
             rec.update(fit_fields)
         if retry_reason:
             rec["retry_reason"] = retry_reason
+        rec["identity"] = ledger.identity
         ledger.record_result(rec)
+        check_memory(rec)
         refresh_picks(uc)
         metrics = f" ttft={rec['ttft_ms']:.1f}ms" if rec.get("ttft_ms") is not None else ""
         if a.json and rec.get("agg_tps"):
@@ -1758,7 +1655,7 @@ def _execute(ap, a):
         def placement_load(cfg, goal, passes):
             nonlocal trial_counter
             trial_counter += 1
-            return measure(cfg, goal, passes)
+            return check_memory(measure(cfg, goal, passes))
 
         evidence = _confirm_placement(base, other, uc, probe, placement_load, fit_cache, reps, budget, controlled)
         other["gpu_confirmation"] = evidence
@@ -1766,12 +1663,26 @@ def _execute(ap, a):
         view = build_result_view(rows, uc.objective, use_case=uc.name, probe=probe)
         ledger.record_picks(uc.name, uc.objective, view["picks"])
 
-    def finalize(uc_final, final_trials, effects_last, morris_last, ceiling_info, oob_final):
+    def finalize(*args):
+        try:
+            return publish(*args)
+        except (OSError, ValueError) as exc:
+            if not a.json:
+                raise
+            print(json.dumps({"error": str(exc), "publication_failed": True}))
+            return 1
+        finally:
+            publication.close()
+
+    def publish(uc_final, final_trials, effects_last, morris_last, ceiling_info, oob_final):
         def candidates():
             complete = [t for t in final_trials if _completed(t, a.workload)]
             return profile_candidates(complete, probe, uc_final.objective)
 
         eligible, gpu_note = candidates()
+        if a.workload == "service":
+            qualifying = [r for r in eligible if r["service"]["goodput_rps"] > 0]
+            eligible = qualifying or eligible
         stock = next((t for t in reversed(eligible) if t["config"].get("source") == "stock"), None)
         if stock and uc_final.name != "max-context" and a.workload not in ("memory", "quality"):
             eligible = [t for t in eligible if t["config"].get("source") != "stock"] or [stock]
@@ -1848,7 +1759,7 @@ def _execute(ap, a):
             best, reason = workload_pick(eligible, uc_final.objective, a.workload, best)
         if stock and best and stock not in eligible:
             def repeat(tuned, default):
-                if a.retry_flagged or a.retry_trial or (a.max_runs and trial_counter + 2 > a.max_runs):
+                if a.accept_speed_fallback or a.retry_flagged or a.retry_trial or (a.max_runs and trial_counter + 2 > a.max_runs):
                     return None
                 pair = []
                 pair_id = f"t{offset + trial_counter + 1:03d}"
@@ -1871,6 +1782,36 @@ def _execute(ap, a):
                 note = "Kept Basalt defaults because the repeat did not confirm GPU placement."
             if note:
                 reason = note
+        fallback = None
+        if a.workload in ("service", "quality"):
+            clean = [r for r in eligible if not r.get("anomalies")] or eligible
+            if a.workload == "quality":
+                inconclusive = not shared_checks(clean)
+                label = "Quality unverified. No common completed answer checks."
+            else:
+                inconclusive = bool(best and best["service"]["goodput_rps"] == 0)
+                first = sum(r["service"].get("missed_ttft", 0) for r in eligible)
+                total = sum(r["service"].get("missed_latency", 0) for r in eligible)
+                label = ("Service targets unmet. 0 qualifying requests/s. "
+                         f"Missed the 2 s first-token limit {first} times and the 10 s total limit {total} times.")
+            if inconclusive and clean:
+                fastest = max(clean, key=lambda r: r[uc_final.objective])
+                speed = fastest[uc_final.objective]
+                if speed > 0:
+                    fallback = dict(trial_id=fastest["trial_id"], speed=speed, reason=label,
+                                    accepted=a.accept_speed_fallback)
+                best = fastest if fallback and a.accept_speed_fallback else None
+                reason = "Selected for speed. " + label
+        if a.accept_speed_fallback:
+            if (not fallback or not isinstance(prior, dict)
+                    or prior.get("fallback") != dict(fallback, accepted=False)
+                    or prior.get("valid") is not False or not publication.matches_report(prior)
+                    or not any(r["trial_id"] == best["trial_id"] and r["config"] == best["config"]
+                               for r in prior.get("trials", []))):
+                raise ValueError("No matching speed candidate. Start a fresh benchmark.")
+            fit = _trial_fit(fit_cache, best["config"])
+            if fit is not None and not fit.ok:
+                raise ValueError("Speed candidate no longer fits. Start a fresh benchmark.")
         if a.compare_config and best:
             other = next((t for t in final_trials if t is not best and t["status"] == "OK"), None)
             name = "Saved profile" if best["config"].get("source") == "saved" else "Forge"
@@ -1912,12 +1853,18 @@ def _execute(ap, a):
                     reason += " Forge measured multi-GPU placement."
             if gpu_note:
                 reason += " " + gpu_note
-            cfg_path = _publish_config(engine_bin, a.config_out or (out_dir / "basalt_config.json"),
-                                       best["config"], resolved_model, probe, a.serve_port, publish_errors)
+            if _publish_config(engine_bin, publication.stage("config"), best["config"],
+                               resolved_model, probe, a.serve_port, publish_errors):
+                cfg_path = publication.paths["config"]
+            else:
+                publication.close()
+                if fallback:
+                    raise ValueError("Speed profile validation failed. Previous report preserved.")
             if cfg_path:
                 recommendation = describe_selection(
                     best, probe, baseline, reason,
-                    candidates=eligible, objective=uc_final.objective, workload=a.workload, measured=final_trials,
+                    candidates=eligible, objective=uc_final.objective,
+                    workload="throughput" if fallback else a.workload, measured=final_trials,
                 )
                 ceiling = (ceiling_info or {}).get("ceiling_ctx") or 0
                 if ceiling > best["context"] and ceiling_info.get("measured"):
@@ -1930,6 +1877,8 @@ def _execute(ap, a):
                     recommendation["priority"] = a.workload
                     recommendation["pick"] = "balanced"
         if recommendation:
+            if fallback:
+                recommendation.update(priority="throughput", confidence="Low")
             diagnostics.event("selection", **recommendation)
         views = {
             name: build_result_view(rows, objective_for(name), use_case=name, probe=probe)
@@ -1940,14 +1889,17 @@ def _execute(ap, a):
             use_case="auto" if a.use_case == "auto" else uc_final.name,
         )
         html_path = Path(a.html) if a.html else (out_dir / "report.html")
-        write_html_report(html_path, probe, baseline, final_trials, effects_last,
+        write_html_report(publication.stage("html"), probe, baseline, final_trials, effects_last, fallback=fallback,
                           metric_key=uc_final.objective, recommendation=recommendation,
                           view=views[uc_final.name], oob=oob_final)
         outcome = {"trials": all_trials, "workload": a.workload, "ceiling": ceiling_info, "recommendation": recommendation,
                    "pack_identity": pack_identity,
                    "valid": bool(cfg_path), "config_path": str(cfg_path) if cfg_path else None,
-                   "html_path": str(html_path)}
-        if not cfg_path:
+                   "html_path": str(html_path), "identity": ledger.identity, "fallback": fallback}
+        if fallback and not cfg_path:
+            print(f"{fallback['reason']} Fastest eligible trial {fallback['trial_id']} at "
+                  f"{fallback['speed']:.2f} t/s. Resume with --accept-speed-fallback to save it.", file=sys.stderr)
+        elif not cfg_path:
             if best:
                 outcome["error"] = publish_errors[0] if publish_errors else "Profile validation failed."
             else:
@@ -1958,13 +1910,14 @@ def _execute(ap, a):
                 if cause:
                     outcome["error"] += f" [{cause['trial_id']}] {cause['error']}"
             print(outcome["error"], file=sys.stderr)
-        ledger.save_json("summary.json", {
+        publication.commit({
             **outcome, "use_cases": trials_by_uc, "views": views,
             "analysis_use_case": uc_final.name,
             "effects": [asdict(e) for e in effects_last],
             "morris": [asdict(m) for m in morris_last],
             "out_of_bounds": oob_final,
-        })
+        }, None if preserve_probe else dict(probe.to_dict(), identity=ledger.identity),
+           None if preserve_probe else baseline.to_dict())
 
         if a.json:
             print(json.dumps(outcome, indent=2))
@@ -1983,15 +1936,19 @@ def _execute(ap, a):
                 print(f"Saved config: {cfg_path}")
                 print(f"Saved report: {html_path}")
                 print(f"Start serving with:\n  {engine_bin} serve --config {cfg_path}")
-        return 0 if cfg_path else 1
+        return 0 if cfg_path or fallback else 1
 
-    if a.retry_flagged or a.retry_trial:
+    if a.retry_flagged or a.retry_trial or a.accept_speed_fallback:
         target_names = set(uc_names)
         targets = select_retry_targets(
             [row for row in previous if row.get("use_case") in target_names],
             only_ids=a.retry_trial or None,
         )
-        if not targets:
+        if a.accept_speed_fallback:
+            if not isinstance(prior, dict) or not prior.get("fallback"):
+                raise ValueError("No saved speed offer. Start a fresh benchmark.")
+            targets = []
+        elif not targets:
             print("No flagged trials need a new measurement.", file=sys.stderr if a.json else sys.stdout)
             if a.json:
                 summary_path = out_dir / "summary.json"
@@ -2009,7 +1966,7 @@ def _execute(ap, a):
                       file=sys.stderr)
                 return 2
         # Targeted retries also republish clean results from the original run.
-        for row in previous:
+        for row in ([] if a.accept_speed_fallback else previous):
             if (row.get("use_case") in target_names and row.get("status") == "OK"
                     and not row.get("anomalies") and row.get("config_key") and row.get("config")):
                 uc = workload(row["use_case"])
@@ -2048,7 +2005,6 @@ def _execute(ap, a):
         saved_morris = _load_morris(previous_summary.get("morris")) if same_case else []
         raw_oob = previous_summary.get("out_of_bounds") if same_case else {}
         saved_oob = raw_oob if isinstance(raw_oob, dict) else {}
-        confirm_finalists(uc_final, final_trials)
         return finalize(uc_final, final_trials, saved_effects, saved_morris, ceiling_info,
                         saved_oob)
 

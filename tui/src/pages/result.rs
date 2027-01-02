@@ -234,6 +234,12 @@ pub fn view(app: &App, d: &mut Doc) {
         },
         "interrupted" => "Run interrupted",
         _ => match mode {
+            Mode::Run if crate::artifacts::speed_offer(&res.outcome).is_some() => {
+                "Report saved without a profile"
+            }
+            Mode::Run if res.outcome["fallback"]["accepted"] == true => {
+                "Profile selected for speed"
+            }
             Mode::Run => "Optimized profile",
             Mode::Plan => "Plan preview",
             Mode::Instant => "Instant profile",
@@ -259,7 +265,7 @@ pub fn view(app: &App, d: &mut Doc) {
     let actions = result_actions(
         mode,
         &res.status,
-        res.record.is_some(),
+        res.record.is_some() && res.retry_problem(app.report.as_ref()).is_none(),
         app.active_run.is_some(),
         verifying,
         can_verify,
@@ -271,6 +277,26 @@ pub fn view(app: &App, d: &mut Doc) {
         .map(|r| r.id.clone())
         .unwrap_or_default();
     let mut row = Vec::new();
+    if mode == Mode::Run && !verifying && app.active_run.is_none() {
+        if let Some(problem) = res.retry_problem(app.report.as_ref()) {
+            d.muted(problem);
+        } else if let Some(offer) = crate::artifacts::speed_offer(&res.outcome) {
+            d.muted(&offer);
+            let id = record_id.clone();
+            row.push(ui::primary(
+                "save-speed",
+                "Save speed profile",
+                ui::act(move |a| a.start_stopped_run(&id, Resume::Speed)),
+            ));
+        }
+        if res.status != "done" && res.request.is_some() {
+            row.push(ui::button(
+                "fresh-run",
+                "Benchmark again",
+                ui::act(|a| a.rebenchmark()),
+            ));
+        }
+    }
     if plan_is_runnable(app) {
         row.push(ui::primary(
             "run-plan",
@@ -1178,7 +1204,7 @@ fn trial_group(
         let actions = result_actions(
             mode,
             &res.status,
-            true,
+            res.retry_problem(app.report.as_ref()).is_none(),
             app.active_run.is_some(),
             app.verify.is_some(),
             false,

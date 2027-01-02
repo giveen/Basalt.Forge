@@ -167,6 +167,11 @@ def trial(
 
 
 class QuickComparisonTests(unittest.TestCase):
+    def setUp(self):
+        # These synthetic runs have no engine or model files to fingerprint.
+        cache = unittest.mock.Mock(enabled=False, fingerprint="test", **{"get.return_value": None})
+        self.enterContext(patch.object(cli, "MeasurementCache", return_value=cache))
+
     def test_gpu_share_pin_keeps_both_gpu_weights(self):
         self.assertEqual(cli._parse_pins(["gpu_share=4,1", "spec=8"]), {"gpu_share": "4,1", "spec": 8})
 
@@ -948,7 +953,7 @@ class QuickComparisonTests(unittest.TestCase):
             rows = [json.loads(line) for line in ledger_path.read_text().splitlines() if line.strip()]
             first = next(r for r in rows if r.get("event") == "RESULT" and r.get("trial_id") == "t001")
             pending = {"event": "PENDING", "trial_id": "t001", "config_key": first["config_key"],
-                       "config": first["config"], "ts": first.get("ts", 0.0)}
+                       "identity": first["identity"], "config": first["config"], "ts": first.get("ts", 0.0)}
             allow["fit"] = False
             for prior, flags in [(first, []), (dict(first, anomalies=["noisy"]), ["--retry-flagged"])]:
                 ledger_path.write_text(json.dumps(prior) + "\n")
@@ -1008,7 +1013,7 @@ class QuickComparisonTests(unittest.TestCase):
             rows = [json.loads(line) for line in ledger_path.read_text().splitlines() if line.strip()]
             first = next(r for r in rows if r.get("event") == "RESULT" and r.get("trial_id") == "t001")
             pending = {"event": "PENDING", "trial_id": "t001", "config_key": first["config_key"],
-                       "config": first["config"], "ts": first.get("ts", 0.0)}
+                       "identity": first["identity"], "config": first["config"], "ts": first.get("ts", 0.0)}
             ledger_path.write_text(json.dumps(pending) + "\n")
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
@@ -1226,7 +1231,7 @@ class QuickComparisonTests(unittest.TestCase):
         self.assertEqual(preview["anchor"], calls[0])
         self.assertEqual(preview["fixtures"], outcome["trials"][0]["fixtures"])
 
-    def run_cli(self, *options, fail_first=False, plan=False, vision=False, rates=None, respond=None):
+    def run_cli(self, *options, fail_first=False, plan=False, vision=False, rates=None, respond=None, expected=0):
         calls = []
         machine = make_probe()
         machine.pack.has_vision = vision
@@ -1259,9 +1264,9 @@ class QuickComparisonTests(unittest.TestCase):
             result = cli.main(["test.basalt", "--json", "--plan-only" if plan else "--run",
                                "--quick", "--use-case", "single", "--no-fit-prune",
                                "--community-dir", tmp, "--out", tmp, *options])
-            self.assertEqual(result, 0)
+            self.assertEqual(result, expected)
             doc = json.loads(output.getvalue())
-            if not plan:
+            if not plan and not expected:
                 self.assertTrue(Path(doc["config_path"]).is_file())
             return calls, doc
 
@@ -1273,7 +1278,7 @@ class QuickComparisonTests(unittest.TestCase):
         _, explicit = self.run_cli("--use-case", "auto", "--reps", "1", plan=True)
         self.assertEqual(explicit["repetitions"], 1)
 
-    def test_agent_resume_keeps_original_prompt_budget(self):
+    def test_legacy_agent_resume_requires_fresh_benchmark(self):
         with tempfile.TemporaryDirectory() as tmp:
             _, result = self.run_cli("--out", tmp, "--use-case", "agents")
             self.assertEqual(result["trials"][0]["gen_tokens"], 128)
@@ -1281,10 +1286,13 @@ class QuickComparisonTests(unittest.TestCase):
             rows = [json.loads(line) for line in path.read_text().splitlines()]
             for row in rows:
                 row.pop("gen_tokens", None)
+                row.pop("identity", None)
             path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-            calls, resumed = self.run_cli("--resume", tmp, "--use-case", "agents")
-            self.assertTrue(calls)
-            self.assertEqual(resumed["trials"][0]["gen_tokens"], 256)
+            before = path.read_bytes()
+            calls, resumed = self.run_cli("--resume", tmp, "--use-case", "agents", expected=2)
+            self.assertFalse(calls)
+            self.assertTrue(resumed["incompatible"])
+            self.assertEqual(path.read_bytes(), before)
 
     def test_advanced_log_is_opt_in_and_appends_without_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1585,8 +1593,9 @@ class QuickComparisonTests(unittest.TestCase):
             calls, _ = self.run_cli("--resume", tmp, *options, respond=measure)
             self.assertFalse(calls)
             with patch.object(cli.sys, "executable", "/another/venv/python"):
-                calls, doc = self.run_cli("--resume", tmp, *options, respond=measure)
-            self.assertEqual(len(calls), len(doc["trials"]))
+                calls, doc = self.run_cli("--resume", tmp, *options, respond=measure, expected=2)
+            self.assertFalse(calls)
+            self.assertTrue(doc["incompatible"])
 
     def test_stock_preserves_multi_user_anchor_context(self):
         def limit(probe, cfg, parallel, cap):

@@ -142,6 +142,19 @@ If the tuned result is within 3% or the measured spread of the control, or eithe
 
 For single-stream decode, Forge compares INT8 and FP16 KV at the same context when supported. Chat and follow-up prioritize cache settings, coding prioritizes suffix drafting, service tests KV pool settings and document analysis tests prefill settings when available. The selected workload determines which measurements count toward the recommendation.
 
+### Interpreting a benchmark
+
+- **Quality** compares the same completed answer checks across profiles. Missing answers are listed separately. If there are no checks in common, Forge saves the report without choosing a profile.
+- **Service** counts requests that meet both the two-second first-token limit and the ten-second total latency limit. Quick measures one stage per profile and can repeat close comparisons in reverse order. Full measures three stages on the same model load, reports the median qualifying rate and shows the spread. Allow about ten extra seconds per profile for Full service sampling. Slow conversations can take longer.
+- **Save speed profile** is an explicit choice when Quality is unverified or Service has zero qualifying requests per second. Closing the report leaves previous profiles untouched. A saved fallback retains the reason in the report. On the command line, repeat the original run options with `--resume RUN_FOLDER --accept-speed-fallback` instead of `--out RUN_FOLDER`. A report alone returns success with `valid: false`, a `fallback` offer and no config path. Check `valid` before launching.
+
+### Recovering or repeating a run
+
+Forge checks the engine, benchmark tool, model parts, machine and workload before reusing trials. Older results remain readable. If Forge cannot verify a match, choose **Rebenchmark now** or **Benchmark again** to measure from scratch in a separate folder. The new run skips cached measurements. In the CLI, specify a new `--out` directory.
+
+A critical host RAM error stops further loads. Completed measurements stay in the trial log. Free enough memory before resuming. If a save is interrupted, resume with the original output paths to restore the previous files. Forge blocks launch when a saved profile cannot be matched to its report.
+
+
 Forge prefers drafting when Basalt enables it. Quick keeps the same drafter, speculative window and suffix drafting settings as it increases context. Use **Drafting on vs off** for an explicit comparison or pin `spec=0` to disable drafting.
 
 **Auto KV** starts with INT8 when available. NVFP4 is the next choice and can take priority for concurrent workloads when it keeps more context in GPU memory. NVFP4 is lossy. Choose **Near lossless** to exclude it or select a specific format to keep it fixed.

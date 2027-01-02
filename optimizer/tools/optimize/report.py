@@ -135,14 +135,15 @@ def selected_metric(
     elif workload == "service":
         service = trial.get("service")
         rate = _number(service.get("goodput_rps")) if isinstance(service, dict) else 0.0
-        if rate > 0:
+        if isinstance(service, dict) and service.get("goodput_rps") is not None and rate >= 0:
             return entry("service_goodput_rps", "Qualifying requests/s", f"{rate:.3f} req/s", rate)
     elif workload == "quality":
         answers = trial.get("answers")
         if isinstance(answers, list) and answers:
-            passed = sum(1 for answer in answers if isinstance(answer, dict)
-                         and answer.get("status") == "passed")
-            return entry("quality_passed", "Answer checks", f"{passed} of {len(answers)} passed", passed)
+            scores = completed_checks(trial)
+            common = shared_checks([r for r in candidates or [] if not r.get("anomalies")] or candidates or [trial])
+            passed = sum(scores.get(name) == "passed" for name in common)
+            return entry("quality_passed", "Answer checks", f"{passed} of {len(common)} shared checks passed", passed)
     elif workload == "memory":
         headroom = trial.get("headroom_mib")
         if headroom is not None and _number(headroom) >= 0:
@@ -216,6 +217,15 @@ def _fit_placement(best):
     return None
 
 
+def completed_checks(row):
+    return {q.get("name", i): q["status"] for i, q in enumerate(row.get("answers") or [])
+            if q.get("status") in ("passed", "failed")}
+
+
+def shared_checks(rows):
+    return set.intersection(*(set(completed_checks(row)) for row in rows)) if rows else set()
+
+
 def workload_pick(eligible, metric, workload, fallback):
     """Rank eligible profiles after GPU placement and fit checks."""
     rows = [r for r in eligible if not r.get("anomalies")] or eligible
@@ -224,6 +234,7 @@ def workload_pick(eligible, metric, workload, fallback):
         if depth is not None:
             best = max(rows, key=lambda r: (_prefill_value(r, depth), _number(r.get(metric))))
             return best, f"Fastest prefill at the largest shared depth of {depth:,} tokens."
+    common = shared_checks(rows) if workload == "quality" else set()
     choices = []
     for row in rows:
         service = row.get("service", {})
@@ -238,9 +249,10 @@ def workload_pick(eligible, metric, workload, fallback):
             elif workload == "service":
                 choices.append(((service["goodput_rps"], -service["median_latency_ms"]), row,
                                 f"Best service rate at {service['goodput_rps']:.3f} qualifying requests/s."))
-        elif workload == "quality" and row.get("answers"):
-            passed = sum(check["status"] == "passed" for check in row["answers"])
-            choices.append(((passed, speed), row, f"Passed {passed} of {len(row['answers'])} fixed checks. "
+        elif workload == "quality" and common:
+            scores = completed_checks(row)
+            passed = sum(scores[name] == "passed" for name in common)
+            choices.append(((passed, speed), row, f"Passed {passed} of {len(common)} shared fixed checks. "
                             "Throughput breaks ties."))
         elif workload == "memory" and row.get("headroom_mib") is not None:
             choices.append(((row["headroom_mib"], speed), row,
@@ -410,6 +422,12 @@ def trial_notes(trial: dict[str, Any]) -> list[dict[str, Any]]:
         add(f"{service['within_targets']}/{service['attempted']} met both latency targets · "
             f"{service['goodput_rps']:.3f} qualifying requests/s · "
             f"{service['failed']} failed · {service['unstarted']} unstarted.")
+        if stages := service.get("stages"):
+            rates = ", ".join(str(stage["goodput_rps"]) for stage in stages)
+            spread = service.get("goodput_spread_pct")
+            consistency = f"{spread}% variation" if spread is not None else "consistency unconfirmed"
+            add(f"Stages {rates} req/s · {consistency} · {service['elapsed_s']:.1f}s total. "
+                f"Missed first-token target {service['missed_ttft']} times and total latency {service['missed_latency']} times.")
         if service.get("followup_ms") is not None:
             reuse = service.get("followup_cache_pct")
             add(f"Median follow-up {service['followup_ms']:,.1f} ms." +
@@ -681,6 +699,31 @@ def describe_selection(best, probe, baseline, reason, *, candidates=None, object
             best.get("community_target_met") and baseline.top_matches
             and baseline.top_matches[0].confidence == "high")):
         confidence = "High"
+    if workload == "service":
+        service = best.get("service") or {}
+        variation = service.get("goodput_spread_pct")
+        if variation is None or len(service.get("stages", [])) < 3:
+            reason += " Service consistency unconfirmed."
+            confidence = "Low" if issues else "Medium"
+        else:
+            confidence = "Low" if issues or variation > 3 else "High"
+            reason += f" Three service stages varied by {variation}% over {service.get('elapsed_s', 0):.1f} s."
+    if workload in ("chat", "followup", "prefill"):
+        depth = selected_metric(best, objective, workload, candidates).get("metric_depth")
+        variation = {"chat": best.get("ttft_spread_pct"),
+                     "followup": (best.get("service") or {}).get("followup_spread_pct"),
+                     "prefill": (best.get("prefill_spread_pct") or {}).get(str(depth))}[workload]
+        if variation is None and confidence == "High":
+            confidence = "Medium"
+        elif variation is not None and variation > 15:
+            confidence = "Low"
+    if workload == "quality":
+        scores = completed_checks(best)
+        passed = list(scores.values()).count("passed")
+        missing = len(best.get("answers", [])) - len(scores)
+        reason += f" {passed} passed, {len(scores)-passed} failed, {missing} unavailable."
+        if missing or not scores or len(shared_checks(candidates or [best])) < len(scores):
+            confidence = "Low"
     if best.get("cached"):
         reason += " Reused a recent matching measurement."
     if best.get("repeat_reason") and best.get("extra_reps"):
@@ -870,6 +913,7 @@ def write_html_report(
     recommendation: dict[str, Any] | None = None,
     view: dict[str, Any] | None = None,
     oob: dict[str, list[Any]] | None = None,
+    fallback=None,
 ) -> Path:
     p = Path(out_path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -1095,6 +1139,10 @@ A dash means the measurement is unavailable. TTFT is time to first token. For a 
 </body>
 </html>
 """
+    if fallback:
+        choice = "Saved for speed" if fallback["accepted"] else "No profile saved. Speed candidate"
+        notice = html.escape(f"{fallback['reason']} {choice} {fallback['trial_id']} at {fallback['speed']:.2f} t/s.")
+        doc = doc.replace("<body>", f"<body><p>{notice}</p>", 1)
     p.write_text(doc, encoding="utf-8")
     return p
 

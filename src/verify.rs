@@ -1,5 +1,77 @@
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub struct Check {
+    pub id: String,
+    pub python: PathBuf,
+    pub root: PathBuf,
+    pub args: Vec<String>,
+    pub environment: crate::checks::Environment,
+    pub totals_cleanup: Vec<PathBuf>,
+}
+
+pub fn prepare(
+    res: &crate::artifacts::ResultData,
+    settings: &crate::settings::Settings,
+    report: Option<&crate::install::InstallReport>,
+    extended: bool,
+) -> Result<Check, String> {
+    use crate::{builtin_optimizer, install};
+    let config = res
+        .config_path
+        .as_ref()
+        .ok_or("This result has no saved profile to check.")?;
+    if !config.is_file() {
+        return Err(format!(
+            "The saved profile no longer exists: {}",
+            config.display()
+        ));
+    }
+    let request = res
+        .request
+        .as_ref()
+        .ok_or("The saved run request is missing.")?;
+    let current = install::active_report(report, &settings.root, &settings.python);
+    let (root, python, over) = if let Some(live) = current {
+        (
+            live.root.clone(),
+            PathBuf::from(&live.python),
+            &settings.python,
+        )
+    } else {
+        let root = request.root_path();
+        let python = install::resolve_python(&root, &request.python_override);
+        (root, python, &request.python_override)
+    };
+    install::check_resume_paths(&root, &request.model_path(), over)?;
+    let extracted = builtin_optimizer::ensure_extracted()
+        .map_err(|e| format!("Cannot unpack profile check. {e}"))?;
+    let environment =
+        crate::checks::Environment::capture(res, current).map_err(|e| e.to_string())?;
+    let totals_cleanup = totals_files(config, &root)
+        .into_iter()
+        .filter(|p| !p.exists())
+        .collect();
+    let mut args = verify_args(
+        &builtin_optimizer::verify_script_path(&extracted),
+        &root,
+        config,
+    );
+    if extended {
+        args.extend(["--sustained".into(), "--quality".into()]);
+    }
+    if request.options.advanced_logging {
+        args.extend(["--log-dir".into(), request.run_dir.clone()]);
+    }
+    Ok(Check {
+        id: request.id.clone(),
+        python,
+        root,
+        args,
+        environment,
+        totals_cleanup,
+    })
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PromptResult {

@@ -15,7 +15,7 @@ pub fn replay(
     let (Some(req), Some(record)) = (&result.request, &result.record) else {
         return Err("Missing saved run request.".into());
     };
-    if result.status != "done"
+    if result.status == "running"
         || req.mode != Mode::Run
         || req.options.mode != Mode::Run
         || req.id != record.id
@@ -70,7 +70,11 @@ pub fn load_history(
 
 pub fn export(result: &ResultData, history: &[String]) -> Result<PathBuf, String> {
     let record = result.record.as_ref().ok_or("No run folder available.")?;
-    let path = Path::new(&record.dir).join("benchmark.md");
+    let dir = Path::new(&record.dir);
+    if !crate::artifacts::publication_matches(dir, &result.summary) {
+        return Err("Reopen the run and check the saved files before exporting.".into());
+    }
+    let path = dir.join("benchmark.md");
     settings::write_atomic(&path, markdown(result, history).as_bytes())
         .map_err(|e| format!("Could not export Markdown. {e}"))?;
     Ok(path)
@@ -197,6 +201,9 @@ impl Benchmark {
                     return None;
                 }
                 let doc = read(&dir.join("summary.json"))?;
+                if !crate::artifacts::publication_matches(dir, &doc) {
+                    return None;
+                }
                 let change = self.compare(&probe, &doc)?;
                 Some(format!(
                     "{}  ·  {change}",
@@ -237,6 +244,20 @@ pub fn markdown(result: &ResultData, history: &[String]) -> String {
         String::new(),
         "| Trial | Goal | Placement | KV | Spec | Context | Decode t/s | Total t/s | Prefill t/s | TTFT ms | Mean GPU W | Peak GPU W | Tokens/J | Power window |".into(),
         "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|".into()];
+    if doc["fallback"].is_object() {
+        let choice = if doc["fallback"]["accepted"] == true {
+            "Selected for speed"
+        } else {
+            "No profile selected"
+        };
+        lines[4] = format!(
+            "Workload {} · {choice} · {} · Speed candidate {} at {} t/s",
+            cell(&doc["workload"]),
+            cell(&doc["fallback"]["reason"]),
+            cell(&doc["fallback"]["trial_id"]),
+            cell(&doc["fallback"]["speed"])
+        );
+    }
     let mut seen = std::collections::HashSet::new();
     for t in doc["trials"]
         .as_array()

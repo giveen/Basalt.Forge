@@ -182,6 +182,7 @@ class TrialLedger:
                 "trial_id": ev.get("trial_id", ""),
                 "config_key": key,
                 "config": ev.get("config", {}),
+                "identity": ev.get("identity"),
                 "status": "CRASHED_PREV",
                 "tg_tps": 0.0,
                 "pp_tps": 0.0,
@@ -191,6 +192,8 @@ class TrialLedger:
 
     def _append(self, payload: dict[str, Any]) -> None:
         # Older readers ignore event types they cannot replay faithfully.
+        if hasattr(self, "identity"):
+            payload["identity"] = self.identity
         if (payload.get("config") or {}).get("gpu_order") == "reverse":
             payload = dict(payload, event="ORDERED_" + payload["event"])
         with self.ledger_path.open("a+b") as f:

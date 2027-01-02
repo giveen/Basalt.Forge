@@ -305,7 +305,9 @@ fn model_groups(records: &[RunRecord]) -> Vec<Vec<usize>> {
 }
 
 fn entry_title(record: &RunRecord) -> &'static str {
-    if record.mode == "run" && record.status != "done" {
+    if record.mode == "run" && record.status == "done" && record.config_path.is_empty() {
+        "Benchmark report"
+    } else if record.mode == "run" && record.status != "done" {
         "Benchmark run"
     } else {
         mode_display(&record.mode).1
