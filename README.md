@@ -95,7 +95,7 @@ Forge accepts the Basalt folder, its `tools` folder or the engine executable. It
 - `.venv/bin/python` or `.venv\Scripts\python.exe`, or a Python override (needs NumPy)
 - `bin/basalt-bench` for live optimizer runs
 - `bin/basalt-device` (recommended for hardware detection)
-- `docs/community/runs` (optional). Forge prefers this folder, then the refreshed cache, then the bundled snapshot. **Settings → Folders → Refresh community data** downloads a Basalt source archive from GitHub using the validated Python installation. Forge reads only community JSON and replaces the cache after validation. Main desktop builds refresh the bundled snapshot automatically.
+- `docs/community/runs` (optional). Forge prefers this folder, then the refreshed cache, then the bundled snapshot. Only community runs with a recorded Basalt version of v0.10.0 or later can influence defaults or Quick targets. Forge skips older runs and runs with missing or invalid versions. **Settings → Folders → Refresh community data** downloads a Basalt source archive from GitHub using the validated Python installation. Forge reads only community JSON and replaces the cache after validation. Main desktop builds refresh the bundled snapshot automatically.
 - `data/flags.toml` (recommended for flag metadata)
 - `docs/models/models.json` (recommended for model context metadata)
 

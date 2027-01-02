@@ -12,7 +12,9 @@ def main(root: Path) -> None:
     paths = sorted((root / "docs/community/runs").glob("*/*.json"))
     if not paths:
         raise SystemExit("No community runs found")
-    rows = [compact(path.read_bytes()) for path in paths]
+    rows = [row for path in paths if (row := compact(path.read_bytes())) is not None]
+    if not rows:
+        raise SystemExit("No supported community records found")
     revision, date = subprocess.check_output(
         ["git", "-C", str(root), "log", "-1", "--format=%H %cI"], text=True).split()
     dest = Path(__file__).resolve().parents[1] / "optimizer/tools/optimize/community.jsonl"

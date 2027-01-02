@@ -1,18 +1,38 @@
 """CPU-only regressions for community ranking and the Quick reference gate."""
+import io
 import json
 import sys
+import tarfile
 import tempfile
 import unittest
 from datetime import date
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from refresh_community import compact, refresh, supported_version
 from tools.optimize.baselines import SNAPSHOT, community_source, load_community_runs, match_baseline
 from tools.optimize.probe import GpuInfo, HardwareInfo, PackInfo, ProbeResult, classify_hardware
 
 
 class CommunityTests(unittest.TestCase):
+    def test_committed_snapshot_contains_only_supported_engines(self):
+        rows = SNAPSHOT.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(rows)
+        self.assertEqual(len(rows), int(SNAPSHOT.with_suffix(".info").read_text(encoding="utf-8").split()[0]))
+        for row in rows:
+            self.assertIsNotNone(compact(row))
+
+    def test_community_version_floor(self):
+        for version in ("0.10.0", "v0.10.0", "0.10.0+build.1", "0.10.1", "0.12.0", "1.0.0"):
+            with self.subTest(version=version):
+                self.assertTrue(supported_version(version))
+        for version in ("0.9.99", "v0.10.0-rc.1", "0.10", "0.11.bad", "unknown", None, 1):
+            with self.subTest(version=version):
+                self.assertIsNone(compact(json.dumps(self.row | {"engine_version": version})))
+        self.assertIsNone(compact(json.dumps({"model": "test", "gpus": [self.card]})))
+
     def test_release_archive_uses_snapshot_unless_overridden(self):
         source = community_source(self.root, None)
         self.assertEqual(Path(source), SNAPSHOT)
@@ -30,7 +50,7 @@ class CommunityTests(unittest.TestCase):
         self.root = Path(root.name)
         (self.root / "runs").mkdir()
         hw = HardwareInfo(
-            ram_total_mib=247 * 1024, ram_gbps=72, engine_version="0.8.0",
+            ram_total_mib=247 * 1024, ram_gbps=72, engine_version="0.11.0",
             gpus=[GpuInfo(0, "RTX 5090", "12.0", 32607, power_limit_w=475),
                   GpuInfo(1, "RTX 5060 Ti", "12.0", 8151)],
         )
@@ -43,7 +63,7 @@ class CommunityTests(unittest.TestCase):
         self.row = {
             "model": "Inkling-2-Mini", "quant": "NVFP4", "kv": "int8",
             "submitter": "one", "date": "2026-12-11", "preset": "community-1",
-            "engine_version": "0.7.3", "gpus": [self.card], "os": "Linux",
+            "engine_version": "0.10.0", "gpus": [self.card], "os": "Linux",
             "ram_gib": 247, "ram_gbps": 72.3, "decode_tps": 616.2,
             "decode_conv_tps": 377.7, "prefill_16k_tps": 18469.6,
             "engine_args": "--gpu 0 --max-context 63233 --kv int8",
@@ -54,13 +74,40 @@ class CommunityTests(unittest.TestCase):
             (self.root / "runs" / f"{i}.json").write_text(json.dumps(self.row | change), encoding="utf-8")
         return match_baseline(self.probe, self.root, gpu_mode_filter=mode, today=date(2026, 12, 16))
 
+    def test_refresh_counts_only_current_runs_and_preserves_cache_on_empty_update(self):
+        cache = self.root / "community.cache"
+
+        def download(versions):
+            commit = {"sha": "a" * 40, "commit": {"committer": {"date": "2027-01-01"}}}
+            data = io.BytesIO()
+            with tarfile.open(fileobj=data, mode="w:gz") as archive:
+                for i, version in enumerate(versions):
+                    record = json.dumps(self.row | {"engine_version": version}).encode()
+                    entry = tarfile.TarInfo(f"basalt/docs/community/runs/model/{i}.json")
+                    entry.size = len(record)
+                    archive.addfile(entry, io.BytesIO(record))
+            data.seek(0)
+            with patch("refresh_community.urlopen", side_effect=[io.BytesIO(json.dumps(commit).encode()), data]):
+                return refresh(cache)
+
+        self.assertTrue(download(["0.9.0", None, "0.10.0"]).startswith("1 records"))
+        saved = cache.read_bytes()
+        header, record = saved.splitlines()
+        self.assertEqual(json.loads(record)["engine_version"], "0.10.0")
+        with self.assertRaisesRegex(ValueError, "No supported"):
+            download(["0.9.0", None])
+        self.assertEqual(cache.read_bytes(), saved)
+
     def test_refresh_cache_and_fallback(self):
-        from unittest.mock import patch
-        from refresh_community import compact
         cache = self.root / "community.cache"
         with patch("tools.optimize.baselines.UPDATED", cache):
             cache.write_text("1 records\n" + compact(json.dumps(self.row)) + "\n")
             self.assertEqual(load_community_runs(community_source(self.root, None))[0]["model"], self.row["model"])
+            old = json.dumps(self.row | {"engine_version": "0.9.0"})
+            cache.write_text("2 records\n" + old + "\n" + compact(json.dumps(self.row)) + "\n")
+            self.assertEqual([r["engine_version"] for r in load_community_runs(cache)], ["0.10.0"])
+            cache.write_text("1 records\n" + old + "\n")
+            self.assertEqual(load_community_runs(cache), load_community_runs(SNAPSHOT))
             cache.write_text("corrupted\n")
             self.assertEqual(load_community_runs(cache), load_community_runs(SNAPSHOT))
             with self.assertRaises(ValueError):
@@ -108,14 +155,20 @@ class CommunityTests(unittest.TestCase):
         self.probe.profile = classify_hardware(self.probe.hardware)
         self.assertEqual(auto.similarity, self.match({}).top_matches[0].similarity)
 
+    def test_old_or_unversioned_local_runs_cannot_influence_defaults(self):
+        summary = self.match({"engine_version": "0.9.0", "decode_tps": 9999},
+                             {"engine_version": None}, {"submitter": "current"})
+        self.assertEqual(summary.total_rows_for_model, 1)
+        self.assertEqual([m.submitter for m in summary.top_matches], ["current"])
+
     def test_incomparable_rows_remain_hints(self):
         for change in [
             {"date": "2026-01-01"}, {"date": "2026-12-17"}, {"date": None},
             {"engine_args": "--gpu 0,1 --kv int8"}, {"engine_args": "--gpu 0 --kv fp16"},
             {"kv": "invalid", "engine_args": "--gpu 0 --kv invalid"},
             {"preset": "custom"}, {"submitter": ""}, {"os": "Windows"},
-            {"quant": "MXFP4"}, {"engine_version": "0.6.9"}, {"engine_version": "1.8.0"},
-            {"engine_version": None}, {"decode_conv_tps": "NaN"}, {"prefill_16k_tps": "inf"},
+            {"quant": "MXFP4"}, {"engine_version": "0.13.0"}, {"engine_version": "1.8.0"},
+            {"decode_conv_tps": "NaN"}, {"prefill_16k_tps": "inf"},
             {"decode_tps": []}, {"gpus": [self.card | {"name": "RTX 5090 Laptop"}]},
             {"gpus": [self.card | {"vram_gib": 24}]}, {"gpus": [self.card | {"power_w": 200}]},
         ]:

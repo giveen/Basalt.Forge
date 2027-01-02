@@ -10,6 +10,7 @@ from pathlib import Path
 from statistics import median
 from typing import Any
 
+from refresh_community import supported_version
 from .probe import ProbeResult
 
 
@@ -114,7 +115,10 @@ def load_community_runs(community_dir: str | Path) -> list[dict[str, Any]]:
                 if rows and len(rows) == count and all(
                         isinstance(row.get("model"), str) and isinstance(row.get("gpus"), list)
                         and all(isinstance(g, dict) for g in row["gpus"]) for row in rows):
-                    return rows
+                    # Validate the original count before filtering caches from older Forge versions.
+                    eligible = [row for row in rows if supported_version(row.get("engine_version"))]
+                    if eligible:
+                        return eligible
         except (OSError, TypeError, ValueError):
             pass
         community_dir = SNAPSHOT
@@ -365,7 +369,9 @@ def match_baseline(probe: ProbeResult, community_dir: str | Path, *, gpu_mode_fi
                    today: date | None = None) -> BaselineSummary:
     rows = load_community_runs(community_dir)
     target_slug = _norm_slug(probe.pack.model or probe.gpu_plan.get("model", ""))
-    matched_rows = [r for r in rows if _norm_slug(str(r.get("model", ""))) == target_slug] if target_slug else []
+    # Compatibility checks read every local record. Only current runs may influence tuning.
+    matched_rows = [r for r in rows if _norm_slug(str(r.get("model", ""))) == target_slug
+                    and supported_version(r.get("engine_version"))] if target_slug else []
 
     scored = []
     today = today or date.today()

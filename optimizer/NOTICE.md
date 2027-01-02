@@ -14,7 +14,7 @@ Local changes for the bundled copy:
 
 ## Offline community results
 
-`tools/optimize/community.jsonl` contains the benchmark fields Forge uses from 766 [Basalt community runs](https://github.com/jesdga95/basalt/tree/4e57c772e424f94009e649a212983e82265665af/docs/community/runs). Each row retains the original submitter and date. Basalt's MIT license is included here.
+`tools/optimize/community.jsonl` contains the benchmark fields Forge uses from 441 [Basalt community runs](https://github.com/jesdga95/basalt/tree/75f677e1c4a99360d3dee331d8603101c40dcaa7/docs/community/runs) on Basalt v0.10.0 or later. Each row retains the original submitter and date. Basalt's MIT license is included here.
 
 To refresh the snapshot from a reviewed Basalt checkout, run `python3 packaging/community_snapshot.py /path/to/basalt` from the Forge root and update the source revision above.
 
